@@ -227,7 +227,26 @@ by it. At M0 there is one chunk and it is notional; structure it anyway.
 
 ## 8. Determinism lint
 
-`cargo xtask lint-determinism` fails the build on, within sim crates:
+### 8.1 Crate classes
+
+Rules apply per file, by the class of the crate (or subtree) it belongs to. Three
+classes, because two were not enough:
+
+| Class | Crates | Rules |
+|---|---|---|
+| **Sim** | `polytope-fixed`, `polytope-sim-core`, `polytope-testsim` | All of them, including the float ban. Dependency-audited. |
+| **Strict `f64`** | `polytope-testsim/src/strict_f64` (§4.5, PLAN E1b) | All but the float ban; the libm rule tightens to method-name matching, since the absence of a float can no longer rule a call out. Dependency-audited. |
+| **Determinism-relevant** | `polytope-netsim` | Same rules as strict `f64`. May use `std` and floats — turmoil and tokio require both — but its transcripts must still be reproducible across all three platforms. |
+| **Presentation** | none yet | No rules. Must never appear in a sim crate's dependency graph. |
+
+`polytope-netsim` is neither a sim crate nor a presentation crate, and forcing it into
+either was the wrong answer: exempting it wholesale loses the rules that do apply, and
+calling it a sim crate means suppressing the consequences. The class is explicit
+instead.
+
+### 8.2 Rules
+
+`cargo xtask lint-determinism` fails the build on:
 
 | Rule | Detects |
 |---|---|
@@ -238,10 +257,31 @@ by it. At M0 there is one chunk and it is notional; structure it anyway.
 | No unordered reduction | `rayon::reduce`, `par_iter().sum()` and similar |
 | No wall clock | `Instant::now`, `SystemTime` |
 | No global RNG | `thread_rng`, `random()` |
-| Layering | any dependency edge from a sim crate to a presentation crate |
+| Layering | any dependency edge from a sim crate to a presentation crate, and any internal edge not declared in §2 |
+| No nondeterministic API | library entry points that hand a schedule to the library's own RNG (the turmoil denylist; determinism-relevant crates) |
 
-Plus a transitive dependency audit for `mul_add` and libm usage. A dependency that
-calls `mul_add` internally breaks determinism just as thoroughly as we would.
+**The hash rule bans the containers, not just iteration over them.** Detecting
+iteration needs type inference; guessing fails toward false negatives, which is the
+dangerous direction. A `HashMap` that is never iterated also buys nothing over a
+`BTreeMap` here. Deliberate tightening, recorded here per the paragraph below.
+
+Plus a transitive dependency audit for `mul_add` and libm usage in the normal-dependency
+closure. A dependency that calls `mul_add` internally breaks determinism just as
+thoroughly as we would.
+
+**The audit is symbol-level, not crate-level.** "Depends on `num-traits`" is not the
+hazard; "calls a platform transcendental" is — `num-traits` doing basic IEEE float
+arithmetic is exactly reproducible and fine. A crate-level denylist would keep producing
+findings a reader must dismiss, and false positives are the mechanism by which a gate
+eventually earns a blanket allow. Findings name the symbol and the call site.
+
+Bare `log` is excluded from the transcendental set: it collides with `log::Log::log` and
+flagged `tracing` for calls touching no float. `log2` and `log10` are unambiguous and
+stay.
+
+Crates may be excluded from the audit only as a **named deferral** with an owner and a
+closing event, recorded in `VERIFICATION.md` §2.1 and printed by the lint on every run.
+Never as a silent exemption.
 
 **Allow attributes are not permitted to silence these.** If a rule is wrong, change the
 rule deliberately and document why.

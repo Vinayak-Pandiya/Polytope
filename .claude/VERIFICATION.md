@@ -144,6 +144,51 @@ creep and should be reviewed for removal.
 
 ---
 
+## 2.1 Open deferrals
+
+Deliberate, time-boxed gaps in coverage. Each has an owner and a closing event, and
+each is printed by `cargo xtask lint-determinism` on every run so it cannot quietly
+become permanent. **A deferral is not an allow** — an allow has no owner and no expiry,
+so the project keeps believing it has coverage it lost. Nothing here may still be open
+at M0 exit.
+
+| # | Deferral | Owner | Closes when |
+|---|---|---|---|
+| D1 | `polytope-netsim` is excluded from the transitive dependency audit | Engine lead | PLAN.md G2 passes on all three platforms |
+
+**D1 — netsim and the dependency audit.**
+
+The audit reports 83 platform-libm call sites in `polytope-netsim`'s dependency closure:
+`rand_distr` (65), `num-traits`, `rand`, and two in `tokio`'s scheduler metrics. All
+arrive through turmoil. `polytope-fixed`, `polytope-sim-core` and `polytope-testsim` are
+clean.
+
+The finding is real but the audit cannot settle it. Turmoil's own documentation claims
+only that a fixed seed makes a test deterministic; it never claims results are identical
+across platforms, and it uses `rand::rngs::SmallRng`, which rand documents as
+"non-portable … results may be platform-dependent". Concretely, `Topology::delay` is on
+the unconditional send path and always samples `Exp<f64>`, and `Exp1::sample` is a
+ziggurat rejection loop whose iteration count depends on a platform libm `exp()` — so
+the number of draws taken per message, and therefore turmoil's RNG stream position, can
+diverge between platforms.
+
+Containment is by construction rather than by suppression. `polytope-netsim` is in the
+**determinism-relevant** crate class: full source rules except the float ban, plus a
+denylist of the turmoil entry points that hand the fault schedule to turmoil's RNG
+(`set_message_latency_curve`, `set_fail_rate`, `min`/`max_message_latency`,
+`enable_random_order` and friends). Turmoil supplies the virtual clock and in-memory
+sockets and nothing else; fault schedules are generated from `polytope-fixed`'s
+counter-based PRNG and applied as scripted events at declared ticks.
+
+**G2 is the proof, not the audit.** G2's acceptance already requires that the same seed
+reproduces the same fault pattern on all three platforms. That is strictly stronger
+evidence than a static dependency scan: if a transcendental were leaking into the fault
+pattern, G2 fails. When G2 is green on all three platforms, this deferral closes. If G2
+fails, the containment is insufficient and the answer is to replace turmoil, not to
+widen the deferral.
+
+---
+
 ## 3. Sign-off
 
 M0 exit requires three signatures, and each is a distinct kind of review:

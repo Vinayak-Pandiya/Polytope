@@ -33,10 +33,11 @@ pub enum Rule {
     UnorderedReduction,
     WallClock,
     GlobalRng,
+    NondeterministicApi,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 7] = [
+    pub const ALL: [Rule; 8] = [
         Rule::Float,
         Rule::Fma,
         Rule::Libm,
@@ -44,6 +45,7 @@ impl Rule {
         Rule::UnorderedReduction,
         Rule::WallClock,
         Rule::GlobalRng,
+        Rule::NondeterministicApi,
     ];
 
     /// Also the fixture directory name under `xtask/fixtures/`.
@@ -56,6 +58,7 @@ impl Rule {
             Rule::UnorderedReduction => "no-unordered-reduction",
             Rule::WallClock => "no-wall-clock",
             Rule::GlobalRng => "no-global-rng",
+            Rule::NondeterministicApi => "no-nondeterministic-api",
         }
     }
 
@@ -90,33 +93,60 @@ impl Rule {
                 "randomness is counter-derived from (world_seed, tick, entity, purpose); \
                  there is no global RNG and no advancement order (SPEC.md 4.4)"
             }
+            Rule::NondeterministicApi => {
+                "this entry point hands the fault schedule to the library's own float \
+                 RNG; schedules are generated from polytope-fixed and applied as \
+                 scripted events at declared ticks (see FORBIDDEN_APIS)"
+            }
         }
     }
 }
 
-/// Which rule set applies to a source file.
+/// Which rule set applies to a source file, and -- for the caller -- which
+/// dependency-audit scope its crate falls into.
+///
+/// Three classes, because two were not enough. Sim crates get everything;
+/// presentation crates would get nothing; and `polytope-netsim` is neither. It
+/// may use `std` and floats, because turmoil and tokio require both, but its
+/// output must still be reproducible across all three platforms. Making that an
+/// explicit class beats the two alternatives of exempting netsim wholesale or
+/// pretending it is a sim crate and then suppressing the consequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Policy {
     /// The fixed-point sim domain. Every rule applies.
     Fixed,
     /// The strict-IEEE `f64` sim domain (`PLAN.md` E1b).
     ///
-    /// `NoFloat` is lifted -- floats are the entire point of this variant --
-    /// and every other rule still applies. `NoLibm` gets *stricter* instead:
-    /// with floats legal, `x.sin()` can no longer be ruled out by the absence of
-    /// a float to call it on, so transcendental method names are matched
-    /// directly. `sqrt` is deliberately excluded from that set: IEEE-754
-    /// specifies it exactly, so it is the one intrinsic permitted by
-    /// `SPEC.md` section 4.5.
+    /// `Float` is lifted -- floats are the entire point of this variant -- and
+    /// every other rule still applies. `Libm` gets *stricter* instead: with
+    /// floats legal, `x.sin()` can no longer be ruled out by the absence of a
+    /// float to call it on, so transcendental method names are matched directly.
+    /// `sqrt` is deliberately excluded from that set: IEEE-754 specifies it
+    /// exactly, so it is the one intrinsic permitted by `SPEC.md` section 4.5.
     StrictF64,
+    /// Determinism-relevant, but not a sim crate: `polytope-netsim`.
+    ///
+    /// The same source rules as [`Policy::StrictF64`]. What differs is what the
+    /// class implies elsewhere: these crates are excluded from the transitive
+    /// dependency audit as a *named deferral* (`VERIFICATION.md` section 2.1),
+    /// because their reproducibility is established empirically by the
+    /// cross-platform per-seed scenario tests at `PLAN.md` G2 -- strictly
+    /// stronger evidence than a static dependency scan.
+    DeterminismRelevant,
 }
 
 impl Policy {
     pub fn rules(self) -> BTreeSet<Rule> {
         Rule::ALL
             .into_iter()
-            .filter(|rule| !(self == Policy::StrictF64 && *rule == Rule::Float))
+            .filter(|rule| !(self.floats_permitted() && *rule == Rule::Float))
             .collect()
+    }
+
+    /// Whether floats are legal here, which is also what makes the `Libm` rule
+    /// switch from path matching to method-name matching.
+    pub fn floats_permitted(self) -> bool {
+        matches!(self, Policy::StrictF64 | Policy::DeterminismRelevant)
     }
 }
 
@@ -177,6 +207,63 @@ const LIBM_METHODS: &[&str] = &[
     "hypot",
     "to_degrees",
     "to_radians",
+];
+
+/// Turmoil entry points that hand the fault schedule to turmoil's own RNG.
+///
+/// # Why containment is needed at all
+///
+/// `Topology::delay` sits on the unconditional send path and *always* samples
+/// `Exp<f64>` -- there is no `min == max` shortcut. `Exp1::sample` is a ziggurat
+/// **rejection loop** whose iteration count depends on a comparison against
+/// `(-x).exp()`, a platform libm call. So the number of draws taken from
+/// turmoil's RNG per message is float-dependent, and the RNG stream position can
+/// therefore diverge between platforms. Turmoil also uses `rand::rngs::SmallRng`,
+/// which rand documents as "non-portable ... results may be platform-dependent".
+///
+/// # Why containment works
+///
+/// `Sim::set_link_latency` pins min equal to max, so `range * mult` is zero and
+/// the delay is exactly `min` whatever the sample was. With no fault rates
+/// configured, `rand_partition` short-circuits on `fail_rate > 0.0` before it
+/// draws at all. Node order is only shuffled behind `enable_random_order`, and
+/// `deliverable` is an insertion-ordered `IndexMap`. Nothing else reads that
+/// stream once traffic starts, so a divergent draw count has no observable
+/// consequence.
+///
+/// That containment rests on an invariant -- *no other consumer touches
+/// turmoil's RNG* -- and this list is what enforces it rather than leaving it to
+/// be remembered. Every entry either creates latency variance, drives a
+/// `random_bool`, shuffles execution order, or reaches turmoil's simulated
+/// filesystem, which seeds itself from an unseeded `rand::rng()`.
+///
+/// The manual control surface stays permitted -- `hold`, `release`, `partition`,
+/// `partition_oneway`, `repair`, `repair_oneway`, `crash`, `bounce` and
+/// `set_link_latency`. That is the part of turmoil worth having: a virtual clock
+/// and in-memory sockets. It never provides randomness.
+const FORBIDDEN_APIS: &[(&str, &str)] = &[
+    ("set_message_latency_curve", "sets the Exp lambda directly"),
+    (
+        "set_max_message_latency",
+        "creates latency variance; use set_link_latency",
+    ),
+    (
+        "set_link_max_message_latency",
+        "creates latency variance; use set_link_latency",
+    ),
+    ("min_message_latency", "creates latency variance"),
+    ("max_message_latency", "creates latency variance"),
+    ("set_fail_rate", "drives random_bool from turmoil's RNG"),
+    (
+        "set_link_fail_rate",
+        "drives random_bool from turmoil's RNG",
+    ),
+    ("fail_rate", "drives random_bool from turmoil's RNG"),
+    ("repair_rate", "drives random_bool from turmoil's RNG"),
+    (
+        "enable_random_order",
+        "shuffles node execution order each tick",
+    ),
 ];
 
 pub fn scan(file: &Path, source: &str, policy: Policy) -> anyhow::Result<Vec<Finding>> {
@@ -246,6 +333,12 @@ impl Scan<'_> {
             self.flag(Rule::GlobalRng, span, name);
         }
     }
+
+    fn check_forbidden_api(&mut self, name: &str, span: proc_macro2::Span) {
+        if let Some((api, why)) = FORBIDDEN_APIS.iter().find(|(api, _)| *api == name) {
+            self.flag(Rule::NondeterministicApi, span, format!("{api} -- {why}"));
+        }
+    }
 }
 
 impl<'ast> Visit<'ast> for Scan<'_> {
@@ -261,8 +354,8 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         }
 
         // `f64::sin(x)` in an associated-function call. Under `Fixed` the `f64`
-        // segment already trips NoFloat, but under `StrictF64` that rule is off
-        // and this is the form that has to be caught.
+        // segment already trips `Float`, but where floats are legal that rule is
+        // off and this is the form that has to be caught.
         let touches_float = segments.iter().any(|s| FLOAT_TYPES.contains(&s.as_str()));
         let touches_libm = segments.iter().any(|s| LIBM_METHODS.contains(&s.as_str()));
         if touches_float && touches_libm {
@@ -306,12 +399,13 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         if RNG_METHODS.contains(&method.as_str()) {
             self.flag(Rule::GlobalRng, span, format!(".{method}()"));
         }
-        // Only under StrictF64. Under Fixed, `polytope-fixed` legitimately
-        // defines `Fx::sin`, and matching bare method names there would flag the
-        // crate's own correct implementation.
-        if self.policy == Policy::StrictF64 && LIBM_METHODS.contains(&method.as_str()) {
+        // Only where floats are legal. Under `Fixed`, `polytope-fixed`
+        // legitimately defines `Fx::sin`, and matching bare method names there
+        // would flag the crate's own correct implementation.
+        if self.policy.floats_permitted() && LIBM_METHODS.contains(&method.as_str()) {
             self.flag(Rule::Libm, span, format!(".{method}()"));
         }
+        self.check_forbidden_api(&method, span);
 
         visit::visit_expr_method_call(self, node);
     }

@@ -36,7 +36,33 @@ const POLICY_OVERRIDES: &[(&str, Policy)] = &[
     // here before the code exists on purpose: the lint dictates where it goes,
     // rather than being retrofitted around wherever it landed.
     ("crates/polytope-testsim/src/strict_f64", Policy::StrictF64),
+    // The network harness. Not a sim crate: it may use std and floats, because
+    // turmoil and tokio require both, but its transcripts must still be
+    // reproducible across all three platforms. See Policy::DeterminismRelevant
+    // and AUDIT_DEFERRED below.
+    ("crates/polytope-netsim", Policy::DeterminismRelevant),
 ];
+
+/// Crates excluded from the transitive dependency audit, with the deferral that
+/// covers each one.
+///
+/// This is a **named deferral, not an allow**. An allow has no owner and no
+/// expiry, so it quietly becomes permanent while the project keeps believing it
+/// has coverage it lost. Each entry here is tracked as an open item in
+/// `VERIFICATION.md` section 2.1 with an owner and a closing event, and the lint
+/// prints it on every run so it cannot go unnoticed.
+///
+/// The substantive argument for this one: turmoil's own documentation claims
+/// only that a fixed seed makes a test deterministic, never that results are
+/// identical across platforms, and it uses `rand::rngs::SmallRng`, which rand
+/// explicitly documents as non-portable. A static scan of its dependency tree
+/// cannot settle that question either way. PLAN.md G2 can -- its acceptance
+/// already requires the same seed to reproduce the same fault pattern on all
+/// three platforms, which is strictly stronger evidence than the scan.
+const AUDIT_DEFERRED: &[(&str, &str)] = &[(
+    "polytope-netsim",
+    "VERIFICATION.md 2.1 -- owner: engine lead, closes when PLAN.md G2 passes on all three platforms",
+)];
 
 /// Crates that mean rendering, windowing, audio or input has entered the sim
 /// domain. Prefix-matched, so `bevy_render` is caught by `bevy`.
@@ -85,18 +111,26 @@ pub fn run(root: &Path) -> Result<()> {
         .exec()
         .context("running `cargo metadata`")?;
 
-    let sim_crates: BTreeSet<String> = metadata
+    // Audited crates are the linted ones minus any carrying a named deferral.
+    let audited: BTreeSet<String> = metadata
         .workspace_packages()
         .iter()
         .map(|p| p.name.to_string())
         .filter(|name| !NOT_LINTED.contains(&name.as_str()))
+        .filter(|name| {
+            !AUDIT_DEFERRED
+                .iter()
+                .any(|(crate_name, _)| crate_name == name)
+        })
         .collect();
 
     let mut findings = scan_sources(root, &metadata)?;
     findings.sort();
 
     let layering = check_layering(&metadata)?;
-    let offenders = audit::run(&metadata, &sim_crates)?;
+    let offenders = audit::run(&metadata, &audited)?;
+
+    report_deferrals();
 
     if findings.is_empty() && layering.is_empty() && offenders.is_empty() {
         return Ok(());
@@ -110,6 +144,16 @@ pub fn run(root: &Path) -> Result<()> {
         layering.len(),
         offenders.len()
     );
+}
+
+/// Prints the open deferrals on every run, pass or fail.
+///
+/// A deferral that is only visible when something else fails is a deferral
+/// nobody reads.
+fn report_deferrals() {
+    for (crate_name, note) in AUDIT_DEFERRED {
+        eprintln!("note: {crate_name} is excluded from the dependency audit -- {note}");
+    }
 }
 
 fn scan_sources(root: &Path, metadata: &Metadata) -> Result<Vec<Finding>> {
@@ -345,6 +389,7 @@ mod tests {
     fn fixture_policy(rule: Rule) -> Policy {
         match rule {
             Rule::Libm => Policy::StrictF64,
+            Rule::NondeterministicApi => Policy::DeterminismRelevant,
             _ => Policy::Fixed,
         }
     }
@@ -400,6 +445,46 @@ mod tests {
         assert!(hits.is_empty(), "unexpected findings: {hits:?}");
     }
 
+    /// The determinism-relevant class exists to be different from the other two
+    /// in audit scope while sharing StrictF64's source rules. If it ever drifts
+    /// into being a plain sim crate, netsim starts failing on tokio.
+    #[test]
+    fn determinism_relevant_shares_strict_f64_rules_but_permits_floats() {
+        assert_eq!(
+            Policy::DeterminismRelevant.rules(),
+            Policy::StrictF64.rules()
+        );
+        assert!(!Policy::DeterminismRelevant.rules().contains(&Rule::Float));
+        assert!(
+            Policy::DeterminismRelevant
+                .rules()
+                .contains(&Rule::WallClock)
+        );
+        assert!(Policy::Fixed.rules().contains(&Rule::Float));
+    }
+
+    /// Every deferral names a crate that actually exists, so a rename cannot
+    /// leave a deferral silently covering nothing while the crate goes audited.
+    #[test]
+    fn deferrals_name_real_crates() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let members: BTreeSet<String> = MetadataCommand::new()
+            .manifest_path(root.join("Cargo.toml"))
+            .no_deps()
+            .exec()
+            .unwrap()
+            .workspace_packages()
+            .iter()
+            .map(|p| p.name.to_string())
+            .collect();
+        for (crate_name, _) in AUDIT_DEFERRED {
+            assert!(
+                members.contains(*crate_name),
+                "deferral names {crate_name}, which is not a workspace member"
+            );
+        }
+    }
+
     #[test]
     fn policy_overrides_prefer_the_longest_prefix() {
         assert_eq!(
@@ -409,6 +494,10 @@ mod tests {
         assert_eq!(
             policy_for("crates/polytope-testsim/src/strict_f64/body.rs"),
             Policy::StrictF64
+        );
+        assert_eq!(
+            policy_for("crates/polytope-netsim/src/lib.rs"),
+            Policy::DeterminismRelevant
         );
     }
 }

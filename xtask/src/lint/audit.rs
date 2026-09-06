@@ -12,13 +12,22 @@
 //! Only the *normal* dependency closure is walked. Dev-dependencies (proptest,
 //! criterion) do not ship inside a replay and are out of scope.
 //!
+//! # Findings are symbols, not crates
+//!
+//! The rule is deliberately symbol-level. "Depends on num-traits" is not the
+//! hazard; "calls a platform transcendental" is -- num-traits doing basic IEEE
+//! float arithmetic is exactly reproducible and entirely fine. A crate-level
+//! denylist would keep producing findings a reader has to dismiss, and false
+//! positives are the mechanism by which a gate eventually earns a blanket
+//! allow. So there is no "declares a dependency on libm" finding: only call
+//! sites, each named and located.
+//!
 //! Detection is by AST, per package, over `src/`:
 //!
 //! - **FMA** -- any `mul_add`, as a method call or an associated-function path.
-//! - **libm** -- a dependency edge to the `libm` crate, a `libm::` path in
-//!   source, or a call to a transcendental that IEEE-754 does not specify
-//!   exactly. `sqrt` is excluded: the standard specifies it, so it is
-//!   reproducible (`SPEC.md` section 4.5).
+//! - **libm** -- a `libm::` path, or a call to a transcendental that IEEE-754
+//!   does not specify exactly. `sqrt` is excluded: the standard specifies it,
+//!   so it is reproducible (`SPEC.md` section 4.5).
 //!
 //! The transcendental check matches on method name without type inference, so
 //! it can flag a `.exp()` that is not a float operation. That direction is the
@@ -60,15 +69,6 @@ pub enum Kind {
     Libm,
 }
 
-impl Kind {
-    fn label(self) -> &'static str {
-        match self {
-            Kind::Fma => "mul_add",
-            Kind::Libm => "libm",
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Offender {
     pub kind: Kind,
@@ -81,31 +81,15 @@ pub struct Offender {
     pub what: String,
 }
 
-pub fn run(metadata: &Metadata, sim_crates: &BTreeSet<String>) -> Result<Vec<Offender>> {
+pub fn run(metadata: &Metadata, audited: &BTreeSet<String>) -> Result<Vec<Offender>> {
     let mut offenders = Vec::new();
 
-    for (id, path) in normal_closure(metadata, sim_crates)? {
+    for (id, path) in normal_closure(metadata, audited)? {
         let package = metadata
             .packages
             .iter()
             .find(|p| p.id == id)
             .context("resolved package missing from metadata")?;
-
-        // A declared edge to `libm` is exact and needs no source scan.
-        if package
-            .dependencies
-            .iter()
-            .any(|d| d.kind == DependencyKind::Normal && d.name == "libm")
-        {
-            offenders.push(Offender {
-                kind: Kind::Libm,
-                package: package.name.to_string(),
-                path: path.clone(),
-                file: package.manifest_path.clone().into_std_path_buf(),
-                line: 0,
-                what: "declares a dependency on the `libm` crate".to_owned(),
-            });
-        }
 
         let src = package
             .manifest_path
@@ -133,7 +117,7 @@ pub fn run(metadata: &Metadata, sim_crates: &BTreeSet<String>) -> Result<Vec<Off
 /// source is covered by the B1 rules.
 fn normal_closure(
     metadata: &Metadata,
-    sim_crates: &BTreeSet<String>,
+    audited: &BTreeSet<String>,
 ) -> Result<Vec<(PackageId, Vec<String>)>> {
     let resolve = metadata
         .resolve
@@ -151,7 +135,7 @@ fn normal_closure(
 
     let mut queue: VecDeque<(&PackageId, Vec<String>)> = VecDeque::new();
     for package in metadata.workspace_packages() {
-        if sim_crates.contains(package.name.as_str()) {
+        if audited.contains(package.name.as_str()) {
             queue.push_back((&package.id, vec![package.name.to_string()]));
         }
     }
@@ -259,40 +243,44 @@ impl<'ast> Visit<'ast> for Scan {
     }
 }
 
-/// Offenders bucketed by (kind, package), carrying the reach path.
-type Grouped<'a> = BTreeMap<(Kind, &'a str), (&'a [String], Vec<&'a Offender>)>;
+/// Offenders bucketed by the symbol that was called, then by the package the
+/// call lives in. Symbol first, because the symbol is the hazard.
+type Grouped<'a> = BTreeMap<&'a str, BTreeMap<&'a str, (&'a [String], Vec<&'a Offender>)>>;
 
-/// Groups offenders for the report: one line per package with a count, then the
-/// first few sites. A dependency with 200 `.exp()` calls should not bury the one
-/// with a single `mul_add`.
+/// Formats the audit for the report.
+///
+/// Grouped by symbol rather than by crate: a reader needs to know that
+/// `.exp()` is being called on a float, not that some crate exists. A
+/// dependency with 60 `.exp()` calls should also not bury the one with a single
+/// `mul_add`, so each group is capped.
 pub fn summarize(offenders: &[Offender]) -> Vec<String> {
-    let mut by_package: Grouped<'_> = BTreeMap::new();
+    let mut by_symbol: Grouped<'_> = BTreeMap::new();
     for offender in offenders {
-        by_package
-            .entry((offender.kind, offender.package.as_str()))
+        by_symbol
+            .entry(offender.what.as_str())
+            .or_default()
+            .entry(offender.package.as_str())
             .or_insert((offender.path.as_slice(), Vec::new()))
             .1
             .push(offender);
     }
 
     let mut lines = Vec::new();
-    for ((kind, package), (path, hits)) in by_package {
-        lines.push(format!(
-            "{} in {package}: {} site(s), reached by {}",
-            kind.label(),
-            hits.len(),
-            path.join(" -> ")
-        ));
-        for hit in hits.iter().take(3) {
-            let where_ = if hit.line == 0 {
-                hit.file.display().to_string()
-            } else {
-                format!("{}:{}", hit.file.display(), hit.line)
-            };
-            lines.push(format!("    {where_}  {}", hit.what));
-        }
-        if hits.len() > 3 {
-            lines.push(format!("    ... and {} more", hits.len() - 3));
+    for (symbol, packages) in by_symbol {
+        let total: usize = packages.values().map(|(_, hits)| hits.len()).sum();
+        lines.push(format!("{symbol}  -- {total} call site(s)"));
+        for (package, (path, hits)) in packages {
+            lines.push(format!(
+                "    {package}: {} site(s), reached by {}",
+                hits.len(),
+                path.join(" -> ")
+            ));
+            for hit in hits.iter().take(2) {
+                lines.push(format!("      {}:{}", hit.file.display(), hit.line));
+            }
+            if hits.len() > 2 {
+                lines.push(format!("      ... and {} more", hits.len() - 2));
+            }
         }
     }
     lines

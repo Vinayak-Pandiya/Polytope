@@ -57,34 +57,37 @@ the green-washing is now in CI history looking like coverage. A check that canno
 fail is worse than no check, since the absence of a check is visible and a check
 that always passes is not.
 
-## Known open finding — the lint is red, correctly
+## Crate classes
 
-`cargo xtask lint-determinism` currently **fails on a clean checkout**, and the
-finding is real rather than a lint bug.
+The lint applies rules per file, by class:
 
-The transitive dependency audit (PLAN.md B2) reports 83 sites where a dependency
-of `polytope-netsim` calls platform libm on `f64`:
-
-| Package | Reached by | What |
+| Class | Crates | Rules |
 |---|---|---|
-| `rand_distr` | `polytope-netsim → turmoil → rand_distr` | 65 `.ln()` / `.exp()` / `.powf()` sites in the distributions |
-| `num-traits` | `… → rand_distr → num-traits` | `mul_add`, and a declared `libm` dependency |
-| `rand` | `polytope-netsim → turmoil → rand` | weighted sampling in `seq/index.rs` |
-| `tokio` | `polytope-netsim → tokio` | two `.powf()` in scheduler metrics |
+| Sim | `polytope-fixed`, `polytope-sim-core`, `polytope-testsim` | All, including the float ban. Dependency-audited. |
+| Strict `f64` | `polytope-testsim/src/strict_f64` | All but the float ban. Dependency-audited. |
+| Determinism-relevant | `polytope-netsim` | Same as strict `f64`. May use std and floats; transcripts must still reproduce across platforms. Audit deferred — see below. |
+| Presentation | none yet | None. May never appear in a sim crate's graph. |
 
-`polytope-fixed`, `polytope-sim-core` and `polytope-testsim` are clean. Every
-offender arrives through the network harness.
+### Open deferral: netsim and the dependency audit
 
-This bears directly on PLAN.md G2 and G3, which require that the same seed
-reproduces the same fault pattern *on all three platforms*. Latency and loss
-sampled through `rand_distr`'s float math is not obviously bit-reproducible
-across platform libm implementations.
+`polytope-netsim` is excluded from the transitive dependency audit. This is a **named
+deferral**, tracked in `.claude/VERIFICATION.md` §2.1 with an owner and a closing event,
+and printed by the lint on every run. It is not an allow.
 
-The lint is deliberately **not wired into CI** while this is open. Turning it on
-now would make every push red, and that pressure is precisely how a tolerance
-gets added; turning it on with the finding suppressed would be the green-washing
-this milestone exists to prevent. The decision on netsim's dependencies is what
-unblocks PLAN.md B3.
+The audit finds 83 platform-libm call sites in netsim's dependency closure, all through
+turmoil — `rand_distr` (65), `num-traits`, `rand`, and two in `tokio`'s scheduler
+metrics. Turmoil never claims cross-platform bit-identity, only same-seed determinism,
+and it uses `SmallRng`, which rand documents as non-portable.
+
+Containment is structural: turmoil supplies the virtual clock and in-memory sockets and
+nothing else, the entry points that hand the fault schedule to turmoil's own RNG are on
+the lint's denylist, and fault schedules come from `polytope-fixed`'s counter-based PRNG
+as scripted events at declared ticks.
+
+**PLAN.md G2 is the proof, not the audit.** Its acceptance already requires the same seed
+to reproduce the same fault pattern on all three platforms — strictly stronger evidence
+than a static scan. When G2 is green, the deferral closes. If G2 fails, the answer is to
+replace turmoil, not to widen the deferral.
 
 ## Build environment
 
