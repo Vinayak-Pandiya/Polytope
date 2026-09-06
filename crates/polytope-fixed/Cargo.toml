@@ -1,0 +1,21 @@
+[package]
+name = "polytope-fixed"
+description = "Deterministic fixed-point arithmetic, transcendentals and counter-based randomness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Nothing beyond core/alloc and the hash function may ever appear here.
+# This crate is the base of everything; a dependency added here is a determinism
+# risk the whole engine inherits forever. See VERIFICATION.md exit criteria.
+[dependencies]
+blake3.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+criterion.workspace = true
+
+[[bench]]
+name = "arith"
+harness = false

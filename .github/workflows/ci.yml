@@ -1,0 +1,139 @@
+# PLAN.md A4 -- three-target build and test on every push, both profiles.
+#
+# Six jobs. All six must be green; this is the floor the replay gate (phase F)
+# is later built on top of.
+name: CI
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Deliberately NOT setting RUSTFLAGS or CARGO_ENCODED_RUSTFLAGS. Each one
+  # REPLACES the per-target flags in .cargo/config.toml rather than appending to
+  # them, and CARGO_ENCODED_RUSTFLAGS wins over RUSTFLAGS. Either would unpin
+  # -Ctarget-cpu. The guard step below asserts both are unset.
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / ${{ matrix.profile }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # Never cancel siblings. When a determinism problem appears, "which
+      # platforms disagree" is the first question, and fail-fast hides the answer.
+      fail-fast: false
+      matrix:
+        include:
+          # Runner labels are pinned to a specific image version rather than
+          # `*-latest`. GitHub-hosted runners cannot be pinned by digest -- that
+          # is a container concept and there are no macOS or Windows containers
+          # -- so a version label is the strongest available pin. The exact
+          # image is recorded in the environment fingerprint (ImageOS,
+          # ImageVersion) so a rebuild of the same label is still visible as a
+          # diff when the replay gate goes red.
+          - os: ubuntu-24.04
+            triple: x86_64-unknown-linux-gnu
+          - os: windows-2025
+            triple: x86_64-pc-windows-msvc
+          - os: macos-15
+            triple: aarch64-apple-darwin
+        profile: [debug, release]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Hardening step for later: pin these actions by commit SHA rather than by
+      # tag. A tag is mutable and this workflow is what enforces the gate.
+      - uses: actions/checkout@v5
+
+      - name: Guard -- rustflags overrides must be unset
+        # Before any cargo invocation, so a misconfigured runner fails in seconds
+        # rather than after a full build.
+        run: |
+          failed=0
+          for var in CARGO_ENCODED_RUSTFLAGS RUSTFLAGS; do
+            value="${!var:-}"
+            if [ -n "$value" ]; then
+              echo "$var is set to '$value'." >&2
+              failed=1
+            fi
+          done
+          if [ "$failed" -ne 0 ]; then
+            echo "These replace .cargo/config.toml rustflags rather than appending," >&2
+            echo "which unpins -Ctarget-cpu and puts the replay gate at risk." >&2
+            exit 1
+          fi
+          echo "RUSTFLAGS and CARGO_ENCODED_RUSTFLAGS both unset."
+
+      - name: Install the pinned toolchain
+        # The cargo shim reads rust-toolchain.toml and installs the pin on first use.
+        run: cargo --version
+
+      - name: Preflight (PLAN.md A2, A3)
+        # Asserts the toolchain matches the pin, this host has an explicit
+        # -Ctarget-cpu, no [build] rustflags section exists, and nothing in the
+        # environment overrode any of it. Same command developers run locally --
+        # one implementation, exercised on every push.
+        run: cargo run --locked --quiet --package xtask -- preflight
+
+      - name: Guard -- host triple must match the matrix leg
+        # A runner image that quietly switches architecture (macOS arm64 ->
+        # x86_64) would drop a platform from the gate while every job stayed green.
+        run: |
+          actual=$(rustc -vV | sed -n 's/^host: //p')
+          echo "expected=${{ matrix.triple }} actual=$actual"
+          if [ "${{ matrix.triple }}" != "$actual" ]; then
+            echo "Runner host triple changed. The matrix no longer covers what it claims." >&2
+            exit 1
+          fi
+
+      # --locked everywhere: a committed lock that cargo is free to update on the
+      # fly is a lock in name only, and dependency versions are part of the
+      # determinism guarantee.
+      - name: Build
+        run: cargo build --locked --workspace ${{ matrix.profile == 'release' && '--release' || '' }}
+
+      - name: Test
+        run: cargo test --locked --workspace ${{ matrix.profile == 'release' && '--release' || '' }}
+
+      - name: Environment fingerprint
+        run: |
+          cargo run --locked --quiet --package xtask -- fingerprint \
+            --profile ${{ matrix.profile }} \
+            --out fingerprint-${{ matrix.triple }}-${{ matrix.profile }}.json
+          cat fingerprint-${{ matrix.triple }}-${{ matrix.profile }}.json
+
+      - name: Upload fingerprint
+        uses: actions/upload-artifact@v4
+        with:
+          name: fingerprint-${{ matrix.triple }}-${{ matrix.profile }}
+          path: fingerprint-${{ matrix.triple }}-${{ matrix.profile }}.json
+          if-no-files-found: error
+
+      # PLAN.md B3 -- wire the determinism lint in here once B1 has a body. It is
+      # left commented out rather than enabled because `cargo xtask
+      # lint-determinism` currently exits 1 by design; uncommenting it early
+      # fails the build loudly, which is the intended behaviour.
+      #
+      # - name: Determinism lint
+      #   run: cargo run --locked --quiet --package xtask -- lint-determinism
+
+      # PLAN.md F1 -- once polytope-testsim has a CLI (phase E), record a run
+      # here and upload the hash stream *alongside the fingerprint above*, as one
+      # artifact. The comparison job (F2) then reports both the divergent tick
+      # and which environment variable differed between the platforms that
+      # disagree.
+
+  fmt-clippy:
+    name: fmt + clippy
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings

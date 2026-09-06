@@ -1,0 +1,45 @@
+# Codegen policy, target-feature half (PLAN.md A3, SPEC.md section 7).
+#
+# The pinned baseline exists so that the CPU you build on cannot change the
+# machine code. Without it, a `-C target-cpu=native` picked up from a shell
+# profile, an IDE, or a well-meaning CI tweak would widen the instruction set,
+# change autovectorization, and put the three-platform replay gate at risk for
+# reasons that take days to find. A runner with AVX-512 and a developer laptop
+# without it are the same source file and different vector code.
+#
+# NOT set here: -C target-feature=+fma, and anything fast-math-like. Rust does
+# not contract multiply-add on its own, so FMA can only enter through an
+# explicit `mul_add` call (banned by CLAUDE.md invariant 2) or through a widened
+# target feature set (banned here).
+#
+# THERE IS DELIBERATELY NO [build] rustflags SECTION.
+# Cargo picks exactly one rustflags source: a [target.<triple>] entry REPLACES
+# [build] rather than merging with it. A [build] section here would be dead
+# config on every target listed below and live on every target that is not,
+# which is the worst of both. Every target gets its own explicit entry instead,
+# and `cargo xtask preflight` fails if a [build] section ever appears or if the
+# host triple has no entry.
+#
+# The same replacement semantics apply to the environment: RUSTFLAGS and
+# CARGO_ENCODED_RUSTFLAGS each REPLACE everything below, and
+# CARGO_ENCODED_RUSTFLAGS wins over RUSTFLAGS. Both must be unset. CI asserts
+# it; `cargo xtask preflight` asserts it locally, which is where it matters more.
+
+[target.x86_64-unknown-linux-gnu]
+# x86-64-v2 (SSE4.2 / POPCNT, ~Nehalem and later) rather than the bare x86-64
+# baseline: a fixed floor is what determinism needs, and this one costs nothing
+# in portability while leaving the SPEC.md section 9 budget some room. The point
+# is that it is *fixed*, not that it is minimal -- `native` is what must never
+# appear.
+rustflags = ["-Ctarget-cpu=x86-64-v2"]
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-Ctarget-cpu=x86-64-v2"]
+
+[target.aarch64-apple-darwin]
+# Every Apple Silicon Mac is at least an M1, so this is the equivalent fixed
+# floor for the aarch64 leg.
+rustflags = ["-Ctarget-cpu=apple-m1"]
+
+[alias]
+xtask = "run --quiet --package xtask --"

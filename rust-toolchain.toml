@@ -1,0 +1,12 @@
+# Pinned, not floating. See README.md "Toolchain upgrades".
+#
+# A toolchain bump can change codegen and therefore can change numeric output.
+# Upgrading is a deliberate change that requires a full cross-platform replay
+# verification before merge (PLAN.md A2).
+[toolchain]
+channel = "1.95.0"
+profile = "minimal"
+components = ["rustfmt", "clippy"]
+# Targets are deliberately NOT listed. Every CI runner builds natively for its
+# own host; listing cross-targets here would force every developer to download
+# toolchains they cannot link against anyway.

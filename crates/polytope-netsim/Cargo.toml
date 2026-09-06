@@ -1,0 +1,19 @@
+[package]
+name = "polytope-netsim"
+description = "Turmoil-based deterministic network harness with seed-driven fault injection."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# This crate links std (turmoil and tokio require it), so its determinism rules
+# are enforced by `cargo xtask lint-determinism` rather than by the compiler.
+# The one that matters most: no `Instant::now` anywhere in the test path -- the
+# virtual clock drives the tick, never wall time.
+[dependencies]
+polytope-sim-core.workspace = true
+turmoil.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+polytope-fixed.workspace = true

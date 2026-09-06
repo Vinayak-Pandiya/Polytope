@@ -1,0 +1,75 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/polytope-fixed",
+    "crates/polytope-sim-core",
+    "crates/polytope-netsim",
+    "crates/polytope-testsim",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.95.0"
+publish = false
+
+[workspace.dependencies]
+# Internal.
+polytope-fixed = { path = "crates/polytope-fixed" }
+polytope-sim-core = { path = "crates/polytope-sim-core" }
+
+# The hash function. `default-features = false` drops std so that the sim crates
+# stay `no_std` (see the crate-level docs in polytope-fixed for why that matters).
+blake3 = { version = "1.8", default-features = false }
+
+# Test and tooling only. None of these may appear in a sim crate's
+# `[dependencies]` -- only in `[dev-dependencies]` or in xtask.
+proptest = "1.11"
+criterion = "0.8"
+clap = { version = "4.6", features = ["derive"] }
+anyhow = "1.0"
+walkdir = "2.5"
+cargo_metadata = "0.23"
+syn = { version = "2.0", features = ["full", "visit", "extra-traits"] }
+toml = "1.1"
+serde_json = "1.0"
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
+turmoil = "0.7"
+tokio = { version = "1.53", features = ["rt", "io-util", "net", "macros", "sync", "time"] }
+
+# ---------------------------------------------------------------------------
+# Codegen policy (PLAN.md A3, SPEC.md Section 7)
+#
+# Rust has no -ffast-math equivalent and does not contract to FMA on its own, so
+# the float-related risk here is not the profile settings -- it is the target
+# feature set, which is pinned in .cargo/config.toml instead.
+#
+# What the profiles control is the *other* half of SPEC.md Section 7: both
+# profiles must be tested, because their overflow behaviour differs, and release
+# codegen must be reproducible build-to-build.
+# ---------------------------------------------------------------------------
+
+[profile.dev]
+# Explicit rather than defaulted: the test suite relies on debug builds trapping
+# on any integer overflow that escaped a saturating/checked path. If this ever
+# flips to false, a whole class of Fx bugs stops being caught.
+overflow-checks = true
+debug = true
+
+[profile.release]
+# Also explicit. Release is where `checked_*` variants must be relied on rather
+# than the overflow trap -- that difference is the reason VERIFICATION.md
+# requires the suite to run in both profiles.
+overflow-checks = false
+# One codegen unit: identical inputs produce identical machine code. With more
+# than one, function-to-unit assignment can shift between builds and change
+# inlining, which is a variable we do not want anywhere near the replay gate.
+codegen-units = 1
+# ThinLTO is semantics-preserving under strict IEEE (LLVM will not reassociate
+# floats without fast-math) and it buys back the cross-crate inlining that
+# codegen-units = 1 alone does not.
+lto = "thin"
+# Line tables only. Cheap, and a divergence diagnostic that can name a source
+# line is worth far more here than the few percent of binary size.
+debug = 1

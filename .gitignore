@@ -1,0 +1,10 @@
+/target/
+**/*.rs.bk
+
+# Local run output from the testsim CLI.
+/*.log
+/hashes.txt
+
+# NOTE: Cargo.lock is deliberately committed. Dependency versions are part of the
+# determinism guarantee -- an unpinned patch bump to a transitive dependency can
+# change numeric output, and "it reproduced last week" is not a guarantee.

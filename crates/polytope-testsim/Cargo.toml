@@ -1,0 +1,15 @@
+[package]
+name = "polytope-testsim"
+description = "Toy bouncing-body simulation used only as a subject for the replay harness."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# A fixture, not a prototype of the physics engine. Target is under ~500 lines
+# and boring (SPEC.md section 3).
+[dependencies]
+polytope-fixed.workspace = true
+polytope-sim-core.workspace = true
+clap.workspace = true
+anyhow.workspace = true
