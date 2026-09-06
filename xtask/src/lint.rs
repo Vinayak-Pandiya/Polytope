@@ -1,0 +1,414 @@
+//! `cargo xtask lint-determinism` -- PLAN.md B1 and B2.
+//!
+//! Three checks that fail the build together:
+//!
+//! 1. **Source rules.** Every `.rs` file in every sim crate is parsed and walked
+//!    against the rules in `SPEC.md` section 8. See [`rules`].
+//! 2. **Layering.** The dependency graph is compared against the one `SPEC.md`
+//!    section 2 declares, and no sim crate may reach a presentation crate.
+//! 3. **Dependency audit.** The normal-dependency closure of every sim crate is
+//!    scanned for `mul_add` and libm usage. See [`audit`].
+
+pub mod audit;
+pub mod rules;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use cargo_metadata::{DependencyKind, Metadata, MetadataCommand};
+use walkdir::WalkDir;
+
+use rules::{Finding, Policy, Rule};
+
+/// Workspace members that are tooling rather than simulation.
+///
+/// Everything else in the workspace is linted by default. A new sim crate is
+/// therefore covered the moment it is added, rather than the moment somebody
+/// remembers to list it -- the failure mode of an allowlist is a crate that is
+/// silently exempt.
+const NOT_LINTED: &[&str] = &["xtask"];
+
+/// Paths that get a rule set other than [`Policy::Fixed`], relative to the repo
+/// root with forward slashes. Longest matching prefix wins.
+const POLICY_OVERRIDES: &[(&str, Policy)] = &[
+    // PLAN.md E1b -- the strict-`f64` variant of the toy simulation. Declared
+    // here before the code exists on purpose: the lint dictates where it goes,
+    // rather than being retrofitted around wherever it landed.
+    ("crates/polytope-testsim/src/strict_f64", Policy::StrictF64),
+];
+
+/// Crates that mean rendering, windowing, audio or input has entered the sim
+/// domain. Prefix-matched, so `bevy_render` is caught by `bevy`.
+///
+/// A denylist cannot be complete. It is a tripwire for the obvious cases; the
+/// declared-edge check below is what actually locks the graph down.
+const PRESENTATION_CRATES: &[&str] = &[
+    "bevy",
+    "wgpu",
+    "winit",
+    "egui",
+    "eframe",
+    "sdl2",
+    "glutin",
+    "glium",
+    "raylib",
+    "macroquad",
+    "ggez",
+    "gilrs",
+    "rodio",
+    "cpal",
+    "image",
+];
+
+/// The dependency graph `SPEC.md` section 2 declares, as edges between workspace
+/// members. Any internal edge not listed here is a finding, in both directions:
+/// a missing edge means the spec changed without the lint noticing, and an extra
+/// one means the layering was broken.
+const DECLARED_INTERNAL_EDGES: &[(&str, &[&str])] = &[
+    ("polytope-fixed", &[]),
+    ("polytope-sim-core", &["polytope-fixed"]),
+    ("polytope-netsim", &["polytope-sim-core"]),
+    ("polytope-testsim", &["polytope-fixed", "polytope-sim-core"]),
+];
+
+/// `polytope-fixed` is the base of everything, and every dependency added to it
+/// is a determinism risk the whole engine inherits forever. This is a
+/// VERIFICATION.md exit criterion, enforced rather than reviewed.
+const POLYTOPE_FIXED_ALLOWED_DEPS: &[&str] = &["blake3"];
+
+pub fn run(root: &Path) -> Result<()> {
+    // One metadata call, resolved graph included: the audit needs it, and
+    // shelling out to cargo twice is the slowest thing this command does.
+    let metadata = MetadataCommand::new()
+        .manifest_path(root.join("Cargo.toml"))
+        .exec()
+        .context("running `cargo metadata`")?;
+
+    let sim_crates: BTreeSet<String> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|p| p.name.to_string())
+        .filter(|name| !NOT_LINTED.contains(&name.as_str()))
+        .collect();
+
+    let mut findings = scan_sources(root, &metadata)?;
+    findings.sort();
+
+    let layering = check_layering(&metadata)?;
+    let offenders = audit::run(&metadata, &sim_crates)?;
+
+    if findings.is_empty() && layering.is_empty() && offenders.is_empty() {
+        return Ok(());
+    }
+
+    report(root, &findings, &layering, &offenders);
+    bail!(
+        "determinism lint failed: {} source finding(s), {} layering finding(s), \
+         {} dependency offender(s)",
+        findings.len(),
+        layering.len(),
+        offenders.len()
+    );
+}
+
+fn scan_sources(root: &Path, metadata: &Metadata) -> Result<Vec<Finding>> {
+    let mut findings = Vec::new();
+    let mut scanned = 0usize;
+
+    for crate_dir in linted_crate_dirs(metadata)? {
+        for entry in WalkDir::new(&crate_dir)
+            .into_iter()
+            .filter_entry(|e| e.file_name() != "target")
+        {
+            let entry = entry.with_context(|| format!("walking {}", crate_dir.display()))?;
+            let path = entry.path();
+            if !path.is_file() || path.extension().is_none_or(|ext| ext != "rs") {
+                continue;
+            }
+
+            let source = std::fs::read_to_string(path)
+                .with_context(|| format!("reading {}", path.display()))?;
+            let relative = relative_slash_path(root, path);
+            let policy = policy_for(&relative);
+
+            findings.extend(
+                rules::scan(Path::new(&relative), &source, policy)
+                    .with_context(|| format!("parsing {relative}"))?,
+            );
+            scanned += 1;
+        }
+    }
+
+    // A walk that finds nothing is indistinguishable from a clean workspace in
+    // the exit code, and it is the likelier of the two after a directory rename.
+    if scanned == 0 {
+        bail!(
+            "the lint scanned 0 source files. Either the sim crates moved or the \
+             walk is broken -- this is a lint failure, not a clean run."
+        );
+    }
+
+    Ok(findings)
+}
+
+/// Directories of every workspace member that is not tooling.
+fn linted_crate_dirs(metadata: &Metadata) -> Result<Vec<std::path::PathBuf>> {
+    let mut dirs = Vec::new();
+    for package in metadata.workspace_packages() {
+        if NOT_LINTED.contains(&package.name.as_str()) {
+            continue;
+        }
+        let dir = package
+            .manifest_path
+            .parent()
+            .context("workspace member has no directory")?;
+        dirs.push(dir.to_owned().into_std_path_buf());
+    }
+    dirs.sort();
+    Ok(dirs)
+}
+
+fn policy_for(relative: &str) -> Policy {
+    POLICY_OVERRIDES
+        .iter()
+        .filter(|(prefix, _)| relative.starts_with(prefix))
+        .max_by_key(|(prefix, _)| prefix.len())
+        .map_or(Policy::Fixed, |(_, policy)| *policy)
+}
+
+fn relative_slash_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn check_layering(metadata: &Metadata) -> Result<Vec<String>> {
+    let members: BTreeSet<String> = metadata
+        .workspace_packages()
+        .iter()
+        .map(|p| p.name.to_string())
+        .collect();
+
+    let mut problems = Vec::new();
+
+    for package in metadata.workspace_packages() {
+        let name = package.name.to_string();
+        if NOT_LINTED.contains(&name.as_str()) {
+            continue;
+        }
+
+        let normal_deps: BTreeSet<String> = package
+            .dependencies
+            .iter()
+            .filter(|d| d.kind == DependencyKind::Normal)
+            .map(|d| d.name.clone())
+            .collect();
+
+        for dep in &normal_deps {
+            if let Some(hit) = PRESENTATION_CRATES
+                .iter()
+                .find(|prefix| dep.starts_with(*prefix))
+            {
+                problems.push(format!(
+                    "{name} depends on {dep}, which matches the presentation crate \
+                     `{hit}`. Rendering, windowing, audio and input do not belong in \
+                     the sim domain (SPEC.md 8)."
+                ));
+            }
+        }
+
+        if name == "polytope-fixed" {
+            let allowed: BTreeSet<String> = POLYTOPE_FIXED_ALLOWED_DEPS
+                .iter()
+                .map(|s| (*s).to_owned())
+                .collect();
+            for extra in normal_deps.difference(&allowed) {
+                problems.push(format!(
+                    "polytope-fixed depends on {extra}. It may depend on nothing beyond \
+                     core/alloc and the hash function ({}); this is a VERIFICATION.md \
+                     exit criterion.",
+                    POLYTOPE_FIXED_ALLOWED_DEPS.join(", ")
+                ));
+            }
+        }
+
+        let internal: BTreeSet<String> = normal_deps.intersection(&members).cloned().collect();
+        let declared: BTreeSet<String> = DECLARED_INTERNAL_EDGES
+            .iter()
+            .find(|(crate_name, _)| *crate_name == name)
+            .map(|(_, deps)| deps.iter().map(|s| (*s).to_owned()).collect())
+            .unwrap_or_default();
+
+        for extra in internal.difference(&declared) {
+            problems.push(format!(
+                "{name} depends on {extra}, which is not a declared edge. Update \
+                 SPEC.md section 2 and DECLARED_INTERNAL_EDGES together, or remove the \
+                 dependency."
+            ));
+        }
+        for missing in declared.difference(&internal) {
+            problems.push(format!(
+                "{name} no longer depends on {missing}, which SPEC.md section 2 \
+                 declares. The spec and the graph have drifted apart."
+            ));
+        }
+    }
+
+    Ok(problems)
+}
+
+fn report(root: &Path, findings: &[Finding], layering: &[String], offenders: &[audit::Offender]) {
+    let mut by_rule: BTreeMap<Rule, Vec<&Finding>> = BTreeMap::new();
+    for finding in findings {
+        by_rule.entry(finding.rule).or_default().push(finding);
+    }
+
+    for (rule, hits) in &by_rule {
+        eprintln!("\n{} -- {}", rule.name(), rule.why());
+        for hit in hits {
+            eprintln!(
+                "  {}:{}:{}  {}",
+                hit.file.display(),
+                hit.line,
+                hit.column,
+                hit.what
+            );
+        }
+    }
+
+    if !layering.is_empty() {
+        eprintln!("\nlayering -- the dependency graph does not match SPEC.md section 2");
+        for problem in layering {
+            eprintln!("  {problem}");
+        }
+    }
+
+    if !offenders.is_empty() {
+        eprintln!(
+            "\ndependency audit -- a dependency that does this breaks determinism as \
+             thoroughly as we would (SPEC.md 8, PLAN.md B2)"
+        );
+        for line in audit::summarize(offenders) {
+            eprintln!("  {line}");
+        }
+    }
+
+    eprintln!(
+        "\nThese rules have no suppression mechanism: an `allow` attribute does not \
+         silence them.\nIf a rule is wrong, change it deliberately in {} and write down \
+         why (SPEC.md 8).",
+        relative_slash_path(root, &root.join("xtask/src/lint/rules.rs"))
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// PLAN.md B1 acceptance: every rule has a positive and a negative fixture,
+    /// and the lint classifies both correctly. A rule with no negative fixture
+    /// is untested and will drift (VERIFICATION.md 1.5).
+    #[test]
+    fn every_rule_classifies_its_fixtures() {
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+
+        for rule in Rule::ALL {
+            let dir = fixtures.join(rule.name());
+            let policy = fixture_policy(rule);
+
+            let positive = std::fs::read_to_string(dir.join("positive.rs"))
+                .unwrap_or_else(|e| panic!("{}/positive.rs: {e}", rule.name()));
+            let hits = rules::scan(Path::new("positive.rs"), &positive, policy).unwrap();
+            assert!(
+                hits.iter().any(|f| f.rule == rule),
+                "{} did not fire on its positive fixture; found {:?}",
+                rule.name(),
+                hits.iter().map(|f| f.rule).collect::<Vec<_>>()
+            );
+
+            let negative = std::fs::read_to_string(dir.join("negative.rs"))
+                .unwrap_or_else(|e| panic!("{}/negative.rs: {e}", rule.name()));
+            let hits = rules::scan(Path::new("negative.rs"), &negative, policy).unwrap();
+            assert!(
+                hits.is_empty(),
+                "{} negative fixture should be clean under every rule, got {:?}",
+                rule.name(),
+                hits
+            );
+        }
+    }
+
+    /// The no-libm rule needs floats present to be meaningful, so its fixtures
+    /// are written against the variant where floats are legal.
+    fn fixture_policy(rule: Rule) -> Policy {
+        match rule {
+            Rule::Libm => Policy::StrictF64,
+            _ => Policy::Fixed,
+        }
+    }
+
+    /// VERIFICATION.md exit criterion: no attribute anywhere silences these.
+    #[test]
+    fn allow_attributes_do_not_suppress() {
+        let source = r#"
+            #![allow(clippy::all)]
+            #[allow(unused)]
+            #[expect(dead_code)]
+            pub fn f() -> f64 { 1.5 }
+        "#;
+        let hits = rules::scan(Path::new("t.rs"), source, Policy::Fixed).unwrap();
+        assert!(hits.iter().any(|f| f.rule == Rule::Float));
+    }
+
+    /// Code behind a disabled `cfg` still ships in the source tree and can be
+    /// enabled later. The lint scans it.
+    #[test]
+    fn cfg_disabled_code_is_still_scanned() {
+        let source = r#"
+            #[cfg(feature = "never")]
+            pub fn f(x: f64) -> f64 { x.mul_add(2.0, 1.0) }
+        "#;
+        let hits = rules::scan(Path::new("t.rs"), source, Policy::Fixed).unwrap();
+        assert!(hits.iter().any(|f| f.rule == Rule::Fma));
+    }
+
+    /// Under StrictF64 floats are legal and `sqrt` is the one permitted
+    /// intrinsic, but the rest of libm is not (SPEC.md 4.5).
+    #[test]
+    fn strict_f64_permits_sqrt_and_nothing_else() {
+        let clean = "pub fn f(x: f64) -> f64 { x.sqrt() }";
+        assert!(
+            rules::scan(Path::new("t.rs"), clean, Policy::StrictF64)
+                .unwrap()
+                .is_empty()
+        );
+
+        let dirty = "pub fn f(x: f64) -> f64 { x.sin() }";
+        let hits = rules::scan(Path::new("t.rs"), dirty, Policy::StrictF64).unwrap();
+        assert!(hits.iter().any(|f| f.rule == Rule::Libm));
+    }
+
+    /// The same `sin` under Fixed must not fire: polytope-fixed defines
+    /// `Fx::sin` and flagging its own correct implementation would make the lint
+    /// unusable in the crate it exists to protect.
+    #[test]
+    fn fixed_policy_does_not_flag_our_own_transcendentals() {
+        let source = "pub fn f(x: Fx) -> Fx { x.sin() }";
+        let hits = rules::scan(Path::new("t.rs"), source, Policy::Fixed).unwrap();
+        assert!(hits.is_empty(), "unexpected findings: {hits:?}");
+    }
+
+    #[test]
+    fn policy_overrides_prefer_the_longest_prefix() {
+        assert_eq!(
+            policy_for("crates/polytope-testsim/src/main.rs"),
+            Policy::Fixed
+        );
+        assert_eq!(
+            policy_for("crates/polytope-testsim/src/strict_f64/body.rs"),
+            Policy::StrictF64
+        );
+    }
+}

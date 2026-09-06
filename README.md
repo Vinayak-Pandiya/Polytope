@@ -42,7 +42,7 @@ cargo test --locked --workspace --release   # saturation paths differ; run both
 
 cargo xtask preflight                       # verify this machine's build environment
 cargo xtask fingerprint                     # emit that environment as JSON
-cargo xtask lint-determinism                # not implemented yet -- PLAN.md B1
+cargo xtask lint-determinism                # source rules, layering, dependency audit
 cargo xtask crossplat-verify                # not implemented yet -- PLAN.md F2
 
 cargo run -p polytope-testsim -- record --seed 42 --ticks 10000 --out run.log
@@ -50,12 +50,41 @@ cargo run -p polytope-testsim -- replay --log run.log --verify
 cargo run -p polytope-testsim -- hashes --log run.log > hashes.txt
 ```
 
-`lint-determinism` and `crossplat-verify` **exit 1** until their phases land.
-That is deliberate. A placeholder that exits 0 is the dangerous one: someone
-enables the CI step to see whether it works, gets a green check from a lint with
-no body, and the green-washing is now in CI history looking like coverage. A
-check that cannot fail is worse than no check, because the absence of a check is
-visible and a check that always passes is not.
+`crossplat-verify` **exits 1** until PLAN.md F2 lands. That is deliberate: a
+placeholder that exits 0 is the dangerous one, because someone enables the CI
+step to see whether it works, gets a green check from a command with no body, and
+the green-washing is now in CI history looking like coverage. A check that cannot
+fail is worse than no check, since the absence of a check is visible and a check
+that always passes is not.
+
+## Known open finding — the lint is red, correctly
+
+`cargo xtask lint-determinism` currently **fails on a clean checkout**, and the
+finding is real rather than a lint bug.
+
+The transitive dependency audit (PLAN.md B2) reports 83 sites where a dependency
+of `polytope-netsim` calls platform libm on `f64`:
+
+| Package | Reached by | What |
+|---|---|---|
+| `rand_distr` | `polytope-netsim → turmoil → rand_distr` | 65 `.ln()` / `.exp()` / `.powf()` sites in the distributions |
+| `num-traits` | `… → rand_distr → num-traits` | `mul_add`, and a declared `libm` dependency |
+| `rand` | `polytope-netsim → turmoil → rand` | weighted sampling in `seq/index.rs` |
+| `tokio` | `polytope-netsim → tokio` | two `.powf()` in scheduler metrics |
+
+`polytope-fixed`, `polytope-sim-core` and `polytope-testsim` are clean. Every
+offender arrives through the network harness.
+
+This bears directly on PLAN.md G2 and G3, which require that the same seed
+reproduces the same fault pattern *on all three platforms*. Latency and loss
+sampled through `rand_distr`'s float math is not obviously bit-reproducible
+across platform libm implementations.
+
+The lint is deliberately **not wired into CI** while this is open. Turning it on
+now would make every push red, and that pressure is precisely how a tolerance
+gets added; turning it on with the finding suppressed would be the green-washing
+this milestone exists to prevent. The decision on netsim's dependencies is what
+unblocks PLAN.md B3.
 
 ## Build environment
 

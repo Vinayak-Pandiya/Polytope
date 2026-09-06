@@ -79,7 +79,7 @@ jobs:
         # -Ctarget-cpu, no [build] rustflags section exists, and nothing in the
         # environment overrode any of it. Same command developers run locally --
         # one implementation, exercised on every push.
-        run: cargo run --locked --quiet --package xtask -- preflight
+        run: cargo run --locked --release --quiet --package xtask -- preflight
 
       - name: Guard -- host triple must match the matrix leg
         # A runner image that quietly switches architecture (macOS arm64 ->
@@ -103,7 +103,7 @@ jobs:
 
       - name: Environment fingerprint
         run: |
-          cargo run --locked --quiet --package xtask -- fingerprint \
+          cargo run --locked --release --quiet --package xtask -- fingerprint \
             --profile ${{ matrix.profile }} \
             --out fingerprint-${{ matrix.triple }}-${{ matrix.profile }}.json
           cat fingerprint-${{ matrix.triple }}-${{ matrix.profile }}.json
@@ -115,13 +115,25 @@ jobs:
           path: fingerprint-${{ matrix.triple }}-${{ matrix.profile }}.json
           if-no-files-found: error
 
-      # PLAN.md B3 -- wire the determinism lint in here once B1 has a body. It is
-      # left commented out rather than enabled because `cargo xtask
-      # lint-determinism` currently exits 1 by design; uncommenting it early
-      # fails the build loudly, which is the intended behaviour.
+      # PLAN.md B3 -- BLOCKED, not forgotten.
+      #
+      # B1 (source rules, layering) and B2 (transitive dependency audit) are
+      # implemented and their fixtures pass. The lint currently exits 1 on a
+      # clean tree, because the audit found a real problem: polytope-netsim
+      # reaches rand_distr, rand and num-traits through turmoil, and those call
+      # platform libm on f64. That is a genuine determinism finding against
+      # PLAN.md G2/G3 ("the same seed reproduces the same fault pattern
+      # exactly", on all three platforms), not a false positive and not a lint
+      # bug.
+      #
+      # Enabling this step now would make CI red on every push, and the pressure
+      # that creates is exactly how a tolerance gets added. Enabling it with the
+      # finding suppressed would be the green-washing this milestone exists to
+      # prevent. So it stays off until the netsim dependency question is decided,
+      # and the decision is what unblocks B3.
       #
       # - name: Determinism lint
-      #   run: cargo run --locked --quiet --package xtask -- lint-determinism
+      #   run: cargo run --locked --release --quiet --package xtask -- lint-determinism
 
       # PLAN.md F1 -- once polytope-testsim has a CLI (phase E), record a run
       # here and upload the hash stream *alongside the fingerprint above*, as one

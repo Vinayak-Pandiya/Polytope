@@ -12,6 +12,7 @@
 //! absence of a check is visible and a check that always passes is not.
 
 mod buildenv;
+mod lint;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,13 +31,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Enforce the determinism rules in SPEC.md section 8 across the sim crates.
+    /// Enforce the determinism rules in SPEC.md section 8 across the sim crates,
+    /// and check the dependency graph against the one SPEC.md section 2 declares.
     ///
-    /// NOT YET IMPLEMENTED -- see PLAN.md B1. Syn-based AST inspection, not
-    /// grep. Note for B1: the strict-`f64` variant of polytope-testsim
-    /// (PLAN.md E1b) is exempt from the no-float rule and subject to the
-    /// SPEC.md section 4.5 rules instead, so the rule set is per-target, not
-    /// per-crate.
+    /// The transitive dependency audit is PLAN.md B2 and is not here yet.
     LintDeterminism,
 
     /// Compare per-tick hash streams from the three CI platforms byte for byte.
@@ -70,7 +68,7 @@ enum Command {
 
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
-        Command::LintDeterminism => not_implemented("lint not implemented", "PLAN B1"),
+        Command::LintDeterminism => lint::run(&repo_root()),
         Command::CrossplatVerify => {
             not_implemented("cross-platform verification not implemented", "PLAN F2")
         }

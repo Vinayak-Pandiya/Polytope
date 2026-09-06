@@ -42,4 +42,7 @@ rustflags = ["-Ctarget-cpu=x86-64-v2"]
 rustflags = ["-Ctarget-cpu=apple-m1"]
 
 [alias]
-xtask = "run --quiet --package xtask --"
+# --release matters here: `lint-determinism` parses roughly 100 MB of dependency
+# source with syn, and an unoptimized syn takes 39s against 8.5s optimized. A
+# lint slow enough to be annoying is a lint that gets skipped.
+xtask = "run --release --quiet --package xtask --"

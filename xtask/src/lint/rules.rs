@@ -1,0 +1,318 @@
+//! The determinism rules of `SPEC.md` section 8, as a syn AST visitor.
+//!
+//! # Why AST and not grep
+//!
+//! grep gives false negatives on formatting (`f64 :: sin`, a type split across
+//! lines) and false positives inside comments and string literals. A lint that
+//! cries wolf gets bypassed, and a lint that misses gets trusted wrongly. Both
+//! failure modes are fatal for a gate whose entire value is that it has never
+//! been green-washed.
+//!
+//! # There is no suppression mechanism
+//!
+//! This visitor never reads attributes. `#[allow(...)]`, `#[expect(...)]` and
+//! `#[cfg(...)]` are all invisible to it, so an `allow` cannot silence a finding
+//! and code excluded by `cfg` is still scanned. That is the point:
+//! `VERIFICATION.md` requires that no attribute anywhere in the workspace
+//! silences these rules, and the cheapest way to guarantee that is to have no
+//! code path that could. If a rule is wrong, change the rule deliberately and
+//! write down why -- `SPEC.md` section 8.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use syn::spanned::Spanned;
+use syn::visit::{self, Visit};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rule {
+    Float,
+    Fma,
+    Libm,
+    HashIteration,
+    UnorderedReduction,
+    WallClock,
+    GlobalRng,
+}
+
+impl Rule {
+    pub const ALL: [Rule; 7] = [
+        Rule::Float,
+        Rule::Fma,
+        Rule::Libm,
+        Rule::HashIteration,
+        Rule::UnorderedReduction,
+        Rule::WallClock,
+        Rule::GlobalRng,
+    ];
+
+    /// Also the fixture directory name under `xtask/fixtures/`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Rule::Float => "no-float",
+            Rule::Fma => "no-fma",
+            Rule::Libm => "no-libm",
+            Rule::HashIteration => "no-hash-iteration",
+            Rule::UnorderedReduction => "no-unordered-reduction",
+            Rule::WallClock => "no-wall-clock",
+            Rule::GlobalRng => "no-global-rng",
+        }
+    }
+
+    pub fn why(self) -> &'static str {
+        match self {
+            Rule::Float => {
+                "the sim domain is fixed-point; a float here rounds differently on \
+                 different hardware (SPEC.md 4.1)"
+            }
+            Rule::Fma => {
+                "Rust does not contract multiply-add on its own, so `mul_add` is the \
+                 only way FMA enters -- and it changes results (SPEC.md 4.5)"
+            }
+            Rule::Libm => {
+                "platform libm is not bit-reproducible across systems; transcendentals \
+                 come from polytope-fixed (SPEC.md 4.3)"
+            }
+            Rule::HashIteration => {
+                "hash container iteration order is not canonical; use BTreeMap, \
+                 BTreeSet, or an index-ordered Vec (CLAUDE.md invariant 4)"
+            }
+            Rule::UnorderedReduction => {
+                "unordered reduction changes the operation order and therefore the \
+                 result; partition deterministically and merge in index order \
+                 (CLAUDE.md invariant 5)"
+            }
+            Rule::WallClock => {
+                "wall time is an input that differs on every run; the tick is driven by \
+                 the virtual clock (CLAUDE.md invariant 8)"
+            }
+            Rule::GlobalRng => {
+                "randomness is counter-derived from (world_seed, tick, entity, purpose); \
+                 there is no global RNG and no advancement order (SPEC.md 4.4)"
+            }
+        }
+    }
+}
+
+/// Which rule set applies to a source file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// The fixed-point sim domain. Every rule applies.
+    Fixed,
+    /// The strict-IEEE `f64` sim domain (`PLAN.md` E1b).
+    ///
+    /// `NoFloat` is lifted -- floats are the entire point of this variant --
+    /// and every other rule still applies. `NoLibm` gets *stricter* instead:
+    /// with floats legal, `x.sin()` can no longer be ruled out by the absence of
+    /// a float to call it on, so transcendental method names are matched
+    /// directly. `sqrt` is deliberately excluded from that set: IEEE-754
+    /// specifies it exactly, so it is the one intrinsic permitted by
+    /// `SPEC.md` section 4.5.
+    StrictF64,
+}
+
+impl Policy {
+    pub fn rules(self) -> BTreeSet<Rule> {
+        Rule::ALL
+            .into_iter()
+            .filter(|rule| !(self == Policy::StrictF64 && *rule == Rule::Float))
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Finding {
+    pub rule: Rule,
+    pub file: PathBuf,
+    pub line: usize,
+    pub column: usize,
+    /// The source construct that tripped the rule, for the report.
+    pub what: String,
+}
+
+const FLOAT_TYPES: &[&str] = &["f32", "f64"];
+const HASH_TYPES: &[&str] = &["HashMap", "HashSet", "RandomState", "DefaultHasher"];
+const CLOCK_TYPES: &[&str] = &["Instant", "SystemTime"];
+const RNG_PATHS: &[&str] = &["rand", "thread_rng", "random", "OsRng", "getrandom"];
+const RNG_METHODS: &[&str] = &["thread_rng", "random", "random_range", "gen_range"];
+const PARALLEL_METHODS: &[&str] = &[
+    "par_iter",
+    "par_iter_mut",
+    "into_par_iter",
+    "par_bridge",
+    "par_chunks",
+    "par_extend",
+    "par_sort_unstable",
+];
+
+/// Everything libm provides that is *not* exactly specified by IEEE-754.
+///
+/// `sqrt` is absent on purpose; see [`Policy::StrictF64`].
+const LIBM_METHODS: &[&str] = &[
+    "sin",
+    "cos",
+    "tan",
+    "asin",
+    "acos",
+    "atan",
+    "atan2",
+    "sin_cos",
+    "sinh",
+    "cosh",
+    "tanh",
+    "asinh",
+    "acosh",
+    "atanh",
+    "exp",
+    "exp2",
+    "exp_m1",
+    "ln",
+    "ln_1p",
+    "log",
+    "log2",
+    "log10",
+    "powf",
+    "powi",
+    "cbrt",
+    "hypot",
+    "to_degrees",
+    "to_radians",
+];
+
+pub fn scan(file: &Path, source: &str, policy: Policy) -> anyhow::Result<Vec<Finding>> {
+    let ast = syn::parse_file(source)?;
+    let mut scan = Scan {
+        file,
+        policy,
+        enabled: policy.rules(),
+        findings: Vec::new(),
+    };
+    scan.visit_file(&ast);
+
+    // One construct can trip the same rule through several visitor entry points
+    // (a path is visited, then its generic arguments). Report each site once.
+    let mut findings = scan.findings;
+    findings.sort();
+    findings.dedup();
+    Ok(findings)
+}
+
+struct Scan<'a> {
+    file: &'a Path,
+    policy: Policy,
+    enabled: BTreeSet<Rule>,
+    findings: Vec<Finding>,
+}
+
+impl Scan<'_> {
+    fn flag(&mut self, rule: Rule, span: proc_macro2::Span, what: impl Into<String>) {
+        if !self.enabled.contains(&rule) {
+            return;
+        }
+        let start = span.start();
+        self.findings.push(Finding {
+            rule,
+            file: self.file.to_path_buf(),
+            line: start.line,
+            column: start.column + 1,
+            what: what.into(),
+        });
+    }
+
+    /// Shared by path segments and `use` trees, so `use std::time::Instant` and
+    /// `std::time::Instant::now()` are caught by the same rules.
+    fn check_ident(&mut self, ident: &syn::Ident) {
+        let name = ident.to_string();
+        let span = ident.span();
+        if FLOAT_TYPES.contains(&name.as_str()) {
+            self.flag(Rule::Float, span, name.clone());
+        }
+        if name == "libm" {
+            self.flag(Rule::Libm, span, name.clone());
+        }
+        if name == "mul_add" {
+            self.flag(Rule::Fma, span, name.clone());
+        }
+        if HASH_TYPES.contains(&name.as_str()) {
+            self.flag(Rule::HashIteration, span, name.clone());
+        }
+        if CLOCK_TYPES.contains(&name.as_str()) {
+            self.flag(Rule::WallClock, span, name.clone());
+        }
+        if name == "rayon" {
+            self.flag(Rule::UnorderedReduction, span, name.clone());
+        }
+        if RNG_PATHS.contains(&name.as_str()) {
+            self.flag(Rule::GlobalRng, span, name);
+        }
+    }
+}
+
+impl<'ast> Visit<'ast> for Scan<'_> {
+    fn visit_path(&mut self, node: &'ast syn::Path) {
+        let segments: Vec<String> = node
+            .segments
+            .iter()
+            .map(|segment| segment.ident.to_string())
+            .collect();
+
+        for segment in &node.segments {
+            self.check_ident(&segment.ident);
+        }
+
+        // `f64::sin(x)` in an associated-function call. Under `Fixed` the `f64`
+        // segment already trips NoFloat, but under `StrictF64` that rule is off
+        // and this is the form that has to be caught.
+        let touches_float = segments.iter().any(|s| FLOAT_TYPES.contains(&s.as_str()));
+        let touches_libm = segments.iter().any(|s| LIBM_METHODS.contains(&s.as_str()));
+        if touches_float && touches_libm {
+            self.flag(Rule::Libm, node.span(), segments.join("::"));
+        }
+
+        visit::visit_path(self, node);
+    }
+
+    fn visit_use_path(&mut self, node: &'ast syn::UsePath) {
+        self.check_ident(&node.ident);
+        visit::visit_use_path(self, node);
+    }
+
+    fn visit_use_name(&mut self, node: &'ast syn::UseName) {
+        self.check_ident(&node.ident);
+        visit::visit_use_name(self, node);
+    }
+
+    fn visit_use_rename(&mut self, node: &'ast syn::UseRename) {
+        // The original name is what matters; renaming is not an escape hatch.
+        self.check_ident(&node.ident);
+        visit::visit_use_rename(self, node);
+    }
+
+    fn visit_lit_float(&mut self, node: &'ast syn::LitFloat) {
+        self.flag(Rule::Float, node.span(), node.to_string());
+        visit::visit_lit_float(self, node);
+    }
+
+    fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
+        let method = node.method.to_string();
+        let span = node.method.span();
+
+        if method == "mul_add" {
+            self.flag(Rule::Fma, span, format!(".{method}()"));
+        }
+        if PARALLEL_METHODS.contains(&method.as_str()) {
+            self.flag(Rule::UnorderedReduction, span, format!(".{method}()"));
+        }
+        if RNG_METHODS.contains(&method.as_str()) {
+            self.flag(Rule::GlobalRng, span, format!(".{method}()"));
+        }
+        // Only under StrictF64. Under Fixed, `polytope-fixed` legitimately
+        // defines `Fx::sin`, and matching bare method names there would flag the
+        // crate's own correct implementation.
+        if self.policy == Policy::StrictF64 && LIBM_METHODS.contains(&method.as_str()) {
+            self.flag(Rule::Libm, span, format!(".{method}()"));
+        }
+
+        visit::visit_expr_method_call(self, node);
+    }
+}
