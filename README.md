@@ -144,6 +144,33 @@ When the cross-platform comparison fails, the first question is always *which
 variable differed*. The fingerprint turns that from a day of bisecting into a
 diff of two JSON files.
 
+## Transcendental reference tables
+
+`crates/polytope-fixed/reference/` holds the ground truth C4's transcendentals
+are measured against: raw fixed-point integers, one row per sample, computed
+offline at 60 decimal digits with mpmath.
+
+**They are never regenerated in CI.** If they were, a change to an
+implementation and a change to its reference would arrive in the same commit and
+the golden test would pass by construction. The tables move only when a person
+decides they should, and the diff is reviewable because they are committed.
+
+To regenerate:
+
+```bash
+python -m pip install mpmath==1.4.1
+python crates/polytope-fixed/reference/generate.py
+```
+
+The script self-checks its landmarks before writing anything, so a broken run
+leaves no tables behind. A re-run at the same precision is byte-identical, so
+**for anything but a deliberate change the resulting diff must be empty** — if it
+is not, find out why before committing.
+
+A compiler upgrade is not a reason to regenerate. The tables come from mpmath
+and are independent of rustc; if an upgrade makes a golden test fail, the
+implementation changed and the reference did not.
+
 ## Toolchain upgrades
 
 A compiler upgrade can change codegen and therefore can change numeric output.

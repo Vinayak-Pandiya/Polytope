@@ -53,13 +53,16 @@ extern crate std;
 
 mod ang;
 mod fx;
+#[cfg(test)]
+mod reference;
 mod small;
 
 pub use ang::FxAng;
 pub use fx::Fx;
 pub use small::FxSmall;
 
-// PLAN.md C4: CORDIC/polynomial transcendentals.
+// PLAN.md C4: CORDIC/polynomial transcendentals -- golden-tested against
+// crates/polytope-fixed/reference/, see the `reference` module.
 // PLAN.md C5: counter-based PRNG.
 
 use core::fmt::{self, Write as _};

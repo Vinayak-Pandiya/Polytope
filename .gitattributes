@@ -10,9 +10,11 @@
 # Everything is normalized to LF in the repository and checked out as LF.
 * text=auto eol=lf
 
-# Golden vectors and recorded logs are data, never text. Marking them binary
-# stops any future normalization from touching them and stops git from trying to
-# diff them.
+# Recorded logs are data, never text. Marking them binary stops any future
+# normalization from touching them and stops git from trying to diff them.
+#
+# The transcendental reference tables are deliberately NOT here: they are .tsv
+# text so that a regeneration produces a reviewable diff, and the rule above
+# normalizes them to LF like everything else.
 *.log binary
 *.bin binary
-*.vectors binary
