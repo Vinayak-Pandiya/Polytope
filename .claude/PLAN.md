@@ -12,7 +12,8 @@ dependency.
 
 **A1. Workspace skeleton**
 Cargo workspace with the five crates from `SPEC.md` §2, each empty but with correct
-dependency edges declared. `polytope-fixed` depends on nothing but `core` and BLAKE3.
+dependency edges declared. `polytope-fixed` and `polytope-field` depend on nothing;
+BLAKE3 belongs to `polytope-sim-core` alone (see `SPEC.md` §2).
 → *Accept:* `cargo build --workspace` succeeds; dependency graph matches the spec.
 
 **A2. Toolchain pin**

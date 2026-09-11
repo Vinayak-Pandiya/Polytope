@@ -123,7 +123,10 @@ M1 — the whole value of this milestone is that the guarantee is unconditional.
       merge, and **no `allow` attribute anywhere in the workspace silences it**.
 - [ ] Transitive dependency audit passes: no `mul_add`, no libm, in any sim-crate
       dependency path.
-- [ ] `polytope-fixed` depends on nothing beyond `core`/`alloc` and the hash function.
+- [ ] `polytope-fixed` and `polytope-field` depend on nothing beyond `core`/`alloc`, and
+      no crate below `polytope-sim-core` depends on BLAKE3.
+- [ ] `polytope-field` matches Plonky2 on every committed golden vector — field
+      operations (including `reduce128`'s borrow branch), the permutation, and the sponge.
 - [ ] Canonical hashing is insertion-order independent, field-order stable, and
       **tree-shaped** — a single-entity inclusion path verifies against the root.
 - [ ] The PRNG exposes **two derivation paths** with the provability class carried in the

@@ -1,0 +1,15 @@
+[package]
+name = "polytope-field-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Deliberately NOT a workspace member (see `exclude` in the root Cargo.toml).
+# plonky2 is the oracle for polytope-field's golden vectors, and it must never
+# enter the engine's build graph: not its Cargo.lock, not `cargo build
+# --workspace`, not CI. This crate is run by hand to regenerate the tables and
+# has its own lockfile so that regeneration is itself reproducible.
+[dev-dependencies]
+plonky2 = "=1.1.0"
+plonky2_field = "=1.0.0"
+polytope-field = { path = "../polytope-field" }

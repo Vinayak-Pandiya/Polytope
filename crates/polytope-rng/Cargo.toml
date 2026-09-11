@@ -1,0 +1,17 @@
+[package]
+name = "polytope-rng"
+description = "Counter-based, stateless simulation randomness with Provable and Bulk derivation paths."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Exactly these two, and the lint holds it to that. polytope-field supplies
+# Poseidon for the Provable path; polytope-fixed supplies the unit-interval
+# output type.
+[dependencies]
+polytope-fixed.workspace = true
+polytope-field.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

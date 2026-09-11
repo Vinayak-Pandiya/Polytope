@@ -1,4 +1,6 @@
 /target/
+# The plonky2 oracle is outside the workspace, so it has its own target dir.
+/crates/polytope-field-tests/target/
 **/*.rs.bk
 
 # Local run output from the testsim CLI.

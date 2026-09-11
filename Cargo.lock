@@ -609,10 +609,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "polytope-field"
+version = "0.0.0"
+
+[[package]]
 name = "polytope-fixed"
 version = "0.0.0"
 dependencies = [
- "blake3",
  "criterion",
  "proptest",
 ]
@@ -628,11 +631,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "polytope-rng"
+version = "0.0.0"
+dependencies = [
+ "polytope-field",
+ "polytope-fixed",
+ "proptest",
+]
+
+[[package]]
 name = "polytope-sim-core"
 version = "0.0.0"
 dependencies = [
  "blake3",
  "polytope-fixed",
+ "polytope-rng",
  "proptest",
 ]
 

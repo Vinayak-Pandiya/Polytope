@@ -93,15 +93,28 @@ const PRESENTATION_CRATES: &[&str] = &[
 /// one means the layering was broken.
 const DECLARED_INTERNAL_EDGES: &[(&str, &[&str])] = &[
     ("polytope-fixed", &[]),
-    ("polytope-sim-core", &["polytope-fixed"]),
+    ("polytope-field", &[]),
+    ("polytope-rng", &["polytope-fixed", "polytope-field"]),
+    ("polytope-sim-core", &["polytope-fixed", "polytope-rng"]),
     ("polytope-netsim", &["polytope-sim-core"]),
     ("polytope-testsim", &["polytope-fixed", "polytope-sim-core"]),
 ];
 
-/// `polytope-fixed` is the base of everything, and every dependency added to it
-/// is a determinism risk the whole engine inherits forever. This is a
-/// VERIFICATION.md exit criterion, enforced rather than reviewed.
-const POLYTOPE_FIXED_ALLOWED_DEPS: &[&str] = &["blake3"];
+/// External (non-workspace) normal dependencies each foundation crate may have,
+/// exactly. Crates not listed here are unconstrained -- netsim and testsim link
+/// std libraries by design and are policed by the source rules instead.
+///
+/// `polytope-fixed` and `polytope-field` depend on nothing at all. That is a
+/// VERIFICATION.md exit criterion, enforced rather than reviewed: they are the
+/// base of everything, and a dependency added to either is a determinism risk
+/// the whole engine inherits forever. BLAKE3 belongs to state hashing, so it is
+/// allowed in sim-core and nowhere below it.
+const ALLOWED_EXTERNAL_DEPS: &[(&str, &[&str])] = &[
+    ("polytope-fixed", &[]),
+    ("polytope-field", &[]),
+    ("polytope-rng", &[]),
+    ("polytope-sim-core", &["blake3"]),
+];
 
 pub fn run(root: &Path) -> Result<()> {
     // One metadata call, resolved graph included: the audit needs it, and
@@ -263,17 +276,18 @@ fn check_layering(metadata: &Metadata) -> Result<Vec<String>> {
             }
         }
 
-        if name == "polytope-fixed" {
-            let allowed: BTreeSet<String> = POLYTOPE_FIXED_ALLOWED_DEPS
-                .iter()
-                .map(|s| (*s).to_owned())
-                .collect();
-            for extra in normal_deps.difference(&allowed) {
+        if let Some((_, allowed)) = ALLOWED_EXTERNAL_DEPS.iter().find(|(c, _)| *c == name) {
+            let allowed: BTreeSet<String> = allowed.iter().map(|s| (*s).to_owned()).collect();
+            for extra in normal_deps
+                .difference(&members)
+                .filter(|d| !allowed.contains(*d))
+            {
                 problems.push(format!(
-                    "polytope-fixed depends on {extra}. It may depend on nothing beyond \
-                     core/alloc and the hash function ({}); this is a VERIFICATION.md \
-                     exit criterion.",
-                    POLYTOPE_FIXED_ALLOWED_DEPS.join(", ")
+                    "{name} depends on {extra}. Its external dependencies are fixed at \
+                     {{{}}} (ALLOWED_EXTERNAL_DEPS, SPEC.md section 2); a foundation \
+                     crate's dependency is a determinism risk everything above it \
+                     inherits.",
+                    allowed.iter().cloned().collect::<Vec<_>>().join(", ")
                 ));
             }
         }

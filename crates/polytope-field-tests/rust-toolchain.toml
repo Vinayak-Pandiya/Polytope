@@ -1,0 +1,12 @@
+# The oracle's own toolchain, deliberately different from the workspace's.
+#
+# plonky2_field 1.0.0 declares `#![feature(specialization)]` unconditionally, so
+# it only builds on nightly. That is acceptable here and nowhere else: this crate
+# is excluded from the workspace, never runs in CI, and only produces committed
+# data. The engine itself stays on the pinned stable in the root
+# rust-toolchain.toml. Dated rather than floating, so regeneration is
+# reproducible.
+[toolchain]
+channel = "nightly-2026-04-14"
+profile = "minimal"
+components = ["rustfmt"]

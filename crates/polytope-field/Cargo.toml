@@ -1,0 +1,16 @@
+[package]
+name = "polytope-field"
+description = "Goldilocks prime field and the Poseidon permutation, transcribed from Plonky2."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# No dependencies, and the lint holds it to that. Modular arithmetic over a
+# 64-bit prime shares no code and no invariants with polytope-fixed's scaled
+# two's-complement arithmetic, which is why it is its own crate.
+#
+# Correctness is pinned by golden vectors generated from plonky2 itself by
+# crates/polytope-field-tests, which is outside this workspace. plonky2 never
+# enters this crate's build graph.
+[dependencies]

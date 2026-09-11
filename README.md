@@ -12,7 +12,10 @@ shape is what it is).
 
 | Path | Contents |
 |---|---|
-| `crates/polytope-fixed` | `Fx`, `FxSmall`, `FxAng`; transcendentals; counter-based PRNG. `no_std`. |
+| `crates/polytope-fixed` | `Fx`, `FxSmall`, `FxAng`; transcendentals. `no_std`, no dependencies. |
+| `crates/polytope-field` | Goldilocks field, Poseidon — transcribed from Plonky2. `no_std`, no dependencies. |
+| `crates/polytope-rng` | `SimRng`: counter-based randomness, Provable and Bulk paths. `no_std`. |
+| `crates/polytope-field-tests` | Plonky2 oracle for `polytope-field`'s goldens. **Outside the workspace**, own nightly, run by hand. |
 | `crates/polytope-sim-core` | Tick loop, entity storage, canonical tree hashing. `no_std` + `alloc`. |
 | `crates/polytope-netsim` | Turmoil-based deterministic network harness. |
 | `crates/polytope-testsim` | Toy simulation, fixed-point and strict-`f64` variants, used only as a subject for the harness. |
@@ -63,7 +66,7 @@ The lint applies rules per file, by class:
 
 | Class | Crates | Rules |
 |---|---|---|
-| Sim | `polytope-fixed`, `polytope-sim-core`, `polytope-testsim` | All, including the float ban. Dependency-audited. |
+| Sim | `polytope-fixed`, `polytope-field`, `polytope-rng`, `polytope-sim-core`, `polytope-testsim` | All, including the float ban. Dependency-audited. |
 | Strict `f64` | `polytope-testsim/src/strict_f64` | All but the float ban. Dependency-audited. |
 | Determinism-relevant | `polytope-netsim` | Same as strict `f64`. May use std and floats; transcripts must still reproduce across platforms. Audit deferred — see below. |
 | Presentation | none yet | None. May never appear in a sim crate's graph. |
@@ -164,7 +167,7 @@ python crates/polytope-fixed/reference/generate.py
 
 The script self-checks its landmarks before writing anything, so a broken run
 leaves no tables behind. A re-run at the same precision is byte-identical, so
-**for anything but a deliberate change the resulting diff must be empty** � if it
+**for anything but a deliberate change the resulting diff must be empty** — if it
 is not, find out why before committing.
 
 A compiler upgrade is not a reason to regenerate. The tables come from mpmath

@@ -2,11 +2,16 @@
 resolver = "3"
 members = [
     "crates/polytope-fixed",
+    "crates/polytope-field",
+    "crates/polytope-rng",
     "crates/polytope-sim-core",
     "crates/polytope-netsim",
     "crates/polytope-testsim",
     "xtask",
 ]
+# The plonky2 oracle for polytope-field's golden vectors. Excluded so plonky2
+# never enters this workspace's lockfile or build graph; see its Cargo.toml.
+exclude = ["crates/polytope-field-tests"]
 
 [workspace.package]
 version = "0.0.0"
@@ -17,10 +22,12 @@ publish = false
 [workspace.dependencies]
 # Internal.
 polytope-fixed = { path = "crates/polytope-fixed" }
+polytope-field = { path = "crates/polytope-field" }
+polytope-rng = { path = "crates/polytope-rng" }
 polytope-sim-core = { path = "crates/polytope-sim-core" }
 
-# The hash function. `default-features = false` drops std so that the sim crates
-# stay `no_std` (see the crate-level docs in polytope-fixed for why that matters).
+# State hashing only (SPEC.md 5), used by polytope-sim-core and nothing below it.
+# `default-features = false` drops std so that sim-core stays `no_std`.
 blake3 = { version = "1.8", default-features = false }
 
 # Test and tooling only. None of these may appear in a sim crate's

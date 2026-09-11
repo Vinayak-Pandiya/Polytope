@@ -5,7 +5,7 @@ we're building and `PLAN.md` for the ordered task list.
 
 ## What this repo is
 
-The determinism foundation for the Polytope engine. Four crates plus CI. It produces
+The determinism foundation for the Polytope engine. Six crates plus CI. It produces
 no game, no graphics, and no world. It produces a **provable guarantee**: identical
 inputs yield bit-identical outputs on every supported platform.
 
@@ -33,16 +33,22 @@ into CI history where it looks like coverage.
 ## Crate layout and dependency rules
 
 ```
-polytope-fixed      Fx / FxSmall / FxAng, transcendentals, PRNG.  No deps beyond core.
-polytope-sim-core   Tick loop, entity storage, canonical state hashing.  Depends on -fixed.
+polytope-fixed      Fx / FxSmall / FxAng, transcendentals.          deps: none
+polytope-field      Goldilocks + Poseidon, transcribed from Plonky2. deps: none
+polytope-rng        SimRng, Provable and Bulk derivation paths.     deps: -fixed, -field
+polytope-sim-core   Tick loop, entity storage, tree state hashing.  deps: -fixed, -rng, blake3
 polytope-netsim     Turmoil-based deterministic network harness.
 polytope-testsim    Toy sim (bouncing bodies) used only as a subject for the harness.
 xtask               Lint and verification tooling.
 ```
 
-`polytope-fixed` must stay dependency-free apart from `core`/`alloc` and the hash
-function. It is the base of everything; every dependency added here is a determinism
-risk we inherit forever.
+`polytope-fixed` and `polytope-field` must stay dependency-free. They are the base of
+everything; every dependency added there is a determinism risk we inherit forever. The
+lint enforces the exact external dependency set of every foundation crate.
+
+`crates/polytope-field-tests` is **not** a workspace member. It is the Plonky2 oracle
+that generates `polytope-field`'s golden vectors, runs on its own pinned nightly, and is
+run by hand — never in CI.
 
 ## Invariants — never violate these
 
