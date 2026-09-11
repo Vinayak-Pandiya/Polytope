@@ -6,7 +6,7 @@
 # module docstring for the procedure.
 #
 # mpmath 1.4.1, 60 decimal digits,
-# rounded to nearest with ties away from zero.
+# rounded to nearest with ties toward positive infinity.
 #
 # Raw fixed-point representations, never decimal fractions.
 # columns: x_fx_bits  sqrt_fx_bits

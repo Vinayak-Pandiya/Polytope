@@ -103,13 +103,39 @@ code they wrote, before they meet it in code they didn't.
 All in-repo. Fixed iteration counts — never convergence-threshold loops, which are
 input-dependent and therefore a divergence risk.
 
-| Function | Method | Iterations |
-|---|---|---|
-| `sin`, `cos` | CORDIC rotation mode | 32 |
-| `atan2` | CORDIC vectoring mode | 32 |
-| `sqrt` | Integer bit-by-bit or Newton with fixed count | 32 |
-| `exp` | Range reduction + fixed-degree Horner polynomial | degree fixed at compile time |
-| `ln` | Bit-scan for exponent + fixed-degree Horner on mantissa | degree fixed at compile time |
+| Function | Method | Iterations | Measured vs C3 table |
+|---|---|---|---|
+| `sin`, `cos` | CORDIC rotation mode, then one first-order residual correction | 32 | 0 ULP |
+| `atan2` | CORDIC vectoring mode | 32 | ≤ 1 ULP of `FxAng` |
+| `sqrt` | Integer digit-by-digit, one iteration per result bit | **48** | 0 ULP (correctly rounded) |
+| `exp` | `x = k ln2 + r`, degree-20 Taylor by Horner in 128-bit fractions | degree 20 | 0 ULP |
+| `ln` | Bit-scan exponent, mantissa in `[1/√2, √2]`, `2 atanh(s)` series by Horner | 11 terms | 0 ULP |
+
+**`sqrt` runs 48 iterations, not the 32 originally specified.** The digit-by-digit method
+produces one result bit per iteration, and a correctly rounded Q32.32 root of a value up
+to `2^31` has 48 bits (16 integer, 32 fractional). 32 iterations would compute only the
+top 32. The property that matters — a count fixed at compile time, identical for every
+input — is unchanged.
+
+**`sin`/`cos` add a residual correction after the 32 iterations.** The unrotated angle
+left after 32 iterations can be as large as `atan(2^-31)`, which is about 2 ULP of `Fx`
+on its own — at the bound before any rounding. One step of `sin(a+r) ≈ sin a + r cos a`
+shrinks that to order `r²`. It is arithmetic on the result, not a 33rd iteration.
+
+**`exp` needs 128-bit internal fractions.** `Fx`'s ULP is absolute, so a result near
+`2^31` held to `2^-32` is a relative precision of `2^-63`. The polynomial runs in U1.127
+using an exact `128 × 128 → high 128` multiply, and `ln 2` for the range reduction is
+carried at 96 bits.
+
+Rounding is `floor(v · 2^32 + ½)` — nearest, ties toward +∞ — in every function and in
+the C3 tables. Out-of-domain inputs never panic: `sqrt` of a negative is 0, `ln` of zero
+or a negative is `Fx::MIN`, `exp` saturates to `Fx::MAX` above ~21.49 and rounds to 0
+below ~-22.18, and `atan2(0, 0)` is 0.
+
+The irrational constants (CORDIC arctangent table and gain, `π/2`, `ln 2`, `√2`) are
+generated offline by the same script as the tables, into `src/consts.rs`. The rational
+coefficients (`1/k!`, `1/(2k+1)`) are computed in `const` by integer division, since there
+is nothing to transcribe.
 
 **Accuracy target:** ≤ 2 ULP of `Fx` against reference values computed offline at
 arbitrary precision. Reference tables are generated once, checked into the repo, and
