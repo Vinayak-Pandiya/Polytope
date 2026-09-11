@@ -3,10 +3,10 @@
 //! (SPEC.md 4.4).
 #![allow(dead_code)]
 
-use polytope_fixed::SimRng;
+use polytope_rng::{Purpose, SimRng};
 
-const PURPOSE_WANDER: u64 = 0x9E37_79B9;
+const WANDER: Purpose = Purpose::bulk(0x9E37_79B9);
 
 pub fn wander(world_seed: u64, tick: u64, entity: u64) -> u64 {
-    SimRng::bulk(world_seed, tick, entity, PURPOSE_WANDER)
+    SimRng::roll(world_seed, tick, entity, WANDER)
 }

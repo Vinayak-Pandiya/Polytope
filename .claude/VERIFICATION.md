@@ -180,8 +180,8 @@ Containment is by construction rather than by suppression. `polytope-netsim` is 
 denylist of the turmoil entry points that hand the fault schedule to turmoil's RNG
 (`set_message_latency_curve`, `set_fail_rate`, `min`/`max_message_latency`,
 `enable_random_order` and friends). Turmoil supplies the virtual clock and in-memory
-sockets and nothing else; fault schedules are generated from `polytope-fixed`'s
-counter-based PRNG and applied as scripted events at declared ticks.
+sockets and nothing else; fault schedules are generated from `polytope-rng`'s
+counter-based `SimRng` and applied as scripted events at declared ticks.
 
 **G2 is the proof, not the audit.** G2's acceptance already requires that the same seed
 reproduces the same fault pattern on all three platforms. That is strictly stronger

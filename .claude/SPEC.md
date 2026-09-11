@@ -175,6 +175,26 @@ every call site later.
 call site and auditable by grep. Declaring this now is far cheaper than retrofitting the
 distinction across a codebase.
 
+Implemented in `polytope-rng` as `SimRng::roll(world_seed, tick, entity, purpose)`. A
+`Purpose` can only be made by `Purpose::provable(tag)` or `Purpose::bulk(tag)`, so
+`grep Purpose::provable` lists every roll an M8 circuit must reproduce. `SimRng` is an
+uninhabited type — there is no instance and therefore no state.
+
+Both derivations are **protocol**: changing either changes every recorded replay.
+
+- **Bulk.** `hash64(a, b, c, d) = sm(sm(sm(sm(a) ^ b) ^ c) ^ d)`, where `sm(x)` is the
+  first output of a SplitMix64 generator seeded with `x`. Then, literally as above,
+  `seed = sm(hash64(world_seed, tick, entity, tag))` and `value = sm(seed)`. Uniform over
+  `u64`. `sm` is pinned to SplitMix64's published reference outputs.
+- **Provable.** Each of `(world_seed, tick, entity, tag)` split into two 32-bit limbs,
+  low then high, in argument order: eight Goldilocks elements, each below `2^32 < p`, so
+  the encoding is injective and cheap to range-check in-circuit. `value` is the first
+  element of Plonky2's `PoseidonHash::hash_no_pad` over those eight. Uniform over
+  `[0, p)`; the missing top `2^32 - 1` values of `u64` are a `2^-32` bias no roll can
+  observe. Pinned by known answers computed by Plonky2 itself.
+
+`SimRng::roll_unit` returns the roll's top 32 bits as an `Fx` in `[0, 1)`.
+
 ### 4.5 Strict `f64` determinism
 
 The physics domain runs on `f64`. IEEE-754 specifies add, subtract, multiply, divide and

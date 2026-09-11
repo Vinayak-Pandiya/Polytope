@@ -1,4 +1,4 @@
-# field_ops.tsv -- polytope-field golden vectors, computed by plonky2 1.1.0.
+# field_ops.tsv -- golden vectors computed by plonky2 1.1.0.
 #
 # GENERATED FILE. Do not edit by hand, and do not regenerate in CI.
 # Regenerate with crates/polytope-field-tests:

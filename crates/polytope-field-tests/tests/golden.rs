@@ -3,7 +3,8 @@
 //! Three tests:
 //!
 //! - `generate` (ignored) writes the golden tables into
-//!   `crates/polytope-field/reference/`. Run it by hand:
+//!   `crates/polytope-field/reference/`, plus the Provable-roll known answers
+//!   into `crates/polytope-rng/reference/`. Run it by hand:
 //!   `cargo test --test golden -- --ignored generate`
 //! - `committed_tables_are_current` fails if the committed tables no longer
 //!   match what plonky2 computes, so a stale table is noticed at regeneration
@@ -133,7 +134,7 @@ fn hash_inputs() -> Vec<Vec<u64>> {
 
 fn header(name: &str, columns: &str, rows: usize) -> String {
     format!(
-        "# {name} -- polytope-field golden vectors, computed by plonky2 1.1.0.\n\
+        "# {name} -- golden vectors computed by plonky2 1.1.0.\n\
          #\n\
          # GENERATED FILE. Do not edit by hand, and do not regenerate in CI.\n\
          # Regenerate with crates/polytope-field-tests:\n\
@@ -217,28 +218,86 @@ fn hash_table() -> (String, usize) {
     )
 }
 
-fn tables() -> [(&'static str, String); 3] {
+/// The Provable encoding from polytope-rng, restated here independently: each of
+/// `(world_seed, tick, entity, tag)` as (low 32 bits, high 32 bits), in argument
+/// order. Every limb is below 2^32 < p, so the encoding is injective.
+fn provable_limbs(world: u64, tick: u64, entity: u64, tag: u64) -> [u64; 8] {
+    let mut limbs = [0; 8];
+    for (i, v) in [world, tick, entity, tag].into_iter().enumerate() {
+        limbs[2 * i] = v & EPSILON;
+        limbs[2 * i + 1] = v >> 32;
+    }
+    limbs
+}
+
+/// Known-answer values for `SimRng::roll` on the Provable path, computed by
+/// plonky2's own sponge. This pins the path an M8 circuit has to reproduce to
+/// the circuit's hash, end to end, rather than to our transcription of it.
+fn rng_provable_table() -> String {
+    let mut s = Stream(0x726E_6770_726F_7661); // "rngprova"
+    let mut inputs = vec![
+        [0, 0, 0, 0],
+        [u64::MAX; 4],
+        [u64::MAX, 0, 0, 0],
+        [0, u64::MAX, 0, 0],
+        [0, 0, u64::MAX, 0],
+        [0, 0, 0, u64::MAX],
+        [1, 0, 0, 0],
+        [0, 0, 0, 1],
+    ];
+    for tick in 0..16 {
+        inputs.push([42, tick, 7, 0x10AD]);
+    }
+    for tag in 0..8 {
+        inputs.push([42, 1000, 7, tag]);
+    }
+    for _ in 0..24 {
+        inputs.push([s.next(), s.next(), s.next(), s.next()]);
+    }
+    let mut body = String::new();
+    for [w, t, e, tag] in &inputs {
+        let limbs: Vec<F> = provable_limbs(*w, *t, *e, *tag)
+            .into_iter()
+            .map(f)
+            .collect();
+        let value = c(PoseidonHash::hash_no_pad(&limbs).elements[0]);
+        writeln!(body, "{w}\t{t}\t{e}\t{tag}\t{value}").unwrap();
+    }
+    header(
+        "rng_provable.tsv",
+        "world_seed  tick  entity  tag  value",
+        inputs.len(),
+    ) + &body
+}
+
+fn tables() -> [(PathBuf, String); 4] {
+    let rng_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../polytope-rng/reference");
     [
-        ("field_ops.tsv", field_ops_table().0),
-        ("permutation.tsv", permutation_table().0),
-        ("hash_no_pad.tsv", hash_table().0),
+        (reference_dir().join("field_ops.tsv"), field_ops_table().0),
+        (
+            reference_dir().join("permutation.tsv"),
+            permutation_table().0,
+        ),
+        (reference_dir().join("hash_no_pad.tsv"), hash_table().0),
+        (rng_dir.join("rng_provable.tsv"), rng_provable_table()),
     ]
 }
 
 #[test]
 #[ignore = "regenerates committed golden vectors; run by hand"]
 fn generate() {
-    std::fs::create_dir_all(reference_dir()).unwrap();
-    for (name, contents) in tables() {
-        std::fs::write(reference_dir().join(name), contents).unwrap();
-        println!("wrote {name}");
+    for (path, contents) in tables() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, contents).unwrap();
+        println!("wrote {}", path.display());
     }
 }
 
 #[test]
 fn committed_tables_are_current() {
-    for (name, expected) in tables() {
-        let committed = std::fs::read_to_string(reference_dir().join(name))
+    for (path, expected) in tables() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let committed = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{name}: {e} -- run the `generate` test first"));
         assert!(
             committed.replace("\r\n", "\n") == expected,

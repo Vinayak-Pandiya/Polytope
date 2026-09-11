@@ -95,7 +95,7 @@ impl Rule {
             }
             Rule::NondeterministicApi => {
                 "this entry point hands the fault schedule to the library's own float \
-                 RNG; schedules are generated from polytope-fixed and applied as \
+                 RNG; schedules are generated from polytope-rng and applied as \
                  scripted events at declared ticks (see FORBIDDEN_APIS)"
             }
         }

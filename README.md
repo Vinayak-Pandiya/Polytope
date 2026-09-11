@@ -84,7 +84,7 @@ and it uses `SmallRng`, which rand documents as non-portable.
 
 Containment is structural: turmoil supplies the virtual clock and in-memory sockets and
 nothing else, the entry points that hand the fault schedule to turmoil's own RNG are on
-the lint's denylist, and fault schedules come from `polytope-fixed`'s counter-based PRNG
+the lint's denylist, and fault schedules come from `polytope-rng`'s counter-based `SimRng`
 as scripted events at declared ticks.
 
 **PLAN.md G2 is the proof, not the audit.** Its acceptance already requires the same seed
