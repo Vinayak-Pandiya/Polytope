@@ -30,6 +30,7 @@ polytope-field = { path = "crates/polytope-field" }
 polytope-hash-derive = { path = "crates/polytope-hash-derive" }
 polytope-rng = { path = "crates/polytope-rng" }
 polytope-sim-core = { path = "crates/polytope-sim-core" }
+polytope-testsim = { path = "crates/polytope-testsim" }
 
 # State hashing only (SPEC.md 5), used by polytope-sim-core and nothing below it.
 # `default-features = false` drops std so that sim-core stays `no_std`.

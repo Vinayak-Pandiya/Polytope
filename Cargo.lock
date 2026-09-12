@@ -617,6 +617,8 @@ dependencies = [
  "polytope-field",
  "polytope-fixed",
  "polytope-rng",
+ "polytope-sim-core",
+ "polytope-testsim",
 ]
 
 [[package]]

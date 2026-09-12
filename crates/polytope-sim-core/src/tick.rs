@@ -136,6 +136,29 @@ pub fn step<C: CanonicalHash>(world: &mut World<C>, schedule: Schedule<C>, input
     }
 }
 
+/// Runs one whole tick: every system in declared order, then the state root,
+/// then the tick counter.
+///
+/// The order is the contract. The root for tick `n` describes the state at the
+/// *end* of tick `n`, so it is taken after the systems and before the counter
+/// moves; a caller that hand-rolled this and advanced first would produce a
+/// stream offset by one tick and matching nobody.
+///
+/// [`replay`] is this function in a loop. It is public because a caller that
+/// wants to observe the world between ticks -- a test asserting an invariant, a
+/// harness sampling state -- would otherwise have to reimplement the contract,
+/// and `World::advance` is deliberately not public so that it cannot.
+pub fn advance_tick<C: CanonicalHash>(
+    world: &mut World<C>,
+    schedule: Schedule<C>,
+    input: &TickInput,
+) -> Hash {
+    step(world, schedule, input);
+    let root = world.state_root();
+    world.advance();
+    root
+}
+
 /// Drives `world` through `ticks` ticks of `recording`, returning the per-tick
 /// state root stream.
 ///
@@ -161,9 +184,7 @@ pub fn replay<C: CanonicalHash>(
             tick,
             entries: recording.ticks(),
         })?;
-        step(world, schedule, input);
-        stream.push(world.state_root());
-        world.advance();
+        stream.push(advance_tick(world, schedule, input));
     }
     Ok(stream)
 }

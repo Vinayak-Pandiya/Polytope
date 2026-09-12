@@ -58,8 +58,15 @@ pub use hash::{
     CHUNK_INDEX, CanonicalHash, FieldSink, Hash, InclusionProof, chunk_root, leaf_hash, world_root,
 };
 pub use polytope_hash_derive::CanonicalHash;
+// Re-exported rather than making consumers depend on `polytope-rng` directly.
+// `SPEC.md` section 2 gives `polytope-testsim` exactly two edges, `-fixed` and
+// `-sim-core`, so a system that wants to roll has to reach `Purpose` through
+// here. Widening the declared graph to hand out a type this crate already
+// depends on would be the wrong repair.
+pub use polytope_rng::{Class, Purpose};
 pub use tick::{
-    Recording, ReplayError, Schedule, System, TICK_HZ, TickInput, replay, step, tick_to_nanos,
+    Recording, ReplayError, Schedule, System, TICK_HZ, TickInput, advance_tick, replay, step,
+    tick_to_nanos,
 };
 pub use world::{Roller, World};
 

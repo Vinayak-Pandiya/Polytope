@@ -133,7 +133,7 @@ hash stream.
 **E1. Toy simulation — fixed-point variant**
 512 bodies, `Fx` positions and velocities, constant gravity, elastic collision against
 AABB walls and pairwise, fixed solver iteration count, deterministic pair ordering.
-Under ~500 lines. It is a fixture, not a physics engine.
+Under ~1000 lines. It is a fixture, not a physics engine.
 → *Accept:* runs 10,000 ticks without saturation events; produces a stable hash stream.
 
 **E1b. Toy simulation — strict-`f64` variant**

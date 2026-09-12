@@ -46,8 +46,31 @@ comparison flatters `f64` and `Fx` still passes.
 
 **Transcendentals within 3× of libm — missed, on all five.** 7.1× to 51.9×.
 
-**512 bodies at ≥1000 ticks/second — not yet measurable.** `polytope-testsim`
-arrives in Phase E. This line stays open.
+**512 bodies at ≥1000 ticks/second — met, with room.** Measured now that
+Phase E exists: `polytope-testsim` sustains **2,479 ticks/second** on the
+fixed-point variant (E1) and **2,786 ticks/second** on the strict-`f64` variant
+(E1b), both single-threaded, both at 512 bodies, both timed through `replay` so
+the figure includes the per-tick state root rather than the solver alone. The
+budget is cleared by 2.5×.
+
+Two notes on how that number was reached. The naive all-pairs solver the spec
+describes measured **411 ticks/second** — 130,816 pair tests per solver pass is
+simply more arithmetic than a 1 ms tick affords in `Fx`. `collide_pairs`
+therefore bins bodies into a uniform grid whose cell is wider than the widest
+possible contact, so the pair *set* is identical to the naive one;
+`grid_finds_every_naive_pair` checks that equivalence against a world the
+simulation actually produced.
+
+The *set* is identical, the visit order is not — the grid walks each body's nine
+neighbouring cells, so for a given body the partners arrive grouped by cell
+rather than by ascending index. Impulses mutate both bodies and a body can be in
+several pairs, so the trajectories differ from what a naive all-pairs loop would
+produce. That is not a determinism concern: the order is a pure function of
+position and index, identical on every platform, which is why the acceptance
+roots are stable. It does mean "swap the grid back out for the naive loop" is a
+protocol change and not a refactor. And E1b being **faster than E1** is the
+expected shape rather than a surprise: the inner loop is dominated by multiply,
+where `Fx`'s `i128` intermediate is the 3.7× this document already accounts for.
 
 ## Why the transcendentals are slower
 

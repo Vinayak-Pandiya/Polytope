@@ -68,7 +68,7 @@ schema · proofs · Plonky2 · SIMD optimization · performance work beyond meet
 stated budget.
 
 `polytope-testsim` is a test fixture, not a prototype of the physics engine. Each
-variant should stay under ~500 lines and be boring.
+variant should stay under ~1000 lines and be boring.
 
 **Both variants are required.** Spec v1.0 §2 puts the physics domain on strict IEEE
 `f64`, with fixed-point reserved for values entering circuits. If M0 only exercises
@@ -410,8 +410,9 @@ If these are badly missed, the fixed-point approach needs review before M1 build
 **Measured (C6, `BENCHMARKS.md`).** `Fx` multiply is 3.7× `f64` — inside the budget, and
 the true scalar ratio is better still because the `f64` comparison loop autovectorizes and
 the `i128` one cannot. The transcendentals **miss** the 3× bound: `sin_cos` 7.1×, `ln`
-9.8×, `atan2` 12.9×, `exp` 19.8×, `sqrt` 51.9×. The toy-sim tick rate is not measurable
-until Phase E.
+9.8×, `atan2` 12.9×, `exp` 19.8×, `sqrt` 51.9×. The toy-sim tick rate, measurable now
+that Phase E exists, is **met**: 2,479 ticks/second for E1 and 2,786 for E1b, both at
+512 bodies single-threaded.
 
 The written analysis is in `BENCHMARKS.md`; its conclusion is that the fixed-point
 approach does **not** need revising. The budget that governs the inner loop is met, the

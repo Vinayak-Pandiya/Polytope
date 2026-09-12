@@ -16,10 +16,18 @@ polytope-fixed.workspace = true
 polytope-f64.workspace = true
 polytope-field.workspace = true
 polytope-rng.workspace = true
+# PLAN.md E1: the third SPEC.md section 9 bullet is the toy sim's tick rate,
+# which was "not measurable until Phase E" and now is.
+polytope-testsim.workspace = true
+polytope-sim-core.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
 
 [[bench]]
 name = "budget"
+harness = false
+
+[[bench]]
+name = "testsim"
 harness = false
