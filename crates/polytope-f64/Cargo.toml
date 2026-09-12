@@ -1,0 +1,17 @@
+[package]
+name = "polytope-f64"
+description = "Strict-IEEE f64 transcendentals with fixed iteration counts, replacing platform libm."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# No dependencies, and the lint holds it to that. This crate links std rather
+# than core because `f64::sqrt` lives in std -- and `sqrt` is the one intrinsic
+# SPEC.md 4.5 permits, because IEEE-754 specifies it exactly.
+#
+# It does not depend on polytope-fixed: it shares that crate's *reference
+# tables* conceptually, but not a line of its code. Fixed-point and f64 are
+# different formats with different algorithms, and a dependency would buy
+# nothing.
+[dependencies]

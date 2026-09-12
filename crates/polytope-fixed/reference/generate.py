@@ -50,6 +50,7 @@ would need floats, and one computed with the crate's own arithmetic would be
 checked against itself.
 """
 
+import struct
 import sys
 from pathlib import Path
 
@@ -246,7 +247,7 @@ def build_atan2():
 BUILDERS = [build_sin_cos, build_sqrt, build_exp, build_ln, build_atan2]
 
 
-def write_table(name, columns, rows):
+def write_table(name, columns, rows, directory=None):
     lines = [
         f"# {name} -- transcendental reference table (PLAN.md C3).",
         "#",
@@ -263,7 +264,9 @@ def write_table(name, columns, rows):
         f"# rows: {len(rows)}",
     ]
     lines.extend("\t".join(str(value) for value in row) for row in rows)
-    (HERE / name).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    ((directory or HERE) / name).write_text(
+        "\n".join(lines) + "\n", encoding="utf-8", newline="\n"
+    )
     return len(rows)
 
 
@@ -356,9 +359,223 @@ def write_constants():
     print("consts.rs: 5 constants + 32-entry CORDIC table")
 
 
+# --------------------------------------------------------------------------
+# polytope-f64 (PLAN.md C7)
+#
+# The f64 domain gets its own tables rather than reusing the Fx ones. An Fx
+# reference pins a result only to 2^-32, which a badly wrong f64 implementation
+# would pass; these pin it to the correctly rounded f64. Inputs and outputs are
+# raw bit patterns, so nothing parses a decimal float on either side.
+# --------------------------------------------------------------------------
+
+F64_DIR = HERE.parent.parent / "polytope-f64"
+
+
+def f64_bits(value):
+    """Nearest f64 to `value`, as its u64 bit pattern."""
+    return int.from_bytes(struct.pack("<d", float(value)), "little")
+
+
+def from_f64_bits(bits):
+    return struct.unpack("<d", int(bits).to_bytes(8, "little"))[0]
+
+
+def split_hi_lo(value):
+    """A Cody-Waite split: `hi` with its low 32 mantissa bits cleared, plus the
+    rounded remainder. `k * hi` is then exact for |k| up to about 2^21, which is
+    what keeps range reduction from losing precision it cannot get back."""
+    hi = from_f64_bits(f64_bits(value) & ~((1 << 32) - 1))
+    return hi, float(mp.mpf(value) - mp.mpf(hi))
+
+
+def split_parts(value, parts, clear_bits=20):
+    """Split `value` into `parts` doubles, each with its low `clear_bits`
+    mantissa bits cleared so that `k * part` is exact for |k| < 2^clear_bits.
+
+    Why more than two parts for pi/2: the reduced argument needs small
+    *relative* error, not just small absolute error. Near a zero of sin the
+    reduced argument is itself tiny, and an absolute error that is negligible
+    against pi/2 is enormous against a residue of 2^-33. Four parts carry pi/2
+    to roughly 130 bits, which keeps the residue accurate to well under an ULP
+    for every double in the supported domain. This is the same problem libm
+    solves with Payne-Hanek; multi-word Cody-Waite is enough over a bounded
+    domain."""
+    remainder = mp.mpf(value)
+    out = []
+    for _ in range(parts - 1):
+        part = from_f64_bits(f64_bits(remainder) & ~((1 << clear_bits) - 1))
+        out.append(part)
+        remainder -= mp.mpf(part)
+    out.append(float(remainder))
+    assert f64_bits(sum(map(mp.mpf, out))) == f64_bits(value), "split does not reconstruct"
+    return out
+
+
+def f64_log_sweep(count, low_exp, high_exp):
+    """Log-spaced positive doubles from 2^low_exp to 2^high_exp."""
+    return [
+        f64_bits(mp.mpf(2) ** (low_exp + (high_exp - low_exp) * mp.mpf(k) / (count - 1)))
+        for k in range(count)
+    ]
+
+
+def f64_linear_sweep(count, low, high):
+    return [
+        f64_bits(mp.mpf(low) + (mp.mpf(high) - mp.mpf(low)) * mp.mpf(k) / (count - 1))
+        for k in range(count)
+    ]
+
+
+def build_f64_sqrt():
+    inputs = dedupe(
+        f64_log_sweep(384, -80, 80)
+        + [f64_bits(0), f64_bits(1), f64_bits(4), f64_bits(mp.mpf(2) ** -1000)],
+        0,
+        1 << 63,
+    )
+    rows = [(x, f64_bits(mp.sqrt(mp.mpf(from_f64_bits(x))))) for x in inputs]
+    return "f64_sqrt.tsv", ("x_bits", "sqrt_bits"), rows
+
+
+def build_f64_exp():
+    # Kept inside [-700, 700]: outside it the true result leaves the normal
+    # range of f64 and the implementation saturates instead.
+    inputs = dedupe(
+        f64_linear_sweep(384, -700, 700)
+        + [f64_bits(v) for v in (0, 1, -1, mp.log(2), -mp.log(2), mp.mpf(1) / 1024)],
+        0,
+        1 << 64,
+    )
+    rows = [(x, f64_bits(mp.e ** mp.mpf(from_f64_bits(x)))) for x in inputs]
+    return "f64_exp.tsv", ("x_bits", "exp_bits"), rows
+
+
+def build_f64_ln():
+    inputs = dedupe(
+        f64_log_sweep(384, -200, 200) + [f64_bits(v) for v in (1, 2, mp.e, mp.sqrt(2))],
+        1,
+        1 << 63,
+    )
+    rows = [(x, f64_bits(mp.log(mp.mpf(from_f64_bits(x))))) for x in inputs]
+    return "f64_ln.tsv", ("x_bits", "ln_bits"), rows
+
+
+def build_f64_sin_cos():
+    # Argument reduction is two-part Cody-Waite, so accuracy holds to about
+    # 2^20; the table stops where the documented domain stops.
+    inputs = dedupe(
+        f64_linear_sweep(384, -(2**20), 2**20)
+        + f64_linear_sweep(192, -8, 8)
+        + [f64_bits(v) for v in (0, mp.pi, -mp.pi, mp.pi / 2, -mp.pi / 2, mp.pi / 4)]
+        + [f64_bits(mp.pi * k / 2) for k in range(-8, 9)],
+        -(1 << 64),
+        1 << 64,
+    )
+    rows = []
+    for x in inputs:
+        radians = mp.mpf(from_f64_bits(x))
+        rows.append((x, f64_bits(mp.sin(radians)), f64_bits(mp.cos(radians))))
+    return "f64_sin_cos.tsv", ("x_bits", "sin_bits", "cos_bits"), rows
+
+
+def build_f64_atan2():
+    magnitudes = [mp.mpf(2) ** e for e in (-40, -8, -1, 0, 1, 8, 40)]
+    signed = [mp.mpf(0)] + [s * m for m in magnitudes for s in (1, -1)]
+    rows = []
+    for y in signed:
+        for x in signed:
+            if y == 0 and x == 0:
+                rows.append((f64_bits(0), f64_bits(0), f64_bits(0)))
+                continue
+            rows.append((f64_bits(y), f64_bits(x), f64_bits(mp.atan2(y, x))))
+    # A few off-grid ratios so the table is not only powers of two.
+    for k in range(1, 48):
+        y, x = mp.mpf(k), mp.mpf(49 - k)
+        rows.append((f64_bits(y), f64_bits(x), f64_bits(mp.atan2(y, x))))
+        rows.append((f64_bits(-y), f64_bits(x), f64_bits(mp.atan2(-y, x))))
+    return "f64_atan2.tsv", ("y_bits", "x_bits", "atan2_bits"), sorted(set(rows))
+
+
+F64_BUILDERS = [
+    build_f64_sqrt,
+    build_f64_exp,
+    build_f64_ln,
+    build_f64_sin_cos,
+    build_f64_atan2,
+]
+
+
+def write_f64_constants():
+    """Emit polytope-f64/src/consts.rs as `f64::from_bits` literals.
+
+    Bit patterns rather than decimal literals: a bit pattern is unambiguous, is
+    auditable against this script, and cannot be quietly perturbed by a
+    formatter."""
+    ln2_hi, ln2_lo = split_hi_lo(mp.log(2))
+    pio2_parts = split_parts(mp.pi / 2, 4)
+
+    scalars = [
+        ("INV_LN2", 1 / mp.log(2), "1 / ln 2, for exp's range reduction."),
+        ("LN2_HI", ln2_hi, "ln 2, high part: low 32 mantissa bits cleared, so\n/// `k * LN2_HI` is exact."),
+        ("LN2_LO", ln2_lo, "ln 2, the rest. Subtracting the two parts separately is what\n/// keeps the reduced argument accurate."),
+        ("INV_PIO2", 2 / mp.pi, "2 / pi, for the sin/cos quadrant count."),
+        ("PI", mp.pi, "pi, for atan2's quadrant fixups."),
+        ("PIO2", mp.pi / 2, "pi/2, rounded once, for atan2 on the y axis."),
+        ("SQRT2", mp.sqrt(2), "sqrt 2: ln folds its mantissa into [1/sqrt 2, sqrt 2]."),
+    ]
+    series = [
+        ("EXP_COEFFS", [mp.mpf(1) / mp.factorial(k) for k in range(15)],
+         "`1/k!`, k = 0..=14. Horner coefficients for `e^r` on\n/// `[-ln2/2, ln2/2]`; the tail is below 2^-56 there."),
+        ("SIN_COEFFS", [(-1) ** k / mp.factorial(2 * k + 1) for k in range(10)],
+         "`(-1)^k / (2k+1)!`. `sin x = x * P(x*x)` on `[-pi/4, pi/4]`."),
+        ("COS_COEFFS", [(-1) ** k / mp.factorial(2 * k) for k in range(10)],
+         "`(-1)^k / (2k)!`. `cos x = Q(x*x)` on `[-pi/4, pi/4]`."),
+        ("ATAN_COEFFS", [mp.mpf((-1) ** k) / (2 * k + 1) for k in range(12)],
+         "`(-1)^k / (2k+1)`. `atan z = z * R(z*z)`, applied after two\n/// angle halvings have brought |z| below tan(pi/16); the tail is then below\n/// 2^-56. Two halvings rather than five: each one costs a divide and a square\n/// root, and those roundings accumulate, while extra polynomial terms do not."),
+        ("LN_COEFFS", [mp.mpf(1) / (2 * k + 1) for k in range(11)],
+         "`1/(2k+1)`. `ln m = 2 s R(s*s)` with `s = (m-1)/(m+1)`."),
+        ("PIO2_PARTS", pio2_parts,
+         "`pi/2` as four doubles, each with its low 20 mantissa bits cleared so\n"
+         "/// that `n * part` is exact for `|n| < 2^20`. Subtracting them in turn\n"
+         "/// reduces an argument against roughly 130 bits of `pi/2`.\n"
+         "///\n"
+         "/// Two parts would be enough for small *absolute* error, and badly wrong\n"
+         "/// near a zero of sin: there the residue is itself tiny, so what is needed\n"
+         "/// is small *relative* error in the residue. Measured with two parts, the\n"
+         "/// worst row of the reference table was out by about 1.3e9 ULP."),
+    ]
+
+    lines = [
+        "//! GENERATED by `../../polytope-fixed/reference/generate.py` -- do not edit by hand.",
+        "//!",
+        f"//! Computed at {mp.mp.dps} decimal digits with mpmath {mp.__version__}, rounded to the",
+        "//! nearest `f64`, and written as bit patterns so that nothing here depends on",
+        "//! decimal-literal parsing.",
+    ]
+    for name, value, doc in scalars:
+        lines += ["", f"/// {doc}", f"pub(crate) const {name}: f64 = f64::from_bits(0x{f64_bits(value):016X});"]
+    for name, values, doc in series:
+        lines += ["", f"/// {doc}", "#[rustfmt::skip]", f"pub(crate) const {name}: [f64; {len(values)}] = ["]
+        lines += [f"    f64::from_bits(0x{f64_bits(v):016X}), // {mp.nstr(mp.mpf(v), 17)}" for v in values]
+        lines.append("];")
+
+    # Sanity: the splits must reconstruct their value to the last bit.
+    assert f64_bits(mp.mpf(ln2_hi) + mp.mpf(ln2_lo)) == f64_bits(mp.log(2)), "ln2 split"
+    assert f64_bits(ln2_hi) & ((1 << 32) - 1) == 0, "ln2 high part not clean"
+    # split_parts already asserts reconstruction; check the exactness condition
+    # that makes `n * part` lossless for the supported quadrant range.
+    for part in pio2_parts[:-1]:
+        assert f64_bits(part) & ((1 << 20) - 1) == 0, "pi/2 part not clean"
+
+    (F64_DIR / "src").mkdir(parents=True, exist_ok=True)
+    (F64_DIR / "src" / "consts.rs").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    print(f"polytope-f64/src/consts.rs: {len(scalars)} scalars, {len(series)} series")
+
+
 def main():
     self_check()
     write_constants()
+    write_f64_constants()
     total = 0
     for builder in BUILDERS:
         name, columns, rows = builder()
@@ -368,7 +585,13 @@ def main():
         )
         total += write_table(name, columns, rows)
         print(f"{name}: {len(rows)} rows")
-    print(f"{total} rows across {len(BUILDERS)} tables")
+    for builder in F64_BUILDERS:
+        name, columns, rows = builder()
+        assert rows, name
+        (F64_DIR / "reference").mkdir(parents=True, exist_ok=True)
+        total += write_table(name, columns, rows, F64_DIR / "reference")
+        print(f"polytope-f64/{name}: {len(rows)} rows")
+    print(f"{total} rows across {len(BUILDERS) + len(F64_BUILDERS)} tables")
 
 
 if __name__ == "__main__":

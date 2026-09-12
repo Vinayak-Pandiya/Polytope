@@ -609,6 +609,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "polytope-benches"
+version = "0.0.0"
+dependencies = [
+ "criterion",
+ "polytope-f64",
+ "polytope-field",
+ "polytope-fixed",
+ "polytope-rng",
+]
+
+[[package]]
+name = "polytope-f64"
+version = "0.0.0"
+
+[[package]]
 name = "polytope-field"
 version = "0.0.0"
 

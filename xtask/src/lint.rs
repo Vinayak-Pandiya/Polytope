@@ -27,7 +27,12 @@ use rules::{Finding, Policy, Rule};
 /// therefore covered the moment it is added, rather than the moment somebody
 /// remembers to list it -- the failure mode of an allowlist is a crate that is
 /// silently exempt.
-const NOT_LINTED: &[&str] = &["xtask"];
+///
+/// `polytope-benches` is here because the SPEC.md section 9 budget is stated
+/// *relative to* `f64` multiply and to libm, so measuring it requires calling
+/// exactly what the sim domain forbids. It ships nothing and nothing depends on
+/// it.
+const NOT_LINTED: &[&str] = &["xtask", "polytope-benches"];
 
 /// Paths that get a rule set other than [`Policy::Fixed`], relative to the repo
 /// root with forward slashes. Longest matching prefix wins.
@@ -36,6 +41,9 @@ const POLICY_OVERRIDES: &[(&str, Policy)] = &[
     // here before the code exists on purpose: the lint dictates where it goes,
     // rather than being retrofitted around wherever it landed.
     ("crates/polytope-testsim/src/strict_f64", Policy::StrictF64),
+    // The strict-f64 utilities themselves (PLAN.md C7). Floats are the whole
+    // point; every other rule applies, and the libm rule gets stricter.
+    ("crates/polytope-f64", Policy::StrictF64),
     // The network harness. Not a sim crate: it may use std and floats, because
     // turmoil and tokio require both, but its transcripts must still be
     // reproducible across all three platforms. See Policy::DeterminismRelevant
@@ -93,6 +101,7 @@ const PRESENTATION_CRATES: &[&str] = &[
 /// one means the layering was broken.
 const DECLARED_INTERNAL_EDGES: &[(&str, &[&str])] = &[
     ("polytope-fixed", &[]),
+    ("polytope-f64", &[]),
     ("polytope-field", &[]),
     ("polytope-rng", &["polytope-fixed", "polytope-field"]),
     ("polytope-sim-core", &["polytope-fixed", "polytope-rng"]),
@@ -111,6 +120,7 @@ const DECLARED_INTERNAL_EDGES: &[(&str, &[&str])] = &[
 /// allowed in sim-core and nowhere below it.
 const ALLOWED_EXTERNAL_DEPS: &[(&str, &[&str])] = &[
     ("polytope-fixed", &[]),
+    ("polytope-f64", &[]),
     ("polytope-field", &[]),
     ("polytope-rng", &[]),
     ("polytope-sim-core", &["blake3"]),

@@ -30,16 +30,18 @@ to merge.
 
 ## 2. Scope
 
-Six crates and a CI configuration.
+Eight crates and a CI configuration.
 
 | Crate | Contents | Dependencies |
 |---|---|---|
 | `polytope-fixed` | `Fx`, `FxSmall`, `FxAng`; CORDIC/polynomial transcendentals | none |
 | `polytope-field` | Goldilocks prime field; Poseidon permutation and sponge | none |
 | `polytope-rng` | `SimRng` — counter-based randomness, both derivation paths (§4.4) | `-fixed`, `-field` |
+| `polytope-f64` | Strict-IEEE `f64` transcendentals, fixed iteration counts (§4.5) | none |
 | `polytope-sim-core` | Fixed-rate tick loop, entity storage with stable IDs, canonical state hashing | `-fixed`, `-rng`, BLAKE3 |
-| `polytope-netsim` | Turmoil-based deterministic network harness with fault injection |
-| `polytope-testsim` | Toy bouncing-body simulation in **two variants — fixed-point and strict-`f64`** — used only as a subject for the harness |
+| `polytope-netsim` | Turmoil-based deterministic network harness with fault injection | `-sim-core`, turmoil, tokio |
+| `polytope-testsim` | Toy bouncing-body simulation in **two variants — fixed-point and strict-`f64`** — used only as a subject for the harness | `-fixed`, `-sim-core` |
+| `polytope-benches` | Criterion benchmarks against §9 | tooling |
 | `xtask` | Determinism lint, cross-platform hash comparison | tooling |
 
 **Why `polytope-field` is not part of `polytope-fixed`.** Fixed-point arithmetic is
@@ -216,6 +218,20 @@ Rules for `f64` sim code, identical in spirit to the fixed-point rules:
 `sqrt` is the one exception to the no-intrinsics rule, and it is exact by the standard
 rather than by convention.
 
+Implemented in `polytope-f64`, whose crate documentation carries the authoritative
+permitted-operation list: the four arithmetic operations, `sqrt`, comparison, negation,
+`to_bits`/`from_bits`, the classification predicates, `as` casts, and that crate's own
+functions. Everything else is forbidden and the lint enforces it — under the strict-`f64`
+policy it matches transcendental method names directly, since with floats legal it can no
+longer rule out `x.sin()` by the absence of a float to call it on.
+
+`sin`, `cos`, `atan2`, `exp` and `ln` are provided there, golden-tested against
+correctly-rounded `f64` references rather than against the Q32.32 tables — an Fx
+reference pins a result only to 2^-32, which a badly wrong `f64` implementation would
+pass. Out-of-domain input saturates: no function in that crate returns a NaN or an
+infinity, for any input, which matters because a NaN's payload bits are not specified and
+it spreads through every later operation.
+
 ### 4.6 Prefer squared magnitudes
 
 Movement-bound verification at M8 compares distance against `v_max × Δt`. Comparing
@@ -358,3 +374,16 @@ Not a performance milestone, but the numbers must not be absurd:
   reference machine.
 
 If these are badly missed, the fixed-point approach needs review before M1 builds on it.
+
+**Measured (C6, `BENCHMARKS.md`).** `Fx` multiply is 3.7× `f64` — inside the budget, and
+the true scalar ratio is better still because the `f64` comparison loop autovectorizes and
+the `i128` one cannot. The transcendentals **miss** the 3× bound: `sin_cos` 7.1×, `ln`
+9.8×, `atan2` 12.9×, `exp` 19.8×, `sqrt` 51.9×. The toy-sim tick rate is not measurable
+until Phase E.
+
+The written analysis is in `BENCHMARKS.md`; its conclusion is that the fixed-point
+approach does **not** need revising. The budget that governs the inner loop is met, the
+transcendental multiples cost a fraction of a percent of a 33 ms tick at 512 bodies, and
+§4.6's squared-magnitude idiom already keeps the worst case (`sqrt`) out of the hot path.
+`polytope-f64` measures 0.99–3.44× libm, so the `f64` physics domain pays almost nothing
+for refusing libm.

@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/polytope-fixed",
+    "crates/polytope-benches",
+    "crates/polytope-f64",
     "crates/polytope-field",
     "crates/polytope-rng",
     "crates/polytope-sim-core",
@@ -22,6 +24,7 @@ publish = false
 [workspace.dependencies]
 # Internal.
 polytope-fixed = { path = "crates/polytope-fixed" }
+polytope-f64 = { path = "crates/polytope-f64" }
 polytope-field = { path = "crates/polytope-field" }
 polytope-rng = { path = "crates/polytope-rng" }
 polytope-sim-core = { path = "crates/polytope-sim-core" }

@@ -5,7 +5,7 @@ we're building and `PLAN.md` for the ordered task list.
 
 ## What this repo is
 
-The determinism foundation for the Polytope engine. Six crates plus CI. It produces
+The determinism foundation for the Polytope engine. Eight crates plus CI. It produces
 no game, no graphics, and no world. It produces a **provable guarantee**: identical
 inputs yield bit-identical outputs on every supported platform.
 
@@ -26,9 +26,11 @@ cargo xtask crossplat-verify           # compares hash streams from CI artifacts
 cargo xtask fingerprint                # build environment as JSON, attached to artifacts
 ```
 
-`lint-determinism` and `crossplat-verify` exit 1 until PLAN B1 and F2 land. A
-placeholder gate must fail loudly; one that exits 0 puts a meaningless green check
-into CI history where it looks like coverage.
+`crossplat-verify` exits 1 until PLAN F2 lands. A placeholder gate must fail loudly; one
+that exits 0 puts a meaningless green check into CI history where it looks like coverage.
+
+`cargo bench -p polytope-benches` measures the SPEC 9 budget; results and verdict are in
+`BENCHMARKS.md`.
 
 ## Crate layout and dependency rules
 
@@ -36,9 +38,11 @@ into CI history where it looks like coverage.
 polytope-fixed      Fx / FxSmall / FxAng, transcendentals.          deps: none
 polytope-field      Goldilocks + Poseidon, transcribed from Plonky2. deps: none
 polytope-rng        SimRng, Provable and Bulk derivation paths.     deps: -fixed, -field
+polytope-f64        Strict-IEEE f64 transcendentals (SPEC 4.5).     deps: none
 polytope-sim-core   Tick loop, entity storage, tree state hashing.  deps: -fixed, -rng, blake3
 polytope-netsim     Turmoil-based deterministic network harness.
 polytope-testsim    Toy sim (bouncing bodies) used only as a subject for the harness.
+polytope-benches    Criterion benchmarks against SPEC 9.           tooling, not linted
 xtask               Lint and verification tooling.
 ```
 
@@ -52,13 +56,16 @@ run by hand — never in CI.
 
 ## Invariants — never violate these
 
-1. **No `f32` or `f64` anywhere in `polytope-fixed`, `-sim-core`, or `-testsim`.**
+1. **No `f32` or `f64` anywhere in `polytope-fixed`, `-field`, `-rng`, `-sim-core`, or the
+   fixed-point half of `-testsim`.** `polytope-f64` and `-testsim/src/strict_f64` are the
+   two places floats are legal, and there only the operations in `SPEC.md` §4.5 are.
    Not in tests, not in debug output, not "temporarily". The lint enforces it; do not
    add allow attributes to get around it.
 2. **No `mul_add`.** Rust defaults to strict IEEE with no FMA contraction, so fused
    multiply-add only enters through explicit calls. Never call it.
-3. **No platform libm.** All transcendentals come from `polytope-fixed`. Never
-   `f64::sin`, never a `libm` crate.
+3. **No platform libm.** Fixed-point transcendentals come from `polytope-fixed`, `f64`
+   ones from `polytope-f64`. Never `f64::sin`, never a `libm` crate. `f64::sqrt` is the
+   single exception, because IEEE-754 specifies it exactly.
 4. **No `HashMap` or `HashSet` iteration.** `BTreeMap`, `BTreeSet`, or index-ordered
    `Vec`. Construction is fine; iteration order is not.
 5. **No unordered parallel reduction.** If you parallelize, partition deterministically
@@ -103,8 +110,11 @@ counts as progress.
 ## Gotchas
 
 - `i128` intermediates are required for `Fx` multiply and divide. They are slower than
-  `f64` multiply by roughly 3–5×. That cost is accepted; do not optimize it away with
-  float paths.
+  `f64` multiply by roughly 3–5× — measured at 3.7×, inside the SPEC 9 budget. That cost
+  is accepted; do not optimize it away with float paths.
+- The `Fx` transcendentals are 7–52× libm and that is *accepted*, with the analysis in
+  `BENCHMARKS.md`. Do not "fix" it by calling libm. If a profile shows them hot, the `f64`
+  domain should be calling `polytope-f64`, which is 1–3.4× libm.
 - Debug and release builds differ in overflow behaviour for the checked variants. Run
   the test suite in both profiles.
 - `FxAng` uses the full `i32` range as one turn, so angle wrap is free via

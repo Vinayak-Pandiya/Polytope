@@ -15,6 +15,8 @@ shape is what it is).
 | `crates/polytope-fixed` | `Fx`, `FxSmall`, `FxAng`; transcendentals. `no_std`, no dependencies. |
 | `crates/polytope-field` | Goldilocks field, Poseidon — transcribed from Plonky2. `no_std`, no dependencies. |
 | `crates/polytope-rng` | `SimRng`: counter-based randomness, Provable and Bulk paths. `no_std`. |
+| `crates/polytope-f64` | Strict-IEEE `f64` transcendentals replacing libm. No dependencies. |
+| `crates/polytope-benches` | Criterion benchmarks against the §9 budget. Tooling; not linted. |
 | `crates/polytope-field-tests` | Plonky2 oracle for `polytope-field`'s goldens. **Outside the workspace**, own nightly, run by hand. |
 | `crates/polytope-sim-core` | Tick loop, entity storage, canonical tree hashing. `no_std` + `alloc`. |
 | `crates/polytope-netsim` | Turmoil-based deterministic network harness. |
@@ -67,9 +69,10 @@ The lint applies rules per file, by class:
 | Class | Crates | Rules |
 |---|---|---|
 | Sim | `polytope-fixed`, `polytope-field`, `polytope-rng`, `polytope-sim-core`, `polytope-testsim` | All, including the float ban. Dependency-audited. |
-| Strict `f64` | `polytope-testsim/src/strict_f64` | All but the float ban. Dependency-audited. |
+| Strict `f64` | `polytope-f64`, `polytope-testsim/src/strict_f64` | All but the float ban; the libm rule tightens to method names. Dependency-audited. |
 | Determinism-relevant | `polytope-netsim` | Same as strict `f64`. May use std and floats; transcripts must still reproduce across platforms. Audit deferred — see below. |
 | Presentation | none yet | None. May never appear in a sim crate's graph. |
+| Tooling | `xtask`, `polytope-benches` | None. The §9 budget is stated relative to `f64` and libm, so measuring it means calling both. |
 
 ### Open deferral: netsim and the dependency audit
 
@@ -146,6 +149,13 @@ attached to that platform's replay hash stream.
 When the cross-platform comparison fails, the first question is always *which
 variable differed*. The fingerprint turns that from a day of bisecting into a
 diff of two JSON files.
+
+## Performance
+
+`BENCHMARKS.md` holds the measured numbers against the `SPEC.md` §9 budget and the
+verdict: the `Fx` multiply budget is met at 3.7× `f64`, the transcendental budget is
+missed at 7.1–51.9× libm, and the analysis concludes the fixed-point approach does not
+need revising. Reproduce with `cargo bench -p polytope-benches`.
 
 ## Transcendental reference tables
 

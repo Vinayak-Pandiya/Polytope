@@ -63,6 +63,8 @@ Additionally:
 |---|---|
 | Permitted-operation list | Only the `f64` operations documented in `SPEC.md` §4.5 appear in the `f64` variant |
 | `sqrt` exactness | `f64::sqrt` produces identical bits on all three targets across a domain sweep |
+| `f64` transcendentals | `polytope-f64`'s `sin`, `cos`, `atan2`, `exp`, `ln` against correctly-rounded `f64` references — **not** the Q32.32 tables, which pin a result only to 2^-32 |
+| No NaN, no infinity | No input to `polytope-f64` produces either, checked over every reference row and at the representable extremes |
 | Dependency audit | No `mul_add` or libm transcendental in any dependency path of the `f64` variant |
 
 ### 1.4 Replay
@@ -99,8 +101,14 @@ issue with the seed attached so they are reproducible on a developer machine.
 
 ### 1.8 Benchmarks
 
-Criterion, against `SPEC.md` §9. Tracked over time; a regression greater than 20% fails
-the build.
+Criterion, against `SPEC.md` §9, in `polytope-benches`. Measured results and the verdict
+are in `BENCHMARKS.md`: the multiply budget is met at 3.7×, the transcendental budget is
+missed (7.1× to 51.9×) with a written analysis concluding no change to the fixed-point
+approach, and the toy-sim tick rate waits on Phase E.
+
+Tracked over time; a regression greater than 20% fails the build. **The gate is not wired
+yet** — it needs committed baselines and a nightly job, and a percentage threshold on a
+machine whose clock speed varies is worse than nothing if it flakes. Deferral D2 in §2.1.
 
 ---
 
@@ -118,7 +126,12 @@ M1 — the whole value of this milestone is that the guarantee is unconditional.
       correctly reject a deliberately-broken build.
 - [ ] Divergence diagnostics name the first divergent tick and the differing entities.
 - [ ] Every transcendental is within **2 ULP** of its reference table and **bit-identical
-      across all three platforms**.
+      across all three platforms**. Measured: `Fx` 0 ULP except `atan2` at 1;
+      `polytope-f64` 0–2 ULP against correctly-rounded `f64`.
+- [ ] The `f64` permitted-operation list is documented, and no `polytope-f64` function
+      returns a NaN or an infinity for any input.
+- [ ] Performance benchmarks exist and their verdict against §9 is written down
+      (`BENCHMARKS.md`), including the analysis for anything missed.
 - [ ] The determinism lint has a positive and a negative fixture for every rule, blocks
       merge, and **no `allow` attribute anywhere in the workspace silences it**.
 - [ ] Transitive dependency audit passes: no `mul_add`, no libm, in any sim-crate
@@ -158,6 +171,7 @@ at M0 exit.
 | # | Deferral | Owner | Closes when |
 |---|---|---|---|
 | D1 | `polytope-netsim` is excluded from the transitive dependency audit | Engine lead | PLAN.md G2 passes on all three platforms |
+| D2 | §1.8's 20%-regression gate on benchmarks is not wired | Infrastructure / CI owner | A nightly benchmark job compares against committed baselines |
 
 **D1 — netsim and the dependency audit.**
 
