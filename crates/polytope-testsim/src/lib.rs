@@ -81,12 +81,14 @@ pub mod scalar;
 pub mod scenario;
 pub mod sim;
 pub mod strict_f64;
+pub mod trace;
 
 pub use body::Body;
 pub use input::Event;
 pub use logfile::{LogFile, Variant};
 pub use scalar::{Scalar, Vec2};
 pub use sim::{BODY_COUNT, BOX_HALF, MAX_SPEED, SOLVER_ITERATIONS};
+pub use trace::Trace;
 
 #[cfg(test)]
 mod tests;

@@ -1183,6 +1183,169 @@ fn the_scenario_exercises_every_event() {
 }
 
 // ---------------------------------------------------------------------------
+// 10. The cross-platform gate artifact -- PLAN.md F1
+// ---------------------------------------------------------------------------
+
+/// A trace survives the round trip, including the tick where the entity set
+/// changes and the id list has to be written out again.
+#[test]
+fn traces_round_trip() {
+    use crate::logfile::{LogFile, Variant};
+    use crate::trace::Trace;
+
+    // A recording with a spawn and a despawn, so the id list changes mid-run and
+    // both branches of the id-delta encoding are exercised.
+    let inputs: Vec<TickInput> = (0..12u64)
+        .map(|tick| {
+            let events = match tick {
+                4 => vec![Event::Spawn {
+                    x: 0,
+                    y: 0,
+                    vx: 0,
+                    vy: 0,
+                }],
+                8 => vec![Event::Despawn {
+                    entity: EntityId::from_bits(1),
+                }],
+                _ => Vec::new(),
+            };
+            input::encode(&events)
+        })
+        .collect();
+
+    for variant in [Variant::Fixed, Variant::StrictF64] {
+        let recording = Recording::new(3, inputs.clone());
+        let file = LogFile::new(variant, 6, recording, vec![[0u8; 32]; 12]);
+        let trace = crate::trace::build(&file, "test/release").expect("build");
+
+        assert_eq!(trace.ticks.len(), 12);
+        assert_eq!(trace.variant, variant);
+        assert_eq!(trace.label, "test/release");
+
+        // The population really does change, or the id-delta path is untested.
+        let counts: Vec<usize> = trace.ticks.iter().map(|t| t.ids.len()).collect();
+        assert!(
+            counts.windows(2).any(|w| w[0] != w[1]),
+            "the entity set never changed: {counts:?}"
+        );
+
+        let bytes = trace.to_bytes();
+        let parsed = Trace::from_bytes(&bytes).expect("parse");
+        assert_eq!(parsed, trace, "{variant:?} did not survive the round trip");
+        assert_eq!(
+            parsed.to_bytes(),
+            bytes,
+            "{variant:?} re-encodes differently"
+        );
+
+        // Every tick carries one digest per entity, and the ids are sorted.
+        for (tick, entry) in trace.ticks.iter().enumerate() {
+            assert_eq!(entry.digests.len(), entry.ids.len(), "tick {tick}");
+            assert!(entry.ids.windows(2).all(|w| w[0] < w[1]), "tick {tick}");
+        }
+    }
+}
+
+/// The trace's roots are the same roots `replay` produces, so the gate compares
+/// the thing the rest of the harness is built on rather than a parallel one.
+#[test]
+fn trace_roots_match_the_replay_stream() {
+    use crate::logfile::{LogFile, Variant};
+
+    let recording = Recording::new(17, crate::scenario::record_inputs(17, 120));
+    let file = LogFile::new(Variant::Fixed, 32, recording.clone(), Vec::new());
+    let trace = crate::trace::build(&file, "test").expect("build");
+
+    let mut world = crate::sim::build_world::<Fx>(17, 32);
+    let stream = replay(&mut world, crate::fixed::schedule(), &recording, 120).expect("replay");
+
+    let from_trace: Vec<[u8; 32]> = trace.ticks.iter().map(|t| t.root).collect();
+    assert_eq!(
+        from_trace, stream,
+        "the trace and the replay stream disagree"
+    );
+}
+
+/// An artifact arrives from another machine, so reading one is untrusted input.
+#[test]
+fn malformed_traces_are_rejected() {
+    use crate::logfile::{LogFile, Variant};
+    use crate::trace::Trace;
+
+    let file = LogFile::new(
+        Variant::Fixed,
+        4,
+        Recording::new(1, vec![TickInput::empty(); 6]),
+        Vec::new(),
+    );
+    let good = crate::trace::build(&file, "x").expect("build").to_bytes();
+
+    // Every truncation is an error, never a panic.
+    for cut in 0..good.len() {
+        assert!(
+            Trace::from_bytes(&good[..cut]).is_err(),
+            "a trace truncated to {cut} bytes parsed"
+        );
+    }
+
+    let mut magic = good.clone();
+    magic[0] = b'X';
+    assert!(
+        format!("{:#}", Trace::from_bytes(&magic).unwrap_err()).contains("bad magic"),
+        "bad magic was not reported"
+    );
+
+    let mut version = good.clone();
+    version[8] = 7;
+    assert!(
+        format!("{:#}", Trace::from_bytes(&version).unwrap_err()).contains("version 7"),
+        "a future version was not reported"
+    );
+
+    let mut variant = good.clone();
+    variant[9] = 4;
+    assert!(
+        format!("{:#}", Trace::from_bytes(&variant).unwrap_err()).contains("unknown variant"),
+        "an unknown variant was not reported"
+    );
+
+    let mut ticks = good.clone();
+    ticks[12..20].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(
+        format!("{:#}", Trace::from_bytes(&ticks).unwrap_err()).contains("cannot fit"),
+        "an absurd tick count was not reported"
+    );
+
+    let mut trailing = good.clone();
+    trailing.push(0);
+    assert!(
+        format!("{:#}", Trace::from_bytes(&trailing).unwrap_err()).contains("trailing"),
+        "trailing bytes were not reported"
+    );
+}
+
+/// The recording fingerprint distinguishes logs, so the gate refuses to compare
+/// traces of different runs instead of reporting a divergence at tick 0.
+#[test]
+fn the_recording_fingerprint_distinguishes_logs() {
+    use crate::trace::fingerprint;
+
+    assert_eq!(fingerprint(b""), fingerprint(b""));
+    assert_ne!(fingerprint(b"a"), fingerprint(b"b"));
+    assert_ne!(fingerprint(b"ab"), fingerprint(b"ba"));
+
+    let a = Recording::new(1, crate::scenario::record_inputs(1, 8));
+    let b = Recording::new(2, crate::scenario::record_inputs(2, 8));
+    let fa = fingerprint(
+        &crate::logfile::LogFile::new(crate::logfile::Variant::Fixed, 4, a, Vec::new()).to_bytes(),
+    );
+    let fb = fingerprint(
+        &crate::logfile::LogFile::new(crate::logfile::Variant::Fixed, 4, b, Vec::new()).to_bytes(),
+    );
+    assert_ne!(fa, fb, "two different recordings share a fingerprint");
+}
+
+// ---------------------------------------------------------------------------
 // 8. Parameters
 // ---------------------------------------------------------------------------
 

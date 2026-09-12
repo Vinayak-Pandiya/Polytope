@@ -10,6 +10,10 @@ publish.workspace = true
 # it is excluded from the lint's own walk -- but it must never end up in a sim
 # crate's dependency graph.
 [dependencies]
+# The gate artifact's format lives with the simulation that produces it;
+# reimplementing the parser here would be a second definition to keep in step.
+polytope-testsim.workspace = true
+polytope-sim-core.workspace = true
 anyhow.workspace = true
 cargo_metadata.workspace = true
 clap.workspace = true

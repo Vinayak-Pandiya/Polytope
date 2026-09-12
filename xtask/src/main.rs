@@ -1,17 +1,16 @@
 //! Repository tooling. Run via the cargo alias: `cargo xtask <command>`.
 //!
-//! # Unimplemented commands exit non-zero, deliberately
-//!
-//! `lint-determinism` and `crossplat-verify` are scaffolding until PLAN.md B1
-//! and F2 land, and they fail loudly rather than succeeding vacuously.
-//!
-//! An empty command that exits 0 is the more dangerous placeholder: someone
-//! uncomments the CI step to see whether it works, gets a green check from a
-//! lint with no body, and the green-washing is now in CI history looking like
-//! coverage. A check that cannot fail is worse than no check, because the
-//! absence of a check is visible and a check that always passes is not.
+//! Every command here is implemented. There was a period when
+//! `lint-determinism` and `crossplat-verify` were scaffolding that exited
+//! non-zero, deliberately: an empty command that exits 0 is the more dangerous
+//! placeholder, because someone uncomments the CI step to see whether it works,
+//! gets a green check from a check with no body, and the green-washing is now in
+//! CI history looking like coverage. A check that cannot fail is worse than no
+//! check, because the absence of a check is visible and a check that always
+//! passes is not. Keep that rule if anything is ever stubbed here again.
 
 mod buildenv;
+mod crossplat;
 mod lint;
 
 use std::path::PathBuf;
@@ -37,10 +36,17 @@ enum Command {
     /// The transitive dependency audit is PLAN.md B2 and is not here yet.
     LintDeterminism,
 
-    /// Compare per-tick hash streams from the three CI platforms byte for byte.
+    /// Compare the gate artifacts from the CI platforms byte for byte.
     ///
-    /// NOT YET IMPLEMENTED -- see PLAN.md F2.
-    CrossplatVerify,
+    /// Reports the first divergent tick, the entities that differ on it, and a
+    /// diff of the environment fingerprints -- `SPEC.md` section 7's answer to
+    /// "which variable differed".
+    CrossplatVerify {
+        /// Directory holding the downloaded artifacts. Searched recursively,
+        /// because `actions/download-artifact` gives each one its own folder.
+        #[arg(long, default_value = "artifacts")]
+        dir: PathBuf,
+    },
 
     /// Check that this machine's build environment matches the pinned one.
     ///
@@ -69,9 +75,7 @@ enum Command {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::LintDeterminism => lint::run(&repo_root()),
-        Command::CrossplatVerify => {
-            not_implemented("cross-platform verification not implemented", "PLAN F2")
-        }
+        Command::CrossplatVerify { dir } => crossplat::run(&dir),
         Command::Preflight => preflight(),
         Command::Fingerprint { profile, out } => fingerprint(profile.as_deref(), out),
     };
@@ -83,10 +87,6 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
-}
-
-fn not_implemented(what: &str, task: &str) -> Result<()> {
-    bail!("{what} -- see {task}");
 }
 
 fn preflight() -> Result<()> {

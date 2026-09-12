@@ -122,11 +122,99 @@ jobs:
         # on every run, pass or fail, so it cannot quietly become permanent.
         run: cargo run --locked --release --quiet --package xtask -- lint-determinism
 
-      # PLAN.md F1 -- once polytope-testsim has a CLI (phase E), record a run
-      # here and upload the hash stream *alongside the fingerprint above*, as one
-      # artifact. The comparison job (F2) then reports both the divergent tick
-      # and which environment variable differed between the platforms that
-      # disagree.
+      # ---------------------------------------------------------------------
+      # PLAN.md F1 -- the cross-platform gate artifact.
+      #
+      # Release only, and once per platform: that is the three artifacts F1's
+      # acceptance asks for. Debug is not left uncovered -- polytope-testsim's
+      # acceptance tests assert a committed final root, so a debug build that
+      # disagreed with release would fail in the Test step above, on every
+      # platform, before this runs.
+      #
+      # The recording is made here rather than committed because `record` is a
+      # pure function of (seed, ticks): every platform produces a byte-identical
+      # log, which `recording_is_reproducible` pins. Committing one would add a
+      # binary to review for no extra guarantee.
+      # ---------------------------------------------------------------------
+      - name: Record the gate run (PLAN.md F1)
+        if: matrix.profile == 'release'
+        run: |
+          cargo run --locked --release --quiet -p polytope-testsim -- \
+            record --seed 42 --ticks 10000 --out gate-run.log
+
+      - name: Trace the gate run (PLAN.md F1)
+        if: matrix.profile == 'release'
+        run: |
+          cargo run --locked --release --quiet -p polytope-testsim -- \
+            trace --log gate-run.log \
+                  --out trace-${{ matrix.triple }}.bin \
+                  --label "${{ matrix.triple }}/release"
+
+      - name: Upload the gate artifact (PLAN.md F1)
+        if: matrix.profile == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-${{ matrix.triple }}
+          # The fingerprint travels with the trace, not separately: SPEC.md
+          # section 7 wants "which variable differed" answered by diff, and the
+          # comparison job can only diff what it downloaded.
+          path: |
+            trace-${{ matrix.triple }}.bin
+            fingerprint-${{ matrix.triple }}-release.json
+          if-no-files-found: error
+          # About 21 MB per platform. Kept short because these matter only while
+          # a gate is red, and a red gate is fixed the same day (CLAUDE.md).
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # PLAN.md F2 and F3 -- the cross-platform replay gate.
+  #
+  # This is the job CLAUDE.md calls sacred. It compares the three platforms'
+  # artifacts byte for byte and fails on any difference. It is never bypassed,
+  # never marked flaky, and never given a tolerance.
+  #
+  # F3, the part that is not in this file: this job must be listed as a required
+  # status check in the repository's branch protection rules. That is server-side
+  # configuration and cannot be committed, which is exactly why it is written
+  # down here and in CLAUDE.md -- a gate that runs but does not block is a gate
+  # that gets merged past.
+  # ---------------------------------------------------------------------------
+  crossplat:
+    name: cross-platform replay gate
+    runs-on: ubuntu-24.04
+    # Every platform must have produced an artifact. `needs` also means a failed
+    # or cancelled build skips this job rather than comparing two artifacts and
+    # calling a missing third a pass -- `crossplat-verify` refuses fewer than two
+    # for the same reason.
+    needs: test
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      - name: Download every platform's gate artifact
+        uses: actions/download-artifact@v5
+        with:
+          pattern: gate-*
+          path: artifacts
+
+      - name: Show what arrived
+        run: find artifacts -type f -printf '%10s  %p\n' | sort -k2
+
+      # Three platforms, so three artifacts. Asserted rather than assumed: a
+      # silently missing upload would otherwise turn the gate into a two-way
+      # comparison that still reports green.
+      - name: Guard -- every platform uploaded
+        run: |
+          count=$(find artifacts -name 'trace-*.bin' | wc -l)
+          echo "found $count trace(s)"
+          if [ "$count" -ne 3 ]; then
+            echo "expected 3 gate artifacts, found $count." >&2
+            echo "A missing artifact is a failed upload, not a pass." >&2
+            exit 1
+          fi
+
+      - name: Compare (PLAN.md F2)
+        run: cargo run --locked --release --quiet -p xtask -- crossplat-verify --dir artifacts
 
   fmt-clippy:
     name: fmt + clippy

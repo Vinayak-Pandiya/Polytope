@@ -1,0 +1,679 @@
+//! `cargo xtask crossplat-verify` -- PLAN.md F2.
+//!
+//! Reads every gate artifact in a directory and compares them byte for byte.
+//! This is the job `CLAUDE.md` calls sacred: if it goes red, fixing it is the
+//! only work that happens.
+//!
+//! # What a useful failure looks like
+//!
+//! A gate that says "the platforms disagree" and stops is a gate that gets
+//! bypassed, because the first thing anyone does with it is spend a day finding
+//! out where. So the report answers the three questions in the order they get
+//! asked:
+//!
+//! 1. **Which platforms disagree, and from which tick?** Traces are grouped by
+//!    the root at the first divergent tick, so a two-against-one split is
+//!    visible immediately -- and a two-against-one split is a much stronger hint
+//!    than "something differs".
+//! 2. **Which entities?** The tick before the divergence matched, so the worlds
+//!    were identical going into it. Every entity whose digest differs at the
+//!    divergent tick is therefore one the tick itself moved apart, and they are
+//!    listed by ID.
+//! 3. **Which variable differed?** `SPEC.md` section 7 puts an environment
+//!    fingerprint next to every artifact precisely so this is answered by diff
+//!    rather than by bisection, so the fingerprints are diffed too.
+//!
+//! # Byte for byte, with no tolerance
+//!
+//! There is no approximate comparison here and there must never be one. A
+//! tolerance added to unblock a Tuesday becomes a class of bug nobody can find
+//! in 2030 (`CLAUDE.md`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use polytope_testsim::trace::Trace;
+use walkdir::WalkDir;
+
+/// Entities listed before the report truncates.
+///
+/// A divergence that moves every body is a different kind of finding from one
+/// that moves three, and the count is printed either way -- but pasting 512 IDs
+/// into a CI log helps nobody.
+const MAX_ENTITIES_LISTED: usize = 16;
+
+/// Compares every trace under `dir`.
+pub fn run(dir: &Path) -> Result<()> {
+    let traces = load(dir)?;
+
+    if traces.len() < 2 {
+        bail!(
+            "found {} trace(s) under {}; the gate compares platforms, so at least \
+             two are needed. A missing artifact is a failed upload, not a pass.",
+            traces.len(),
+            dir.display()
+        );
+    }
+
+    check_comparable(&traces)?;
+
+    let reference = &traces[0];
+    let ticks = reference.ticks.len();
+
+    match first_divergence(&traces) {
+        None => {
+            println!(
+                "crossplat-verify: {} platform(s) agree on every one of {ticks} tick(s)",
+                traces.len()
+            );
+            for trace in &traces {
+                println!("  {} ({})", trace.label, trace.variant.name());
+            }
+            Ok(())
+        }
+        Some(tick) => {
+            eprintln!("{}", report(&traces, tick, dir));
+            bail!(
+                "cross-platform divergence at tick {tick} of {ticks}. This gate is never \
+                 bypassed: see CLAUDE.md, \"The replay gate is sacred\"."
+            )
+        }
+    }
+}
+
+/// Every `*.bin` under `dir`, parsed.
+///
+/// Walks recursively because `actions/download-artifact` puts each artifact in
+/// a directory of its own.
+fn load(dir: &Path) -> Result<Vec<Trace>> {
+    if !dir.is_dir() {
+        bail!("{} is not a directory", dir.display());
+    }
+
+    let mut found: Vec<(PathBuf, Trace)> = Vec::new();
+    for entry in WalkDir::new(dir) {
+        let entry = entry.with_context(|| format!("walking {}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() || path.extension().is_none_or(|e| e != "bin") {
+            continue;
+        }
+        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+        let trace =
+            Trace::from_bytes(&bytes).with_context(|| format!("parsing {}", path.display()))?;
+        found.push((path.to_path_buf(), trace));
+    }
+
+    // Sorted by path so the report is stable run to run.
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(found.into_iter().map(|(_, trace)| trace).collect())
+}
+
+/// Traces that came from different recordings, variants or lengths are not
+/// comparable, and saying so is far more useful than reporting a divergence at
+/// tick 0 that is really a workflow mistake.
+fn check_comparable(traces: &[Trace]) -> Result<()> {
+    let first = &traces[0];
+    for trace in &traces[1..] {
+        if trace.variant != first.variant {
+            bail!(
+                "{} recorded the {} variant but {} recorded {}: these are different \
+                 simulations and comparing them proves nothing",
+                first.label,
+                first.variant.name(),
+                trace.label,
+                trace.variant.name()
+            );
+        }
+        if trace.log_id != first.log_id {
+            bail!(
+                "{} and {} came from different recordings ({:#018x} vs {:#018x}). The gate \
+                 replays one log everywhere; two logs would diverge for a reason that is \
+                 not the simulation.",
+                first.label,
+                trace.label,
+                first.log_id,
+                trace.log_id
+            );
+        }
+        if trace.ticks.len() != first.ticks.len() {
+            bail!(
+                "{} has {} tick(s) but {} has {}. A short stream agrees with a long one on \
+                 every tick it does have, which is the most expensive way to fail.",
+                first.label,
+                first.ticks.len(),
+                trace.label,
+                trace.ticks.len()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// The first tick on which any two traces disagree.
+fn first_divergence(traces: &[Trace]) -> Option<usize> {
+    let reference = &traces[0];
+    (0..reference.ticks.len()).find(|&tick| {
+        traces[1..]
+            .iter()
+            .any(|t| t.ticks[tick].root != reference.ticks[tick].root)
+    })
+}
+
+/// The divergence report.
+///
+/// Returns the text rather than printing it, so the tests can assert that a
+/// perturbed build really does produce a diagnostic naming the tick and the
+/// entity -- which is PLAN.md F2's acceptance criterion, and would otherwise be
+/// a claim about `eprintln!` that nothing checks.
+fn report(traces: &[Trace], tick: usize, dir: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    out.push('\n');
+    let _ = writeln!(out, "=== cross-platform divergence ===");
+    out.push('\n');
+    let _ = writeln!(out, "First divergent tick: {tick}");
+    if tick > 0 {
+        let _ = writeln!(
+            out,
+            "Tick {} matched on every platform, so the worlds were identical going",
+            tick - 1
+        );
+        let _ = writeln!(
+            out,
+            "into tick {tick} and the divergence is produced by that tick alone."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "This is the first tick, so the worlds differed before any system ran:"
+        );
+        let _ = writeln!(
+            out,
+            "suspect world construction or the seed rather than the solver."
+        );
+    }
+    out.push('\n');
+
+    // Group by root, so a two-against-one split is obvious.
+    let mut groups: BTreeMap<[u8; 32], Vec<&str>> = BTreeMap::new();
+    for trace in traces {
+        groups
+            .entry(trace.ticks[tick].root)
+            .or_default()
+            .push(&trace.label);
+    }
+    let _ = writeln!(out, "Platforms by state root at tick {tick}:");
+    for (root, labels) in &groups {
+        let _ = writeln!(out, "  {}  {}", hex(root), labels.join(", "));
+    }
+    if groups.len() == 2 {
+        let odd = groups.values().min_by_key(|labels| labels.len());
+        if let Some(labels) = odd
+            && labels.len() == 1
+        {
+            out.push('\n');
+            let _ = writeln!(
+                out,
+                "{} is alone. Start with its environment fingerprint.",
+                labels[0]
+            );
+        }
+    }
+
+    // Entities. Compare every trace against the first group's representative.
+    let reference = &traces[0];
+    out.push('\n');
+    for trace in &traces[1..] {
+        if trace.ticks[tick].root == reference.ticks[tick].root {
+            continue;
+        }
+        let differing = differing_entities(&reference.ticks[tick], &trace.ticks[tick]);
+        match differing {
+            Err(reason) => {
+                let _ = writeln!(
+                    out,
+                    "{} vs {}: cannot name entities -- {reason}",
+                    reference.label, trace.label
+                );
+            }
+            Ok(ids) => {
+                let _ = writeln!(
+                    out,
+                    "{} vs {}: {} of {} entities differ at tick {tick}",
+                    reference.label,
+                    trace.label,
+                    ids.len(),
+                    reference.ticks[tick].ids.len()
+                );
+                for (id, a, b) in ids.iter().take(MAX_ENTITIES_LISTED) {
+                    let _ = writeln!(
+                        out,
+                        "    entity {:#018x} (index {}, generation {}): {} vs {}",
+                        id.to_bits(),
+                        id.index(),
+                        id.generation(),
+                        hex(a),
+                        hex(b)
+                    );
+                }
+                if ids.len() > MAX_ENTITIES_LISTED {
+                    let _ = writeln!(out, "    ... and {} more", ids.len() - MAX_ENTITIES_LISTED);
+                }
+            }
+        }
+    }
+
+    out.push_str(&fingerprint_diff(dir));
+
+    out.push('\n');
+    let _ = writeln!(out, "Reproduce locally:");
+    let _ = writeln!(
+        out,
+        "  cargo run -p polytope-testsim -- replay --log run.log --verify"
+    );
+    let _ = writeln!(
+        out,
+        "  cargo xtask preflight        # what this machine's build environment is"
+    );
+    out
+}
+
+type EntityDelta = (polytope_sim_core::EntityId, [u8; 4], [u8; 4]);
+
+/// Entities whose digests differ, with both sides' digests.
+fn differing_entities(
+    a: &polytope_testsim::trace::TickTrace,
+    b: &polytope_testsim::trace::TickTrace,
+) -> Result<Vec<EntityDelta>, String> {
+    if a.ids != b.ids {
+        // Entity IDs come from the allocator's spawn/despawn sequence, never
+        // from arithmetic, so they are supposed to be identical everywhere.
+        // If they are not, the divergence is in entity management rather than
+        // in numerics, which is a much more serious and differently-shaped bug.
+        return Err(format!(
+            "the platforms disagree about which entities exist ({} vs {}). Entity IDs are \
+             assigned from the input log, not from arithmetic, so this is a bug in entity \
+             management rather than a numeric divergence",
+            a.ids.len(),
+            b.ids.len()
+        ));
+    }
+    Ok(a.ids
+        .iter()
+        .zip(&a.digests)
+        .zip(&b.digests)
+        .filter(|((_, x), y)| x != y)
+        .map(|((id, x), y)| (*id, *x, *y))
+        .collect())
+}
+
+/// Diffs the environment fingerprints sitting beside the traces.
+///
+/// `SPEC.md` section 7 requires every replay artifact to carry one so that the
+/// first question after a red gate -- which variable differed -- is answered by
+/// diff instead of by bisection. This is that diff.
+fn fingerprint_diff(dir: &Path) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut fingerprints: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for entry in WalkDir::new(dir).into_iter().flatten() {
+        let path = entry.path();
+        if !path.is_file()
+            || path.extension().is_none_or(|e| e != "json")
+            || !path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("fingerprint"))
+        {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        let name = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        fingerprints.insert(name, value);
+    }
+
+    if fingerprints.len() < 2 {
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "No environment fingerprints to diff ({} found). SPEC.md section 7 expects one \
+             beside every artifact.",
+            fingerprints.len()
+        );
+        return out;
+    }
+
+    // Every key any fingerprint has, so a key missing from one shows up.
+    let mut keys: Vec<String> = Vec::new();
+    for value in fingerprints.values() {
+        if let Some(map) = value.as_object() {
+            for key in map.keys() {
+                if !keys.contains(key) {
+                    keys.push(key.clone());
+                }
+            }
+        }
+    }
+    keys.sort();
+
+    out.push('\n');
+    // Some fields differ on every green run -- a Linux box is not a Windows box
+    // -- so listing them beside a real finding buries it. They are still shown,
+    // below, because "the runner image changed" is occasionally the answer.
+    const EXPECTED_TO_DIFFER: &[&str] = &[
+        "host_triple",
+        "os",
+        "arch",
+        "family",
+        "rustc",
+        "ci_image_os",
+        "ci_image_version",
+        "runner",
+    ];
+
+    let mut suspicious: Vec<(String, Vec<String>)> = Vec::new();
+    let mut expected: Vec<String> = Vec::new();
+    for key in keys {
+        let values: Vec<String> = fingerprints
+            .values()
+            .map(|v| {
+                v.get(&key)
+                    .map(|x| x.to_string())
+                    .unwrap_or_else(|| "<absent>".to_string())
+            })
+            .collect();
+        if values.windows(2).all(|w| w[0] == w[1]) {
+            continue;
+        }
+        if EXPECTED_TO_DIFFER.contains(&key.as_str()) {
+            expected.push(key);
+        } else {
+            suspicious.push((key, values));
+        }
+    }
+
+    let _ = writeln!(out, "Environment fingerprint:");
+    if suspicious.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Every field that should match does match. The difference is in the code"
+        );
+        let _ = writeln!(
+            out,
+            "  or the hardware, not the build configuration -- which makes this a real"
+        );
+        let _ = writeln!(
+            out,
+            "  determinism finding rather than a misconfigured runner."
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "  {} field(s) differ that should not. Start here:",
+            suspicious.len()
+        );
+        for (key, values) in &suspicious {
+            let _ = writeln!(out, "    {key}:");
+            for (name, value) in fingerprints.keys().zip(values) {
+                let _ = writeln!(out, "      {name}: {value}");
+            }
+        }
+    }
+    if !expected.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Also differing, as they do on every run: {}",
+            expected.join(", ")
+        );
+    }
+
+    out
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use polytope_sim_core::EntityId;
+    use polytope_testsim::logfile::Variant;
+    use polytope_testsim::trace::{TickTrace, Trace};
+
+    use super::*;
+
+    /// A trace of `ticks` ticks and `entities` entities, deterministic in
+    /// `salt` so two calls with the same salt agree and different salts do not.
+    fn synth(label: &str, ticks: usize, entities: usize, salt: u8) -> Trace {
+        Trace {
+            variant: Variant::Fixed,
+            log_id: 0xABCD_1234,
+            label: label.to_owned(),
+            ticks: (0..ticks)
+                .map(|tick| TickTrace {
+                    root: [(tick as u8).wrapping_add(salt); 32],
+                    ids: (0..entities)
+                        .map(|i| EntityId::from_bits(((i as u64) << 32) | 1))
+                        .collect(),
+                    digests: (0..entities)
+                        .map(|i| [(i as u8).wrapping_add(salt), tick as u8, 0, 0])
+                        .collect(),
+                })
+                .collect(),
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("polytope-crossplat-{name}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        dir
+    }
+
+    /// Writes each trace into its own subdirectory, the way
+    /// `actions/download-artifact` lays them out.
+    fn lay_out(dir: &Path, traces: &[Trace]) {
+        for trace in traces {
+            let sub = dir.join(trace.label.replace('/', "-"));
+            std::fs::create_dir_all(&sub).expect("subdir");
+            std::fs::write(
+                sub.join(format!("trace-{}.bin", trace.label.replace('/', "-"))),
+                trace.to_bytes(),
+            )
+            .expect("write trace");
+        }
+    }
+
+    #[test]
+    fn agreeing_platforms_pass() {
+        let dir = scratch("agree");
+        lay_out(
+            &dir,
+            &[
+                synth("linux/release", 40, 8, 0),
+                synth("windows/release", 40, 8, 0),
+                synth("macos/release", 40, 8, 0),
+            ],
+        );
+        run(&dir).expect("three identical traces must pass");
+    }
+
+    /// PLAN.md F2: perturbing one platform must produce a diagnostic naming the
+    /// tick *and* the entity. This is that acceptance criterion, as a test.
+    #[test]
+    fn a_perturbed_platform_is_named_with_its_tick_and_entities() {
+        let good = synth("linux/release", 40, 8, 0);
+        let mut bad = synth("windows/release", 40, 8, 0);
+        // Tick 17, entity index 3 only.
+        bad.ticks[17].root[0] ^= 0xFF;
+        bad.ticks[17].digests[3][0] ^= 0xFF;
+
+        let dir = scratch("perturbed");
+        lay_out(
+            &dir,
+            &[good.clone(), bad.clone(), synth("macos/release", 40, 8, 0)],
+        );
+
+        let traces = load(&dir).expect("load");
+        let tick = first_divergence(&traces).expect("a divergence");
+        assert_eq!(tick, 17, "the first divergent tick was not found");
+
+        let text = report(&traces, tick, &dir);
+        assert!(
+            text.contains("First divergent tick: 17"),
+            "the tick is not named:\n{text}"
+        );
+        assert!(
+            text.contains("Tick 16 matched"),
+            "the report does not say the previous tick matched:\n{text}"
+        );
+        // The entity is named by its stable ID and by index.
+        assert!(
+            text.contains("index 3,"),
+            "the differing entity is not named:\n{text}"
+        );
+        assert!(
+            text.contains("1 of 8 entities differ"),
+            "the count of differing entities is wrong:\n{text}"
+        );
+        // Two agree, one does not, and the report says which is alone.
+        assert!(
+            text.contains("windows/release is alone"),
+            "the odd platform out is not identified:\n{text}"
+        );
+
+        run(&dir).expect_err("a divergence must fail the gate");
+    }
+
+    #[test]
+    fn a_divergence_on_the_first_tick_is_reported_differently() {
+        let mut bad = synth("windows/release", 10, 4, 0);
+        bad.ticks[0].root[0] ^= 0xFF;
+        let dir = scratch("tick-zero");
+        lay_out(&dir, &[synth("linux/release", 10, 4, 0), bad]);
+
+        let traces = load(&dir).expect("load");
+        let text = report(&traces, 0, &dir);
+        assert!(
+            text.contains("suspect world construction or the seed"),
+            "a tick-0 divergence should point at construction:\n{text}"
+        );
+    }
+
+    #[test]
+    fn one_artifact_is_not_a_comparison() {
+        let dir = scratch("lonely");
+        lay_out(&dir, &[synth("linux/release", 10, 4, 0)]);
+        let err = run(&dir).unwrap_err().to_string();
+        assert!(err.contains("at least"), "{err}");
+        assert!(
+            err.contains("failed upload"),
+            "a missing artifact must not read as a pass:\n{err}"
+        );
+    }
+
+    #[test]
+    fn incomparable_traces_say_so_rather_than_diverging() {
+        // Different variants.
+        let dir = scratch("variants");
+        let mut other = synth("windows/release", 10, 4, 0);
+        other.variant = Variant::StrictF64;
+        lay_out(&dir, &[synth("linux/release", 10, 4, 0), other]);
+        let err = run(&dir).unwrap_err().to_string();
+        assert!(err.contains("different simulations"), "{err}");
+
+        // Different recordings.
+        let dir = scratch("logs");
+        let mut other = synth("windows/release", 10, 4, 0);
+        other.log_id = 999;
+        lay_out(&dir, &[synth("linux/release", 10, 4, 0), other]);
+        let err = run(&dir).unwrap_err().to_string();
+        assert!(err.contains("different recordings"), "{err}");
+
+        // Different lengths.
+        let dir = scratch("lengths");
+        lay_out(
+            &dir,
+            &[
+                synth("linux/release", 10, 4, 0),
+                synth("windows/release", 9, 4, 0),
+            ],
+        );
+        let err = run(&dir).unwrap_err().to_string();
+        assert!(err.contains("tick(s) but"), "{err}");
+    }
+
+    /// A divergence that moves everything is a different finding from one that
+    /// moves two bodies, so the count is always reported even though the list is
+    /// truncated.
+    #[test]
+    fn a_wide_divergence_reports_its_size_and_truncates_the_list() {
+        let good = synth("linux/release", 5, 200, 0);
+        let mut bad = synth("windows/release", 5, 200, 0);
+        bad.ticks[2].root[0] ^= 0xFF;
+        for digest in &mut bad.ticks[2].digests {
+            digest[0] ^= 0xFF;
+        }
+
+        let dir = scratch("wide");
+        lay_out(&dir, &[good, bad]);
+        let traces = load(&dir).expect("load");
+        let text = report(&traces, 2, &dir);
+
+        assert!(
+            text.contains("200 of 200 entities differ"),
+            "the size of the divergence is not reported:
+{text}"
+        );
+        assert!(
+            text.contains(&format!("and {} more", 200 - MAX_ENTITIES_LISTED)),
+            "the entity list is not truncated:
+{text}"
+        );
+        assert_eq!(
+            text.matches("generation 1)").count(),
+            MAX_ENTITIES_LISTED,
+            "more entities were listed than the cap allows"
+        );
+    }
+
+    /// A disagreement about which entities exist is a different bug from a
+    /// numeric one, and the report must not present it as the latter.
+    #[test]
+    fn an_entity_set_mismatch_is_called_out() {
+        let good = synth("linux/release", 5, 4, 0);
+        let mut bad = synth("windows/release", 5, 3, 0);
+        bad.ticks[2].root = good.ticks[2].root;
+        bad.ticks[0].root = good.ticks[0].root;
+        bad.ticks[1].root = good.ticks[1].root;
+
+        let reason = differing_entities(&good.ticks[3], &bad.ticks[3])
+            .expect_err("mismatched entity sets must not be compared");
+        assert!(reason.contains("entity management"), "{reason}");
+    }
+
+    /// A corrupt artifact is a failed gate, never a skipped one.
+    #[test]
+    fn a_corrupt_artifact_fails_the_gate() {
+        let dir = scratch("corrupt");
+        lay_out(&dir, &[synth("linux/release", 10, 4, 0)]);
+        let sub = dir.join("linux-release");
+        std::fs::create_dir_all(&sub).expect("subdir");
+        std::fs::write(sub.join("trace-garbage.bin"), b"not a trace at all").expect("write");
+        let err = format!("{:#}", run(&dir).unwrap_err());
+        assert!(err.contains("bad magic"), "{err}");
+    }
+}

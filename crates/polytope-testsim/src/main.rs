@@ -88,6 +88,23 @@ enum Command {
         verify: bool,
     },
 
+    /// Write the cross-platform gate artifact -- PLAN.md F1.
+    ///
+    /// Per-tick world roots plus a per-entity digest, which is what lets
+    /// `cargo xtask crossplat-verify` name the entities that differ and not
+    /// only the tick.
+    Trace {
+        /// The recording to run.
+        #[arg(long)]
+        log: PathBuf,
+        /// Where to write the artifact.
+        #[arg(long)]
+        out: PathBuf,
+        /// What to call this platform in the comparison report.
+        #[arg(long, default_value = "unlabelled")]
+        label: String,
+    },
+
     /// Print the per-tick state root stream, one lowercase hex root per line.
     ///
     /// Line `n` is tick `n - 1`. Nothing else is printed to stdout, so the file
@@ -133,6 +150,20 @@ fn run(command: Command) -> Result<()> {
                 );
                 Ok(())
             }
+        }
+        Command::Trace { log, out, label } => {
+            let file = read_log(&log)?;
+            let trace = polytope_testsim::trace::build(&file, &label)?;
+            let bytes = trace.to_bytes();
+            let ticks = trace.ticks.len();
+            std::fs::write(&out, &bytes).with_context(|| format!("writing {}", out.display()))?;
+            println!(
+                "traced {ticks} tick(s) of {} as {label} to {} ({} bytes)",
+                file.variant.name(),
+                out.display(),
+                bytes.len()
+            );
+            Ok(())
         }
         Command::Hashes { log } => {
             let file = read_log(&log)?;

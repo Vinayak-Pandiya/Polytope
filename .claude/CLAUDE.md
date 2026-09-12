@@ -21,13 +21,15 @@ cargo test --workspace --release       # saturation paths differ; run both
 cargo run -p polytope-testsim -- record --seed 42 --ticks 10000 --out run.log
 cargo run -p polytope-testsim -- replay --log run.log --verify
 cargo run -p polytope-testsim -- hashes --log run.log > hashes.txt
+cargo run -p polytope-testsim -- trace --log run.log --out trace.bin --label $TRIPLE
 cargo xtask lint-determinism           # the determinism lint (see below)
-cargo xtask crossplat-verify           # compares hash streams from CI artifacts
+cargo xtask crossplat-verify --dir artifacts   # the cross-platform gate (F2)
 cargo xtask fingerprint                # build environment as JSON, attached to artifacts
 ```
 
-`crossplat-verify` exits 1 until PLAN F2 lands. A placeholder gate must fail loudly; one
-that exits 0 puts a meaningless green check into CI history where it looks like coverage.
+Every `xtask` command is implemented. If one is ever stubbed again, make it exit
+non-zero: a placeholder gate must fail loudly, because one that exits 0 puts a
+meaningless green check into CI history where it looks like coverage.
 
 `cargo bench -p polytope-benches` measures the SPEC 9 budget; results and verdict are in
 `BENCHMARKS.md`.
@@ -86,6 +88,34 @@ happens.** Do not merge around it, do not mark it flaky, do not add a tolerance.
 
 The entire value of M0 is that this gate has never been green-washed. A tolerance
 added here to unblock a Tuesday becomes a class of bug nobody can find in 2030.
+
+### How it runs
+
+Each platform's release job records a 10,000-tick run, traces it, and uploads
+`trace-<triple>.bin` next to its environment fingerprint (PLAN.md F1). The
+`cross-platform replay gate` job then downloads all three and runs
+`cargo xtask crossplat-verify --dir artifacts` (F2).
+
+The trace carries a per-entity digest for every tick, not only the world root, so
+a failure names the first divergent tick **and the entities that differ on it**,
+and diffs the fingerprints to answer "which variable differed" (`SPEC.md` §7).
+That is deliberate: a gate whose failure costs a day of bisection is a gate
+someone eventually argues their way around.
+
+### It must block merge, and that part is not in this repository
+
+The `cross-platform replay gate` job has to be a **required status check** in the
+repository's branch protection rules. That is server-side configuration and
+cannot be committed, so it is written down here instead:
+
+- Required checks: `cross-platform replay gate`, `fmt + clippy`, and all six
+  `test` matrix jobs.
+- Never enable "allow administrators to bypass".
+- If the gate is failing and a change is urgent, the change waits. There is no
+  second answer to this.
+
+A gate that runs but does not block is a gate that gets merged past, and it is
+worse than no gate because the repository looks protected.
 
 ## Working style
 

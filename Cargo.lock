@@ -1343,6 +1343,8 @@ dependencies = [
  "blake3",
  "cargo_metadata",
  "clap",
+ "polytope-sim-core",
+ "polytope-testsim",
  "proc-macro2",
  "serde_json",
  "syn 2.0.119",
