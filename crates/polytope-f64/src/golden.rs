@@ -130,6 +130,55 @@ fn atan2_is_within_bound() {
     assert!(err <= 2, "atan2 {err} ULP");
 }
 
+/// Regression test for the argument reduction.
+///
+/// With `pi/2` carried as two doubles these rows measured about 1.3e9 ULP. An
+/// argument near a multiple of `pi` leaves a residue vastly smaller than `pi/2`,
+/// so the reduction needs small *relative* error in the residue -- an absolute
+/// error that is negligible against `pi/2` is enormous against a residue of
+/// 1e-16. Four parts fix it; this test is what notices if anyone trims them back.
+#[test]
+fn sin_is_accurate_near_its_zeros() {
+    let mut checked = 0;
+    for [x, s, _] in rows::<3>(SIN_COS) {
+        let expected = f64::from_bits(s);
+        if abs(expected) >= 1e-9 {
+            continue;
+        }
+        let input = f64::from_bits(x);
+        let err = ulp_distance(sin(input), expected);
+        assert!(err <= 1, "sin({input}) off by {err} ULP near a zero");
+        checked += 1;
+    }
+    // If the table ever stops sampling the multiples of pi, the assertions above
+    // would pass by never running.
+    assert!(checked >= 8, "only {checked} near-zero rows in the table");
+}
+
+/// Regression test for `exp`'s domain bounds, which are inclusive.
+///
+/// Rewriting the lower guard to also catch NaN turned `x < -LIMIT` into
+/// `!(x > -LIMIT)`, which is true *at* `-LIMIT` -- so `exp(-700)` returned zero
+/// instead of 9.86e-305. Both endpoints are in the supported domain and must
+/// compute, not saturate.
+#[test]
+fn exp_includes_its_domain_endpoints() {
+    assert!(exp(-EXP_LIMIT) > 0.0, "exp(-700) underflowed to zero");
+    assert!(exp(EXP_LIMIT) < f64::MAX, "exp(700) saturated");
+
+    let mut checked = 0;
+    for [x, r] in rows::<2>(EXP) {
+        let input = f64::from_bits(x);
+        if abs(abs(input) - EXP_LIMIT) > 1e-9 {
+            continue;
+        }
+        let err = ulp_distance(exp(input), f64::from_bits(r));
+        assert!(err <= 1, "exp({input}) off by {err} ULP");
+        checked += 1;
+    }
+    assert_eq!(checked, 2, "the table should sample both endpoints");
+}
+
 /// The invariant that makes this crate safe to call from a sim tick: no
 /// reference input produces a NaN or an infinity, and neither does any
 /// out-of-domain input.

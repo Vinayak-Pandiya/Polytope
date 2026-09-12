@@ -124,7 +124,8 @@ pub fn exp(x: f64) -> f64 {
     acc * pow2(k)
 }
 
-/// Natural logarithm. Zero, negatives and non-finite input return `f64::MIN`.
+/// Natural logarithm. Zero, negatives and NaN return `f64::MIN`; positive
+/// infinity returns `f64::MAX`, since that is the direction the limit goes.
 ///
 /// Exponent by bit extraction, mantissa folded into `[1/sqrt 2, sqrt 2]`, then
 /// `ln m = 2 atanh(s)` with `s = (m-1)/(m+1)` as an eleven-term odd series. The
