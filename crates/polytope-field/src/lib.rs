@@ -21,9 +21,24 @@
 //!   instruction for instruction (`sbb` materialises `EPSILON` on carry). The
 //!   portable path is the one that is the same on all three CI targets.
 //! - The permutation is Plonky2's `poseidon_naive`, not its optimised
-//!   `poseidon`. The optimised form restructures the partial rounds around
-//!   precomputed matrices; Plonky2 tests that the two agree, and the naive form
-//!   needs only the round constants and the MDS matrix.
+//!   `poseidon`. The two are the same function -- Plonky2 tests that, and the
+//!   golden vectors here were generated with the *optimised* one, so this
+//!   transcription is pinned to its output.
+//!
+//!   Measured on x86-64-v2, release, chained permutations: Plonky2's fast path
+//!   2210 ns, its own naive path 2260 ns, this crate 5118 ns. The optimisation
+//!   buys 2%, and would cost 639 further constants to transcribe
+//!   (`FAST_PARTIAL_ROUND_VS`, `W_HATS`, `INITIAL_MATRIX` and friends) plus a
+//!   160-bit accumulator whose reduction Plonky2 marks `unsafe`. That is a poor
+//!   trade against the risk of a transcription error that looks plausible and
+//!   silently disagrees with the circuit.
+//!
+//!   ponytail: naive permutation, 2.3x slower than Plonky2 (5.1 us vs 2.2 us per
+//!   permutation) -- most of which is the portable add and no loop unrolling
+//!   rather than the partial-round structure. Revisit only if Poseidon becomes
+//!   high-volume; the Provable path is loot and craft rolls, not per-tick work.
+//!   Upgrade path: put the fast path behind `permute` and keep this one as the
+//!   in-repo oracle, asserting agreement over `reference/permutation.tsv`.
 //!
 //! Correctness is pinned by golden vectors generated from plonky2 itself (see
 //! `crates/polytope-field-tests`), including field-operation cases chosen to
