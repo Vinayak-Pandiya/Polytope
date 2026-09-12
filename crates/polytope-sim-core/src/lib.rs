@@ -1,14 +1,20 @@
-//! Tick loop, entity storage and canonical state hashing.
+//! Tick loop, entity storage and canonical tree hashing -- PLAN.md phase D.
 //!
 //! # Scaffolding versus convention
 //!
-//! The entity storage in this crate is a stand-in that Bevy ECS replaces at M1.
-//! Do not grow it into a general-purpose ECS: it will be discarded and it will
-//! fight Bevy (`PROJECT.md` section 2.7).
+//! The entity storage here is a stand-in that Bevy ECS replaces at M1. Do not
+//! grow it into a general-purpose ECS: it will be discarded and it will fight
+//! Bevy (`PROJECT.md` section 2.7). It holds one component type, has no
+//! archetypes and no queries, and that is deliberate.
 //!
 //! The *conventions* around it are permanent and do carry into M1:
-//! sorted-ID iteration, canonical field ordering, tree-shaped hashing, and the
-//! tick loop contract. Invest in those, not in the container.
+//!
+//! - iteration by ascending stable ID, never storage order;
+//! - field order declared by `#[hash(n)]`, never struct layout;
+//! - a tree-shaped state hash, not a flat stream;
+//! - one input log entry per tick, and a missing one is an error.
+//!
+//! Invest in those, not in the container.
 //!
 //! # The state hash is a tree, from the first commit
 //!
@@ -18,26 +24,44 @@
 //!
 //! So the hash is built as entity leaf -> chunk subtree -> world root even though
 //! M0 has exactly one notional chunk. It costs almost nothing now and it means
-//! the M0 tick hash *becomes* the M8 state Merkle root instead of being replaced
-//! by it (`PROJECT.md` section 2.2).
+//! the M0 tick root *becomes* the M8 state Merkle root instead of being replaced
+//! by it (`PROJECT.md` section 2.2). [`InclusionProof`] is the part that proves
+//! the shape is real rather than a tree-shaped API over a stream.
 //!
 //! # Why this crate is `no_std`
 //!
 //! Same reason as `polytope-fixed`: it makes `HashMap` iteration, libm calls and
 //! `Instant::now` compile errors rather than lint findings. `alloc` is linked
-//! because entity storage needs `Vec` and `BTreeMap`.
+//! because entity storage needs `Vec` and `BTreeSet`.
 //!
 //! File I/O for record/replay logs therefore lives in `polytope-testsim`, not
-//! here. This crate produces and consumes logs in memory.
+//! here. This crate produces and consumes recordings in memory.
 
 #![no_std]
 
 extern crate alloc;
 
+// So that `#[derive(CanonicalHash)]`, which emits `::polytope_sim_core::` paths,
+// also works inside this crate's own tests.
+extern crate self as polytope_sim_core;
+
 #[cfg(test)]
 extern crate std;
 
-// PLAN.md D1: stable u64 IDs, generation counters, sorted-ID iteration only.
-// PLAN.md D2: canonical hashing derive with declared field order.
-// PLAN.md D3: fixed 30 Hz tick loop, static system order.
-// PLAN.md D4: record / replay producing a per-tick hash stream.
+mod entity;
+mod hash;
+mod tick;
+mod world;
+
+pub use entity::EntityId;
+pub use hash::{
+    CHUNK_INDEX, CanonicalHash, FieldSink, Hash, InclusionProof, chunk_root, leaf_hash, world_root,
+};
+pub use polytope_hash_derive::CanonicalHash;
+pub use tick::{
+    Recording, ReplayError, Schedule, System, TICK_HZ, TickInput, replay, step, tick_to_nanos,
+};
+pub use world::{Roller, World};
+
+#[cfg(test)]
+mod tests;

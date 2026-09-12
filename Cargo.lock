@@ -636,6 +636,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "polytope-hash-derive"
+version = "0.0.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "polytope-netsim"
 version = "0.0.0"
 dependencies = [
@@ -660,6 +669,7 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "polytope-fixed",
+ "polytope-hash-derive",
  "polytope-rng",
  "proptest",
 ]

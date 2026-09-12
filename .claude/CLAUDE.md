@@ -5,7 +5,7 @@ we're building and `PLAN.md` for the ordered task list.
 
 ## What this repo is
 
-The determinism foundation for the Polytope engine. Eight crates plus CI. It produces
+The determinism foundation for the Polytope engine. Nine crates plus CI. It produces
 no game, no graphics, and no world. It produces a **provable guarantee**: identical
 inputs yield bit-identical outputs on every supported platform.
 
@@ -39,7 +39,8 @@ polytope-fixed      Fx / FxSmall / FxAng, transcendentals.          deps: none
 polytope-field      Goldilocks + Poseidon, transcribed from Plonky2. deps: none
 polytope-rng        SimRng, Provable and Bulk derivation paths.     deps: -fixed, -field
 polytope-f64        Strict-IEEE f64 transcendentals (SPEC 4.5).     deps: none
-polytope-sim-core   Tick loop, entity storage, tree state hashing.  deps: -fixed, -rng, blake3
+polytope-hash-derive #[derive(CanonicalHash)], declared field order. proc-macro
+polytope-sim-core   Tick loop, entity storage, tree state hashing.  deps: -fixed, -rng, -hash-derive, blake3
 polytope-netsim     Turmoil-based deterministic network harness.
 polytope-testsim    Toy sim (bouncing bodies) used only as a subject for the harness.
 polytope-benches    Criterion benchmarks against SPEC 9.           tooling, not linted

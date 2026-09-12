@@ -30,7 +30,7 @@ to merge.
 
 ## 2. Scope
 
-Eight crates and a CI configuration.
+Nine crates and a CI configuration.
 
 | Crate | Contents | Dependencies |
 |---|---|---|
@@ -38,7 +38,8 @@ Eight crates and a CI configuration.
 | `polytope-field` | Goldilocks prime field; Poseidon permutation and sponge | none |
 | `polytope-rng` | `SimRng` — counter-based randomness, both derivation paths (§4.4) | `-fixed`, `-field` |
 | `polytope-f64` | Strict-IEEE `f64` transcendentals, fixed iteration counts (§4.5) | none |
-| `polytope-sim-core` | Fixed-rate tick loop, entity storage with stable IDs, canonical state hashing | `-fixed`, `-rng`, BLAKE3 |
+| `polytope-hash-derive` | `#[derive(CanonicalHash)]`: declared field order, checked at compile time | proc-macro |
+| `polytope-sim-core` | Fixed-rate tick loop, entity storage with stable IDs, canonical state hashing | `-fixed`, `-rng`, `-hash-derive`, BLAKE3 |
 | `polytope-netsim` | Turmoil-based deterministic network harness with fault injection | `-sim-core`, turmoil, tokio |
 | `polytope-testsim` | Toy bouncing-body simulation in **two variants — fixed-point and strict-`f64`** — used only as a subject for the harness | `-fixed`, `-sim-core` |
 | `polytope-benches` | Criterion benchmarks against §9 | tooling |
@@ -263,13 +264,44 @@ by it. At M0 there is one chunk and it is notional; structure it anyway.
 - The per-tick hash covers: tick number, entity count, and every entity's component
   data. Nothing derived, nothing cached.
 
+Implemented in `polytope-sim-core` (PLAN D2). The concrete shape, which is protocol:
+
+- Every hash is prefixed with a tag byte naming the node kind — leaf, interior, chunk,
+  world, empty — so a leaf can never be read as an interior node or a root. Without it a
+  one-entity tree and that entity's own leaf would be the same 32 bytes, and at M8 these
+  are commitments an adversary chooses inputs to.
+- `leaf = H(0x00 ‖ entity_id_le ‖ fields in declared order)`.
+- `interior = H(0x01 ‖ left ‖ right)`. A level with an odd node count carries the last
+  node up **unchanged** rather than duplicating it; duplication is the classic Merkle
+  malleability bug, where two leaf sets share a root.
+- `chunk = H(0x02 ‖ chunk_index_le ‖ leaf_count_le ‖ subtree_root)`. The count is what
+  makes the carry-up rule unambiguous: a verifier that knows it knows the tree's shape.
+- `world = H(0x03 ‖ tick_le ‖ entity_count_le ‖ subtree_root over chunk roots)`.
+
+At M0 there is one chunk, index 0. An `InclusionProof` carries the sibling hashes plus
+the counts a verifier needs, and recomputes the root from one entity's component data
+without touching the rest of the world — the property M8 depends on, and the test that
+distinguishes a real tree from a flat stream behind a tree-shaped API.
+
+Field order is declared by `#[hash(n)]` attributes, not by struct layout, so moving a
+field in source changes nothing and changing its index changes the hash. The derive
+**fails the build** if any field lacks an index: an unhashed field would be invisible to
+the root, so the sensitivity requirement in `VERIFICATION.md` §1.3 becomes a property of
+the type rather than of someone's diligence. Indices are protocol numbers — assign once,
+never renumber, never reuse a retired one. Gaps are the correct outcome of deleting a
+field.
+
 ## 6. Tick loop
 
 - Fixed 30 Hz. No variable timestep, no accumulator drift.
 - Systems run in a **declared static order**. No dynamic scheduling, no dependency
   graph inference, in M0.
 - One input log entry per tick, even if empty. Missing entries are a replay error, not
-  a no-op.
+  a no-op. A short log that ran as empty ticks would agree with the full log on every
+  tick it did have, which is the most expensive possible way to fail.
+- Time *is* the tick number; nothing reads a clock and there is no accumulator.
+  `tick_to_nanos` converts exactly rather than multiplying a rounded 33,333,333 ns step,
+  which would drift about a millisecond per 30 million ticks — eleven days of simulation.
 
 ## 7. Toolchain
 

@@ -5,6 +5,7 @@ members = [
     "crates/polytope-benches",
     "crates/polytope-f64",
     "crates/polytope-field",
+    "crates/polytope-hash-derive",
     "crates/polytope-rng",
     "crates/polytope-sim-core",
     "crates/polytope-netsim",
@@ -26,6 +27,7 @@ publish = false
 polytope-fixed = { path = "crates/polytope-fixed" }
 polytope-f64 = { path = "crates/polytope-f64" }
 polytope-field = { path = "crates/polytope-field" }
+polytope-hash-derive = { path = "crates/polytope-hash-derive" }
 polytope-rng = { path = "crates/polytope-rng" }
 polytope-sim-core = { path = "crates/polytope-sim-core" }
 
@@ -42,6 +44,7 @@ anyhow = "1.0"
 walkdir = "2.5"
 cargo_metadata = "0.23"
 syn = { version = "2.0", features = ["full", "visit", "extra-traits"] }
+quote = "1.0"
 toml = "1.1"
 serde_json = "1.0"
 proc-macro2 = { version = "1.0", features = ["span-locations"] }

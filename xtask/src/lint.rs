@@ -103,8 +103,12 @@ const DECLARED_INTERNAL_EDGES: &[(&str, &[&str])] = &[
     ("polytope-fixed", &[]),
     ("polytope-f64", &[]),
     ("polytope-field", &[]),
+    ("polytope-hash-derive", &[]),
     ("polytope-rng", &["polytope-fixed", "polytope-field"]),
-    ("polytope-sim-core", &["polytope-fixed", "polytope-rng"]),
+    (
+        "polytope-sim-core",
+        &["polytope-fixed", "polytope-rng", "polytope-hash-derive"],
+    ),
     ("polytope-netsim", &["polytope-sim-core"]),
     ("polytope-testsim", &["polytope-fixed", "polytope-sim-core"]),
 ];
@@ -122,6 +126,8 @@ const ALLOWED_EXTERNAL_DEPS: &[(&str, &[&str])] = &[
     ("polytope-fixed", &[]),
     ("polytope-f64", &[]),
     ("polytope-field", &[]),
+    // A proc-macro crate: host-compiled, never linked into a sim binary.
+    ("polytope-hash-derive", &["syn", "quote", "proc-macro2"]),
     ("polytope-rng", &[]),
     ("polytope-sim-core", &["blake3"]),
 ];

@@ -142,6 +142,9 @@ M1 — the whole value of this milestone is that the guarantee is unconditional.
       operations (including `reduce128`'s borrow branch), the permutation, and the sponge.
 - [ ] Canonical hashing is insertion-order independent, field-order stable, and
       **tree-shaped** — a single-entity inclusion path verifies against the root.
+      Implemented and tested at D2; the cross-platform half waits on CI.
+- [ ] Entity IDs and generations are reproducible from the input log alone, and a
+      reused slot never hands back an ID with a stale generation.
 - [ ] The PRNG exposes **two derivation paths** with the provability class carried in the
       purpose tag, both bit-identical across platforms.
 - [ ] Network harness is deterministic per seed across all fault classes and platforms.

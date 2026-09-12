@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 polytope-fixed.workspace = true
 polytope-rng.workspace = true
+polytope-hash-derive.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]

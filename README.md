@@ -18,6 +18,7 @@ shape is what it is).
 | `crates/polytope-f64` | Strict-IEEE `f64` transcendentals replacing libm. No dependencies. |
 | `crates/polytope-benches` | Criterion benchmarks against the §9 budget. Tooling; not linted. |
 | `crates/polytope-field-tests` | Plonky2 oracle for `polytope-field`'s goldens. **Outside the workspace**, own nightly, run by hand. |
+| `crates/polytope-hash-derive` | `#[derive(CanonicalHash)]`: field order declared, completeness enforced. |
 | `crates/polytope-sim-core` | Tick loop, entity storage, canonical tree hashing. `no_std` + `alloc`. |
 | `crates/polytope-netsim` | Turmoil-based deterministic network harness. |
 | `crates/polytope-testsim` | Toy simulation, fixed-point and strict-`f64` variants, used only as a subject for the harness. |
@@ -68,7 +69,7 @@ The lint applies rules per file, by class:
 
 | Class | Crates | Rules |
 |---|---|---|
-| Sim | `polytope-fixed`, `polytope-field`, `polytope-rng`, `polytope-sim-core`, `polytope-testsim` | All, including the float ban. Dependency-audited. |
+| Sim | `polytope-fixed`, `polytope-field`, `polytope-rng`, `polytope-hash-derive`, `polytope-sim-core`, `polytope-testsim` | All, including the float ban. Dependency-audited. |
 | Strict `f64` | `polytope-f64`, `polytope-testsim/src/strict_f64` | All but the float ban; the libm rule tightens to method names. Dependency-audited. |
 | Determinism-relevant | `polytope-netsim` | Same as strict `f64`. May use std and floats; transcripts must still reproduce across platforms. Audit deferred — see below. |
 | Presentation | none yet | None. May never appear in a sim crate's graph. |
