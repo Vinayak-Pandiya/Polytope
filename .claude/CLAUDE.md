@@ -91,10 +91,15 @@ added here to unblock a Tuesday becomes a class of bug nobody can find in 2030.
 
 ### How it runs
 
-Each platform's release job records a 10,000-tick run, traces it, and uploads
-`trace-<triple>.bin` next to its environment fingerprint (PLAN.md F1). The
-`cross-platform replay gate` job then downloads all three and runs
-`cargo xtask crossplat-verify --dir artifacts` (F2).
+Each platform's release job records a 10,000-tick run **of both variants**,
+traces them, and uploads `trace-<triple>-fixed.bin` and `trace-<triple>-f64.bin`
+next to its environment fingerprint (PLAN.md F1). The `cross-platform replay
+gate` job downloads all six and runs `cargo xtask crossplat-verify --dir
+artifacts --expect-platforms 3` (F2), which compares each variant separately.
+
+Both variants are gated because `VERIFICATION.md`'s exit criteria require it.
+E1b exists specifically to catch float divergence before the M2 Rapier audit, so
+leaving it out of the gate would remove the reason it was written.
 
 The trace carries a per-entity digest for every tick, not only the world root, so
 a failure names the first divergent tick **and the entities that differ on it**,

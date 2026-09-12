@@ -136,34 +136,47 @@ jobs:
       # log, which `recording_is_reproducible` pins. Committing one would add a
       # binary to review for no extra guarantee.
       # ---------------------------------------------------------------------
-      - name: Record the gate run (PLAN.md F1)
+      # Both variants. VERIFICATION.md's exit criteria require the three-platform
+      # gate for "both the fixed-point and the strict-`f64` variants", and E1b's
+      # acceptance says it passes "the same three-platform bit-identical gate as
+      # the fixed-point variant". Gating only one would leave the variant that
+      # exists specifically to catch float divergence untested across platforms.
+      - name: Record the gate runs (PLAN.md F1)
         if: matrix.profile == 'release'
         run: |
           cargo run --locked --release --quiet -p polytope-testsim -- \
-            record --seed 42 --ticks 10000 --out gate-run.log
+            record --seed 42 --ticks 10000 --out gate-fixed.log
+          cargo run --locked --release --quiet -p polytope-testsim -- \
+            record --seed 42 --ticks 10000 --out gate-f64.log --variant f64
 
-      - name: Trace the gate run (PLAN.md F1)
+      - name: Trace the gate runs (PLAN.md F1)
         if: matrix.profile == 'release'
         run: |
           cargo run --locked --release --quiet -p polytope-testsim -- \
-            trace --log gate-run.log \
-                  --out trace-${{ matrix.triple }}.bin \
+            trace --log gate-fixed.log \
+                  --out trace-${{ matrix.triple }}-fixed.bin \
+                  --label "${{ matrix.triple }}/release"
+          cargo run --locked --release --quiet -p polytope-testsim -- \
+            trace --log gate-f64.log \
+                  --out trace-${{ matrix.triple }}-f64.bin \
                   --label "${{ matrix.triple }}/release"
 
-      - name: Upload the gate artifact (PLAN.md F1)
+      - name: Upload the gate artifacts (PLAN.md F1)
         if: matrix.profile == 'release'
         uses: actions/upload-artifact@v4
         with:
           name: gate-${{ matrix.triple }}
-          # The fingerprint travels with the trace, not separately: SPEC.md
+          # The fingerprint travels with the traces, not separately: SPEC.md
           # section 7 wants "which variable differed" answered by diff, and the
           # comparison job can only diff what it downloaded.
           path: |
-            trace-${{ matrix.triple }}.bin
+            trace-${{ matrix.triple }}-fixed.bin
+            trace-${{ matrix.triple }}-f64.bin
             fingerprint-${{ matrix.triple }}-release.json
           if-no-files-found: error
-          # About 21 MB per platform. Kept short because these matter only while
-          # a gate is red, and a red gate is fixed the same day (CLAUDE.md).
+          # About 21 MB per variant per platform. Kept short because these matter
+          # only while a gate is red, and a red gate is fixed the same day
+          # (CLAUDE.md).
           retention-days: 7
 
   # ---------------------------------------------------------------------------
@@ -200,21 +213,24 @@ jobs:
       - name: Show what arrived
         run: find artifacts -type f -printf '%10s  %p\n' | sort -k2
 
-      # Three platforms, so three artifacts. Asserted rather than assumed: a
-      # silently missing upload would otherwise turn the gate into a two-way
-      # comparison that still reports green.
-      - name: Guard -- every platform uploaded
+      # Three platforms times two variants. Asserted here as a file count, and
+      # again inside crossplat-verify as a count of *distinct platforms per
+      # variant* -- the two catch different failures. A duplicated upload passes
+      # this check and fails that one.
+      - name: Guard -- every platform uploaded both variants
         run: |
           count=$(find artifacts -name 'trace-*.bin' | wc -l)
           echo "found $count trace(s)"
-          if [ "$count" -ne 3 ]; then
-            echo "expected 3 gate artifacts, found $count." >&2
+          if [ "$count" -ne 6 ]; then
+            echo "expected 6 gate artifacts (3 platforms x 2 variants), found $count." >&2
             echo "A missing artifact is a failed upload, not a pass." >&2
             exit 1
           fi
 
       - name: Compare (PLAN.md F2)
-        run: cargo run --locked --release --quiet -p xtask -- crossplat-verify --dir artifacts
+        run: |
+          cargo run --locked --release --quiet -p xtask -- \
+            crossplat-verify --dir artifacts --expect-platforms 3
 
   fmt-clippy:
     name: fmt + clippy

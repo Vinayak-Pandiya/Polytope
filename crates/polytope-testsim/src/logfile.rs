@@ -50,7 +50,7 @@ const HASH_LEN: usize = 32;
 /// Stored in the log because the two are different simulations that happen to
 /// share a solver: replaying one as the other would produce a divergence at
 /// tick 0 and no indication of why.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, clap::ValueEnum)]
 pub enum Variant {
     /// E1 -- `Fx`, Q32.32 fixed point.
     Fixed,
@@ -111,6 +111,31 @@ impl LogFile {
             recording,
             stream,
         }
+    }
+
+    /// The bytes that determine what a replay will *compute*: the variant, the
+    /// body count, the seed and every input.
+    ///
+    /// Deliberately **excludes the recorded hash stream**, and that exclusion is
+    /// load-bearing. `crossplat-verify` uses a fingerprint of these bytes to ask
+    /// "are these traces of the same run?", and every platform records its own
+    /// copy of the log. If the stream were included, two platforms whose
+    /// simulations genuinely diverged would produce logs with different
+    /// identities, and the gate would report "these came from different
+    /// recordings" -- blaming the workflow for the exact divergence it exists to
+    /// find, with no tick and no entity named.
+    pub fn identity_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(self.variant.to_byte());
+        out.extend_from_slice(&self.bodies.to_le_bytes());
+        out.extend_from_slice(&self.recording.world_seed.to_le_bytes());
+        out.extend_from_slice(&(self.recording.inputs.len() as u64).to_le_bytes());
+        for input in &self.recording.inputs {
+            let bytes = input.bytes();
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out
     }
 
     pub fn ticks(&self) -> u64 {

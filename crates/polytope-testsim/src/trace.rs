@@ -88,7 +88,9 @@ pub struct Trace {
     pub ticks: Vec<TickTrace>,
 }
 
-/// A fingerprint of a recording, so traces of different logs are not compared.
+/// A fingerprint of a recording's **inputs**, so traces of different runs are not
+/// compared -- and so that two platforms whose simulations diverged are still
+/// recognised as traces of the same run. See `LogFile::identity_bytes`.
 ///
 /// Not a cryptographic hash and not trying to be: it exists to catch a
 /// workflow mistake, not an adversary. Keeping it here avoids giving this crate
@@ -138,8 +140,17 @@ fn collect<S: Scalar + 'static>(file: &LogFile, label: &str, log_id: u64) -> Res
 }
 
 /// Builds the trace for a recording, running whichever variant it names.
+pub const MAX_LABEL_LEN: usize = 1024;
+
 pub fn build(file: &LogFile, label: &str) -> Result<Trace> {
-    let log_id = fingerprint(&file.to_bytes());
+    // The header stores the length as a `u16`, so a longer label would truncate
+    // into a header that no longer describes the bytes after it.
+    ensure!(
+        label.len() <= MAX_LABEL_LEN,
+        "label is {} bytes; the limit is {MAX_LABEL_LEN}",
+        label.len()
+    );
+    let log_id = fingerprint(&file.identity_bytes());
     match file.variant {
         Variant::Fixed => collect::<polytope_fixed::Fx>(file, label, log_id),
         Variant::StrictF64 => collect::<crate::strict_f64::F64>(file, label, log_id),

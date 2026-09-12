@@ -46,6 +46,12 @@ enum Command {
         /// because `actions/download-artifact` gives each one its own folder.
         #[arg(long, default_value = "artifacts")]
         dir: PathBuf,
+        /// How many distinct platforms each variant must have uploaded.
+        ///
+        /// Without it the gate cannot tell a failed upload from a platform that
+        /// was never meant to run, and two of three would pass.
+        #[arg(long)]
+        expect_platforms: Option<usize>,
     },
 
     /// Check that this machine's build environment matches the pinned one.
@@ -75,7 +81,10 @@ enum Command {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::LintDeterminism => lint::run(&repo_root()),
-        Command::CrossplatVerify { dir } => crossplat::run(&dir),
+        Command::CrossplatVerify {
+            dir,
+            expect_platforms,
+        } => crossplat::run(&dir, expect_platforms),
         Command::Preflight => preflight(),
         Command::Fingerprint { profile, out } => fingerprint(profile.as_deref(), out),
     };

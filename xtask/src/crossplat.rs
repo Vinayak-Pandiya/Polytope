@@ -33,6 +33,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
+use polytope_testsim::logfile::Variant;
 use polytope_testsim::trace::Trace;
 use walkdir::WalkDir;
 
@@ -44,41 +45,149 @@ use walkdir::WalkDir;
 const MAX_ENTITIES_LISTED: usize = 16;
 
 /// Compares every trace under `dir`.
-pub fn run(dir: &Path) -> Result<()> {
+///
+/// `expect_platforms` is how many distinct platforms each variant must have
+/// uploaded. Without it the gate cannot tell a missing artifact from a platform
+/// that was never meant to run, and "two of three uploaded" would pass.
+pub fn run(dir: &Path, expect_platforms: Option<usize>) -> Result<()> {
     let traces = load(dir)?;
-
-    if traces.len() < 2 {
+    if traces.is_empty() {
         bail!(
-            "found {} trace(s) under {}; the gate compares platforms, so at least \
-             two are needed. A missing artifact is a failed upload, not a pass.",
-            traces.len(),
+            "no trace artifacts under {}. A missing artifact is a failed upload, \
+             not a pass.",
             dir.display()
         );
     }
 
-    check_comparable(&traces)?;
+    // Both variants are gated (VERIFICATION.md exit criteria), and they are
+    // different simulations, so they are compared separately rather than
+    // together. Grouping also means a variant whose artifacts never arrived is
+    // visible as a missing group instead of silently not being checked.
+    let mut groups: BTreeMap<Variant, Vec<&Trace>> = BTreeMap::new();
+    for trace in &traces {
+        groups.entry(trace.variant).or_default().push(trace);
+    }
 
-    let reference = &traces[0];
-    let ticks = reference.ticks.len();
+    println!(
+        "crossplat-verify: {} artifact(s) in {} variant group(s)",
+        traces.len(),
+        groups.len()
+    );
 
-    match first_divergence(&traces) {
-        None => {
-            println!(
-                "crossplat-verify: {} platform(s) agree on every one of {ticks} tick(s)",
-                traces.len()
-            );
-            for trace in &traces {
-                println!("  {} ({})", trace.label, trace.variant.name());
-            }
-            Ok(())
+    // Every platform must have produced every variant. A platform present in one
+    // group and absent from another means one of its two runs failed to upload,
+    // which would otherwise leave that variant gated on fewer platforms.
+    let label_sets: Vec<(Variant, Vec<&str>)> = groups
+        .iter()
+        .map(|(variant, group)| {
+            let mut labels: Vec<&str> = group.iter().map(|t| t.label.as_str()).collect();
+            labels.sort_unstable();
+            (*variant, labels)
+        })
+        .collect();
+    if let Some(((first_variant, first_labels), (other_variant, other_labels))) = label_sets
+        .iter()
+        .zip(label_sets.iter().skip(1))
+        .find(|((_, a), (_, b))| a != b)
+    {
+        bail!(
+            "the {} variant was traced by [{}] but the {} variant by [{}]. Every platform \
+             must produce every variant, or one of them is gated on fewer platforms than \
+             it appears to be.",
+            first_variant.name(),
+            first_labels.join(", "),
+            other_variant.name(),
+            other_labels.join(", ")
+        );
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+    for (variant, group) in &groups {
+        match verify_group(*variant, group, expect_platforms, dir) {
+            Ok(ticks) => println!(
+                "  {}: {} platform(s) agree on every one of {ticks} tick(s)",
+                variant.name(),
+                group.len()
+            ),
+            // Carried into the returned error rather than only printed: a caller
+            // that sees the failure without the reason has to go and find it.
+            Err(err) => failures.push(format!("{err:#}")),
         }
-        Some(tick) => {
-            eprintln!("{}", report(&traces, tick, dir));
-            bail!(
-                "cross-platform divergence at tick {tick} of {ticks}. This gate is never \
-                 bypassed: see CLAUDE.md, \"The replay gate is sacred\"."
+    }
+
+    if !failures.is_empty() {
+        bail!(
+            "{}
+
+This gate is never bypassed: see CLAUDE.md, \"The replay gate is sacred\".",
+            failures.join(
+                "
+
+"
             )
-        }
+        );
+    }
+    Ok(())
+}
+
+/// One variant's platforms, compared. Returns the tick count on success.
+fn verify_group(
+    variant: Variant,
+    group: &[&Trace],
+    expect_platforms: Option<usize>,
+    dir: &Path,
+) -> Result<usize> {
+    // Distinct platforms, not just distinct files. Three copies of one
+    // platform's artifact would otherwise compare a platform against itself and
+    // report that three platforms agree -- a green gate proving nothing, which
+    // is the precise failure CLAUDE.md forbids.
+    let mut labels: Vec<&str> = group.iter().map(|t| t.label.as_str()).collect();
+    labels.sort_unstable();
+    let distinct = {
+        let mut unique = labels.clone();
+        unique.dedup();
+        unique.len()
+    };
+    if distinct != labels.len() {
+        bail!(
+            "the {} variant has {} artifact(s) but only {distinct} distinct platform(s): \
+             [{}]. Comparing a platform against itself always agrees.",
+            variant.name(),
+            labels.len(),
+            labels.join(", ")
+        );
+    }
+
+    if let Some(expected) = expect_platforms
+        && distinct != expected
+    {
+        bail!(
+            "the {} variant was traced by {distinct} platform(s) [{}], but {expected} were \
+             expected. A missing artifact is a failed upload, not a pass.",
+            variant.name(),
+            labels.join(", ")
+        );
+    }
+
+    if group.len() < 2 {
+        bail!(
+            "the {} variant has only {} artifact(s); the gate compares platforms, so at \
+             least two are needed.",
+            variant.name(),
+            group.len()
+        );
+    }
+
+    check_comparable(group)?;
+
+    match first_divergence(group) {
+        None => Ok(group[0].ticks.len()),
+        Some(tick) => bail!(
+            "{}\ncross-platform divergence in the {} variant at tick {tick} of {}.",
+            report(group, tick, dir),
+            variant.name(),
+            group[0].ticks.len()
+        ),
     }
 }
 
@@ -112,19 +221,9 @@ fn load(dir: &Path) -> Result<Vec<Trace>> {
 /// Traces that came from different recordings, variants or lengths are not
 /// comparable, and saying so is far more useful than reporting a divergence at
 /// tick 0 that is really a workflow mistake.
-fn check_comparable(traces: &[Trace]) -> Result<()> {
+fn check_comparable(traces: &[&Trace]) -> Result<()> {
     let first = &traces[0];
     for trace in &traces[1..] {
-        if trace.variant != first.variant {
-            bail!(
-                "{} recorded the {} variant but {} recorded {}: these are different \
-                 simulations and comparing them proves nothing",
-                first.label,
-                first.variant.name(),
-                trace.label,
-                trace.variant.name()
-            );
-        }
         if trace.log_id != first.log_id {
             bail!(
                 "{} and {} came from different recordings ({:#018x} vs {:#018x}). The gate \
@@ -151,7 +250,7 @@ fn check_comparable(traces: &[Trace]) -> Result<()> {
 }
 
 /// The first tick on which any two traces disagree.
-fn first_divergence(traces: &[Trace]) -> Option<usize> {
+fn first_divergence(traces: &[&Trace]) -> Option<usize> {
     let reference = &traces[0];
     (0..reference.ticks.len()).find(|&tick| {
         traces[1..]
@@ -166,7 +265,7 @@ fn first_divergence(traces: &[Trace]) -> Option<usize> {
 /// perturbed build really does produce a diagnostic naming the tick and the
 /// entity -- which is PLAN.md F2's acceptance criterion, and would otherwise be
 /// a claim about `eprintln!` that nothing checks.
-fn report(traces: &[Trace], tick: usize, dir: &Path) -> String {
+fn report(traces: &[&Trace], tick: usize, dir: &Path) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     out.push('\n');
@@ -508,7 +607,7 @@ mod tests {
                 synth("macos/release", 40, 8, 0),
             ],
         );
-        run(&dir).expect("three identical traces must pass");
+        run(&dir, None).expect("three identical traces must pass");
     }
 
     /// PLAN.md F2: perturbing one platform must produce a diagnostic naming the
@@ -527,7 +626,8 @@ mod tests {
             &[good.clone(), bad.clone(), synth("macos/release", 40, 8, 0)],
         );
 
-        let traces = load(&dir).expect("load");
+        let owned = load(&dir).expect("load");
+        let traces: Vec<&Trace> = owned.iter().collect();
         let tick = first_divergence(&traces).expect("a divergence");
         assert_eq!(tick, 17, "the first divergent tick was not found");
 
@@ -555,7 +655,7 @@ mod tests {
             "the odd platform out is not identified:\n{text}"
         );
 
-        run(&dir).expect_err("a divergence must fail the gate");
+        run(&dir, None).expect_err("a divergence must fail the gate");
     }
 
     #[test]
@@ -565,7 +665,8 @@ mod tests {
         let dir = scratch("tick-zero");
         lay_out(&dir, &[synth("linux/release", 10, 4, 0), bad]);
 
-        let traces = load(&dir).expect("load");
+        let owned = load(&dir).expect("load");
+        let traces: Vec<&Trace> = owned.iter().collect();
         let text = report(&traces, 0, &dir);
         assert!(
             text.contains("suspect world construction or the seed"),
@@ -577,30 +678,45 @@ mod tests {
     fn one_artifact_is_not_a_comparison() {
         let dir = scratch("lonely");
         lay_out(&dir, &[synth("linux/release", 10, 4, 0)]);
-        let err = run(&dir).unwrap_err().to_string();
-        assert!(err.contains("at least"), "{err}");
+        let err = format!("{:#}", run(&dir, None).unwrap_err());
+        assert!(err.contains("at least two are needed"), "{err}");
+
+        // Two of three is a failure too, once the expected count is declared.
+        let dir = scratch("two-of-three");
+        lay_out(
+            &dir,
+            &[
+                synth("linux/release", 10, 4, 0),
+                synth("windows/release", 10, 4, 0),
+            ],
+        );
+        let err = format!("{:#}", run(&dir, Some(3)).unwrap_err());
+        assert!(err.contains("but 3 were expected"), "{err}");
         assert!(
             err.contains("failed upload"),
-            "a missing artifact must not read as a pass:\n{err}"
+            "a missing artifact must not read as a pass: {err}"
         );
     }
 
     #[test]
     fn incomparable_traces_say_so_rather_than_diverging() {
-        // Different variants.
+        // A platform that produced one variant but not the other.
         let dir = scratch("variants");
         let mut other = synth("windows/release", 10, 4, 0);
         other.variant = Variant::StrictF64;
         lay_out(&dir, &[synth("linux/release", 10, 4, 0), other]);
-        let err = run(&dir).unwrap_err().to_string();
-        assert!(err.contains("different simulations"), "{err}");
+        let err = format!("{:#}", run(&dir, None).unwrap_err());
+        assert!(
+            err.contains("Every platform must produce every variant"),
+            "{err}"
+        );
 
         // Different recordings.
         let dir = scratch("logs");
         let mut other = synth("windows/release", 10, 4, 0);
         other.log_id = 999;
         lay_out(&dir, &[synth("linux/release", 10, 4, 0), other]);
-        let err = run(&dir).unwrap_err().to_string();
+        let err = format!("{:#}", run(&dir, None).unwrap_err());
         assert!(err.contains("different recordings"), "{err}");
 
         // Different lengths.
@@ -612,7 +728,7 @@ mod tests {
                 synth("windows/release", 9, 4, 0),
             ],
         );
-        let err = run(&dir).unwrap_err().to_string();
+        let err = format!("{:#}", run(&dir, None).unwrap_err());
         assert!(err.contains("tick(s) but"), "{err}");
     }
 
@@ -630,7 +746,8 @@ mod tests {
 
         let dir = scratch("wide");
         lay_out(&dir, &[good, bad]);
-        let traces = load(&dir).expect("load");
+        let owned = load(&dir).expect("load");
+        let traces: Vec<&Trace> = owned.iter().collect();
         let text = report(&traces, 2, &dir);
 
         assert!(
@@ -673,7 +790,7 @@ mod tests {
         let sub = dir.join("linux-release");
         std::fs::create_dir_all(&sub).expect("subdir");
         std::fs::write(sub.join("trace-garbage.bin"), b"not a trace at all").expect("write");
-        let err = format!("{:#}", run(&dir).unwrap_err());
+        let err = format!("{:#}", run(&dir, None).unwrap_err());
         assert!(err.contains("bad magic"), "{err}");
     }
 }
