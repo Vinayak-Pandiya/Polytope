@@ -72,6 +72,34 @@ const AUDIT_DEFERRED: &[(&str, &str)] = &[(
     "VERIFICATION.md 2.1 -- owner: engine lead, closes when PLAN.md G2 passes on all three platforms",
 )];
 
+/// Every open deferral in `VERIFICATION.md` section 2.1, printed on every run.
+///
+/// [`AUDIT_DEFERRED`] is the *functional* list: crates the audit skips. This is
+/// the *ledger*: every deferral the milestone has, whether or not it changes
+/// what the lint does.
+///
+/// The distinction matters because section 2.1 promises that "each is printed by
+/// `cargo xtask lint-determinism` on every run so it cannot quietly become
+/// permanent", and D2 -- the unwired benchmark regression gate -- changes nothing
+/// about the lint and so was invisible to it. A deferral nobody is shown is an
+/// allow with extra paperwork, which is the exact failure section 2.1 exists to
+/// prevent. `every_audit_exclusion_is_in_the_ledger` keeps the two from
+/// drifting apart.
+const DEFERRALS: &[(&str, &str, &str, &str)] = &[
+    (
+        "D1",
+        "polytope-netsim is excluded from the transitive dependency audit",
+        "engine lead",
+        "PLAN.md G2 passes on all three platforms",
+    ),
+    (
+        "D2",
+        "VERIFICATION.md 1.8's 20%-regression gate on benchmarks is not wired",
+        "infrastructure / CI owner",
+        "a nightly benchmark job compares against committed baselines",
+    ),
+];
+
 /// Crates that mean rendering, windowing, audio or input has entered the sim
 /// domain. Prefix-matched, so `bevy_render` is caught by `bevy`.
 ///
@@ -180,8 +208,8 @@ pub fn run(root: &Path) -> Result<()> {
 /// A deferral that is only visible when something else fails is a deferral
 /// nobody reads.
 fn report_deferrals() {
-    for (crate_name, note) in AUDIT_DEFERRED {
-        eprintln!("note: {crate_name} is excluded from the dependency audit -- {note}");
+    for (id, subject, owner, closes) in DEFERRALS {
+        eprintln!("note: deferral {id} open -- {subject} (owner: {owner}; closes when {closes})");
     }
 }
 
@@ -513,6 +541,25 @@ mod tests {
                 "deferral names {crate_name}, which is not a workspace member"
             );
         }
+    }
+
+    /// Every crate the audit skips must appear in the printed ledger.
+    ///
+    /// Without this the two lists drift, and the one that drifts silently is the
+    /// ledger -- an audit exclusion nobody is told about is exactly what
+    /// `VERIFICATION.md` section 2.1 forbids.
+    #[test]
+    fn every_audit_exclusion_is_in_the_ledger() {
+        for (crate_name, _) in AUDIT_DEFERRED {
+            assert!(
+                DEFERRALS
+                    .iter()
+                    .any(|(_, subject, _, _)| subject.contains(crate_name)),
+                "{crate_name} is excluded from the audit but is not in the printed \
+                 deferral ledger, so nobody is told it is excluded"
+            );
+        }
+        assert!(!DEFERRALS.is_empty());
     }
 
     #[test]

@@ -60,10 +60,15 @@ pub use hash::{
 pub use polytope_hash_derive::CanonicalHash;
 // Re-exported rather than making consumers depend on `polytope-rng` directly.
 // `SPEC.md` section 2 gives `polytope-testsim` exactly two edges, `-fixed` and
-// `-sim-core`, so a system that wants to roll has to reach `Purpose` through
-// here. Widening the declared graph to hand out a type this crate already
-// depends on would be the wrong repair.
-pub use polytope_rng::{Class, Purpose};
+// `-sim-core`, and `polytope-netsim` exactly one, `-sim-core`, so a system that
+// wants to roll has to reach `Purpose` through here. Widening the declared graph
+// to hand out a type this crate already depends on would be the wrong repair.
+//
+// `SimRng` is here for `polytope-netsim`: a fault schedule has to be a pure
+// function of `(seed, tick)` with no world to hang a `Roller` off, and `Roller`
+// is deliberately constructible only from a `World`. Without this, the netsim
+// harness could name a `Purpose` and not roll it.
+pub use polytope_rng::{Class, Purpose, SimRng};
 pub use tick::{
     Recording, ReplayError, Schedule, System, TICK_HZ, TickInput, advance_tick, replay, step,
     tick_to_nanos,

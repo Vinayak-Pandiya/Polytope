@@ -75,6 +75,7 @@
 
 pub mod body;
 pub mod fixed;
+pub mod fuzz;
 pub mod input;
 pub mod logfile;
 pub mod scalar;

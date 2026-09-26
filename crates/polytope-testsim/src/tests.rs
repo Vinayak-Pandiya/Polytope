@@ -1345,6 +1345,82 @@ fn the_recording_fingerprint_distinguishes_logs() {
     assert_ne!(fa, fb, "two different recordings share a fingerprint");
 }
 
+/// The population a long run reaches is bounded.
+///
+/// This is the test the million-tick long run would have needed to exist. A
+/// despawn names slot `n` at generation 1, so it stops landing once that slot
+/// has been recycled; without a bound on spawning the world grows forever, the
+/// collision cost grows with the square of the population, and
+/// `VERIFICATION.md` section 1.4's long run measures growth instead of the long
+/// trajectory it is for. It ran for over seven hours of CPU before this bound
+/// existed.
+///
+/// Run with a small initial population rather than the full 512: the growth is a
+/// property of the event cadences and is identical either way, and cost scales
+/// with population, so this stays cheap enough to run on every push.
+#[test]
+fn a_long_run_keeps_its_population_bounded() {
+    const LONG: u64 = crate::scenario::SPAWN_WINDOW + 5_000;
+    const START: u32 = 16;
+
+    let recording = Recording::new(9, crate::scenario::record_inputs(9, LONG));
+    let mut world = crate::fixed::build_world(9, START);
+
+    let mut peak = 0usize;
+    for tick in 0..LONG {
+        polytope_sim_core::advance_tick(
+            &mut world,
+            crate::fixed::schedule(),
+            recording.input(tick).expect("input"),
+        );
+        peak = peak.max(world.len());
+    }
+
+    // Spawns fire every SPAWN_EVERY ticks until the window closes, and nothing
+    // removes them afterwards, so this is the ceiling the cadences imply.
+    let ceiling = START as usize + (crate::scenario::SPAWN_WINDOW / 101) as usize + 1;
+    assert!(
+        peak <= ceiling,
+        "population reached {peak}, above the {ceiling} the spawn window allows"
+    );
+
+    // And the run past the window must not still be growing.
+    let after_window = world.len();
+    assert!(
+        after_window <= ceiling,
+        "population is {after_window} after the window closed, above {ceiling}"
+    );
+
+    // Not vacuous: spawns must actually have happened, or the bound is trivial.
+    assert!(
+        peak > START as usize,
+        "no spawn ever landed, so the bound proves nothing"
+    );
+}
+
+/// No spawn is emitted after the window closes. The cheap, exact half of the
+/// property `a_long_run_keeps_its_population_bounded` measures behaviourally.
+#[test]
+fn spawns_stop_at_the_window() {
+    use crate::scenario::{SPAWN_WINDOW, events_for};
+
+    let mut before = 0;
+    let mut after = 0;
+    for tick in 0..(SPAWN_WINDOW + 2_000) {
+        for event in events_for(4242, tick) {
+            if matches!(event, Event::Spawn { .. }) {
+                if tick < SPAWN_WINDOW {
+                    before += 1;
+                } else {
+                    after += 1;
+                }
+            }
+        }
+    }
+    assert!(before > 100, "only {before} spawns inside the window");
+    assert_eq!(after, 0, "{after} spawn(s) emitted after the window closed");
+}
+
 // ---------------------------------------------------------------------------
 // 8. Parameters
 // ---------------------------------------------------------------------------
@@ -1361,4 +1437,93 @@ fn parameters_are_consistent() {
     );
     const { assert!(MAX_SPEED > 0) };
     assert_eq!(sim::SOLVER_ITERATIONS, 2, "fixed at compile time");
+}
+
+// ---------------------------------------------------------------------------
+// 11. The nightly replay fuzz -- PLAN.md H1
+// ---------------------------------------------------------------------------
+
+/// The comparison the whole fuzz rests on must be seen failing.
+///
+/// Everything else in `fuzz` is plumbing around `check_streams`; if it cannot
+/// report a divergence then a nightly that sweeps ten thousand seeds proves
+/// exactly nothing, and does it slowly.
+#[test]
+fn the_fuzz_comparison_catches_a_corrupted_stream() {
+    use crate::fuzz::check_streams;
+
+    let recorded: Vec<[u8; 32]> = (0..64u8).map(|i| [i; 32]).collect();
+    assert!(check_streams(&recorded, &recorded).is_ok());
+
+    // One flipped bit, anywhere, is a finding that names its tick.
+    for tick in [0usize, 1, 37, 63] {
+        let mut replayed = recorded.clone();
+        replayed[tick][0] ^= 0x01;
+        let (at, what) =
+            check_streams(&recorded, &replayed).expect_err("a flipped bit must be reported");
+        assert_eq!(at, tick as u64, "the wrong tick was named");
+        assert!(what.contains("diverged"), "{what}");
+    }
+
+    // The FIRST divergence is the one reported, not the last.
+    let mut replayed = recorded.clone();
+    replayed[10][0] ^= 0xFF;
+    replayed[50][0] ^= 0xFF;
+    assert_eq!(check_streams(&recorded, &replayed).unwrap_err().0, 10);
+
+    // A short stream is a finding, not a pass on the prefix it does have.
+    let (at, what) =
+        check_streams(&recorded, &recorded[..32]).expect_err("a truncated replay must be reported");
+    assert_eq!(at, 32);
+    assert!(what.contains("replayed 32"), "{what}");
+}
+
+/// A finding has to be reproducible from what it prints, or it is a rumour.
+#[test]
+fn a_finding_reproduces_itself() {
+    use crate::fuzz::Finding;
+
+    let finding = Finding {
+        seed: 0xDEAD_BEEF,
+        ticks: 1234,
+        bodies: 77,
+        variant: crate::logfile::Variant::StrictF64,
+        tick: Some(99),
+        what: "saturated".into(),
+    };
+    let repro = finding.reproduce();
+    for needle in [
+        "--seed 3735928559",
+        "--ticks 1234",
+        "--bodies 77",
+        "--variant f64",
+    ] {
+        assert!(
+            repro.contains(needle),
+            "reproduction omits {needle}:\n{repro}"
+        );
+    }
+    assert!(repro.contains("replay --log repro.log --verify"), "{repro}");
+    assert!(format!("{finding}").contains("tick 99"));
+}
+
+/// The sweep is a pure function of its inputs, so a reported seed reproduces.
+#[test]
+fn the_sweep_is_reproducible_and_covers_both_variants() {
+    use crate::fuzz::{self, ALL_VARIANTS};
+
+    let mut seen_first = Vec::new();
+    let a = fuzz::sweep(7, 3, 120, 24, &ALL_VARIANTS, |seed, _| {
+        seen_first.push(seed)
+    });
+    let mut seen_second = Vec::new();
+    let b = fuzz::sweep(7, 3, 120, 24, &ALL_VARIANTS, |seed, _| {
+        seen_second.push(seed)
+    });
+
+    assert_eq!(a, b, "the sweep is not a function of its inputs");
+    assert_eq!(seen_first, vec![7, 8, 9], "seeds are not swept in order");
+    assert_eq!(seen_first, seen_second);
+    assert!(a.is_empty(), "clean seeds reported findings: {a:?}");
+    assert_eq!(ALL_VARIANTS.len(), 2, "the sweep must cover E1 and E1b");
 }

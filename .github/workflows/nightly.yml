@@ -1,0 +1,219 @@
+# PLAN.md H1 -- nightly replay fuzz, and VERIFICATION.md 1.4's long run.
+#
+# Separate from ci.yml on purpose. ci.yml gates a merge and has to finish in
+# minutes; this runs for the better part of an hour and gates nothing. Putting
+# them in one file would either slow the gate down or shorten the fuzz, and the
+# fuzz is only worth having because it is long.
+#
+# What it is for: a short run agrees with itself. Drift, saturation and
+# order-dependence show up over hundreds of thousands of ticks and over seeds
+# nobody chose by hand, which is exactly the region a per-push gate cannot
+# afford to visit.
+name: Nightly
+
+on:
+  schedule:
+    # 02:30 UTC. Not on the hour: GitHub's scheduler queues heavily at :00 and a
+    # delayed nightly reports yesterday's commit as today's.
+    - cron: "30 2 * * *"
+  # So the job can be exercised without waiting a day, and so a fix can be
+  # confirmed the moment it lands rather than the next morning.
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+  # Only for the failure path, which files an issue. Nothing here writes code.
+  issues: write
+
+jobs:
+  fuzz:
+    name: replay fuzz
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      # Same environment assertions as the gate. A nightly that runs under a
+      # different target-cpu than CI would produce findings nobody can reproduce.
+      - name: Preflight
+        run: cargo run --locked --release --quiet --package xtask -- preflight
+
+      # A different seed window every night, derived from the date rather than
+      # from `$RANDOM`: the window is in the log, so a failure is reproducible
+      # from the run's own output. A random window that is not recorded anywhere
+      # is a finding nobody can chase.
+      - name: Choose tonight's seed window
+        id: window
+        run: |
+          day=$(date -u +%j)
+          year=$(date -u +%Y)
+          from=$(( (year * 366 + 10#$day) * 512 ))
+          echo "from=$from" >> "$GITHUB_OUTPUT"
+          echo "sweeping seeds $from..$(( from + 512 ))"
+
+      # Both variants, which `fuzz` does by default. E1b exists to catch float
+      # divergence, so a fuzz that skipped it would miss the thing most likely
+      # to break.
+      - name: Fuzz sweep
+        id: sweep
+        run: |
+          set -o pipefail
+          cargo run --locked --release --quiet -p polytope-testsim -- \
+            fuzz --from ${{ steps.window.outputs.from }} --count 512 --ticks 2000 \
+            2>&1 | tee fuzz.log
+
+      - name: Upload the sweep log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-log
+          path: fuzz.log
+          retention-days: 30
+
+      - name: File an issue (PLAN.md H1)
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            // The marker makes the search exact. Searching on title text alone
+            // matches issues a human filed about the same subject and would
+            // suppress a real, different failure.
+            const marker = '<!-- polytope-nightly-fuzz -->';
+            let log = '';
+            try { log = fs.readFileSync('fuzz.log', 'utf8'); } catch (e) { log = '(no log captured)'; }
+            // The tail carries the findings and the reproduction commands that
+            // `Finding::reproduce()` prints; the head is just the banner.
+            const tail = log.split('\n').slice(-60).join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'nightly-fuzz',
+              per_page: 100,
+            });
+            const open = existing.data.find(i => i.body && i.body.includes(marker));
+
+            const body = [
+              marker,
+              `Nightly replay fuzz failed on \`${context.sha.slice(0, 12)}\`.`,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'The sweep prints the failing seed and the exact commands to reproduce it',
+              'on a developer machine. From the log:',
+              '',
+              '```',
+              tail,
+              '```',
+              '',
+              'This is a determinism failure. Per `CLAUDE.md`, fixing it is the only',
+              'work that happens until it is fixed.',
+            ].join('\n');
+
+            if (open) {
+              // One issue per outage, not one per night. A nightly that files a
+              // fresh issue every morning trains everyone to close them unread,
+              // which is how a real finding gets closed unread too.
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: open.number,
+                body: `Still failing on \`${context.sha.slice(0, 12)}\`.\n\n${body}`,
+              });
+              core.notice(`commented on existing issue #${open.number}`);
+            } else {
+              const created = await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: 'Nightly replay fuzz found a divergence',
+                labels: ['nightly-fuzz'],
+                body,
+              });
+              core.notice(`filed issue #${created.data.number}`);
+            }
+
+  long-run:
+    name: long run (1,000,000 ticks)
+    runs-on: ubuntu-24.04
+    # VERIFICATION.md 1.4 asks for a million ticks nightly, "checking for slow
+    # drift and saturation events that short runs miss". It is the same
+    # record/replay check over a longer trajectory, so it is the same command
+    # with different flags rather than a second implementation to keep in step.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      - name: Preflight
+        run: cargo run --locked --release --quiet --package xtask -- preflight
+
+      - name: One seed, a million ticks, both variants
+        run: |
+          set -o pipefail
+          cargo run --locked --release --quiet -p polytope-testsim -- \
+            fuzz --from 42 --count 1 --ticks 1000000 2>&1 | tee longrun.log
+
+      - name: Upload the long-run log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: longrun-log
+          path: longrun.log
+          retention-days: 30
+
+      - name: File an issue (VERIFICATION.md 1.4)
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- polytope-nightly-longrun -->';
+            let log = '';
+            try { log = fs.readFileSync('longrun.log', 'utf8'); } catch (e) { log = '(no log captured)'; }
+            const tail = log.split('\n').slice(-60).join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'nightly-fuzz',
+              per_page: 100,
+            });
+            const open = existing.data.find(i => i.body && i.body.includes(marker));
+
+            const body = [
+              marker,
+              `The 1,000,000-tick long run failed on \`${context.sha.slice(0, 12)}\`.`,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'A failure here and a green nightly fuzz means the problem needs a long',
+              'trajectory to appear -- slow drift or a saturation event -- which is',
+              'exactly what this job exists to find.',
+              '',
+              '```',
+              tail,
+              '```',
+            ].join('\n');
+
+            if (open) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: open.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: 'Nightly long run found a divergence',
+                labels: ['nightly-fuzz'],
+                body,
+              });
+            }

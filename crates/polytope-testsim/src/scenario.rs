@@ -34,6 +34,10 @@
 //! A despawn naming an entity that is already gone is a no-op by design (see
 //! `input.rs`). The log is authoritative about what was requested; the world is
 //! authoritative about what exists.
+//!
+//! That no-op is also why [`SPAWN_WINDOW`] exists: despawns stop landing once the
+//! initial entities are used up, so unbounded spawning would grow the world
+//! without limit over a long run.
 
 use polytope_sim_core::{EntityId, TickInput};
 
@@ -46,6 +50,30 @@ use crate::sim::BODY_COUNT;
 const IMPULSE_EVERY: u64 = 7;
 const SPAWN_EVERY: u64 = 101;
 const DESPAWN_EVERY: u64 = 103;
+
+/// Spawns stop after this tick, so the population is bounded.
+///
+/// # Why this exists
+///
+/// A despawn names `initial_entity(n)` -- slot `n`, generation 1 -- because the
+/// scenario is a pure function of `(seed, tick)` and cannot look at the world to
+/// find a live entity. Once slot `n` has been despawned once, its generation
+/// moves on and that ID never matches again, so despawns become permanent
+/// no-ops after the first few thousand ticks while spawns would otherwise
+/// continue forever.
+///
+/// Measured before this bound existed: 512 bodies at tick 0, 907 at tick 80,000,
+/// extrapolating to about 5,400 at a million. Collision cost grows with the
+/// square of the population once the grid's cells are sharing bodies, and the
+/// state root hashes every entity every tick, so `VERIFICATION.md` section 1.4's
+/// million-tick long run took over seven hours of CPU and was still going --
+/// and it was measuring population growth rather than the long trajectory it is
+/// supposed to measure.
+///
+/// The window is above every tick count the test suite uses, so bounding it
+/// changes no committed digest. Raising it above `SPAWN_EVERY * BODY_COUNT`
+/// would reintroduce the growth.
+pub const SPAWN_WINDOW: u64 = 20_000;
 
 /// Strongest impulse, in whole world units per tick.
 const IMPULSE_REACH: i32 = 6;
@@ -92,7 +120,7 @@ pub fn events_for(seed: u64, tick: u64) -> Vec<Event> {
         }
     }
 
-    if tick.is_multiple_of(SPAWN_EVERY) {
+    if tick.is_multiple_of(SPAWN_EVERY) && tick < SPAWN_WINDOW {
         events.push(Event::Spawn {
             x: signed(bits >> 16, crate::sim::BOX_HALF / 2),
             y: signed(bits >> 24, crate::sim::BOX_HALF / 2),

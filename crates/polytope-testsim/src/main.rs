@@ -8,6 +8,9 @@
 //! polytope-testsim hashes --log run.log > hashes.txt
 //! ```
 //!
+//! Plus `fuzz`, which is not a developer command so much as what the nightly
+//! job runs -- see [`polytope_testsim::fuzz`].
+//!
 //! This binary is where file I/O lives. `polytope-sim-core` is `no_std` and
 //! produces recordings in memory; turning them into bytes on disk is this
 //! crate's job, which is why the format lives in [`logfile`] rather than one
@@ -40,7 +43,7 @@ use polytope_testsim::logfile::{LogFile, Variant, hex};
 use polytope_testsim::scalar::Scalar;
 use polytope_testsim::sim::BODY_COUNT;
 use polytope_testsim::strict_f64::F64;
-use polytope_testsim::{scenario, sim};
+use polytope_testsim::{fuzz, scenario, sim};
 
 #[derive(Parser)]
 #[command(
@@ -105,6 +108,31 @@ enum Command {
         label: String,
     },
 
+    /// Sweep seeds through record/replay -- PLAN.md H1.
+    ///
+    /// The nightly job. Also `VERIFICATION.md` section 1.4's long-run: one seed
+    /// and a million ticks is the same check over a longer trajectory, so it is
+    /// the same command with different flags rather than a second one to keep
+    /// in step.
+    Fuzz {
+        /// First seed.
+        #[arg(long, default_value_t = 0)]
+        from: u64,
+        /// How many consecutive seeds to sweep.
+        #[arg(long, default_value_t = 32)]
+        count: u64,
+        /// Ticks per seed.
+        #[arg(long, default_value_t = 2_000)]
+        ticks: u64,
+        /// Bodies to start with.
+        #[arg(long, default_value_t = BODY_COUNT)]
+        bodies: u32,
+        /// Restrict to one variant. Both are swept by default, and that is the
+        /// point -- E1b is the variant that can diverge.
+        #[arg(long, value_enum)]
+        variant: Option<Variant>,
+    },
+
     /// Print the per-tick state root stream, one lowercase hex root per line.
     ///
     /// Line `n` is tick `n - 1`. Nothing else is printed to stdout, so the file
@@ -165,6 +193,13 @@ fn run(command: Command) -> Result<()> {
             );
             Ok(())
         }
+        Command::Fuzz {
+            from,
+            count,
+            ticks,
+            bodies,
+            variant,
+        } => fuzz_sweep(from, count, ticks, bodies, variant),
         Command::Hashes { log } => {
             let file = read_log(&log)?;
             let stream = rerun(&file)?;
@@ -290,4 +325,60 @@ fn verify_stream(file: &LogFile, recomputed: &[[u8; 32]]) -> Result<()> {
             )
         }
     }
+}
+
+/// Runs the sweep and reports every finding with its reproduction.
+///
+/// Exits non-zero on any finding, because this is what a nightly job's success
+/// is read from. Findings are printed to stderr as they are found rather than
+/// collected and dumped at the end: a sweep that dies on tick 900,000 of a
+/// million should still have told you what it learned.
+fn fuzz_sweep(
+    from: u64,
+    count: u64,
+    ticks: u64,
+    bodies: u32,
+    variant: Option<Variant>,
+) -> Result<()> {
+    if count == 0 || ticks == 0 {
+        bail!("--count and --ticks must both be at least 1");
+    }
+    let variants: Vec<Variant> = match variant {
+        Some(one) => vec![one],
+        None => fuzz::ALL_VARIANTS.to_vec(),
+    };
+
+    println!(
+        "fuzzing seeds {from}..{} x {ticks} tick(s) x {} bodies, variants: {}",
+        from.wrapping_add(count),
+        bodies,
+        variants
+            .iter()
+            .map(|v| v.name())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+
+    let findings = fuzz::sweep(from, count, ticks, bodies, &variants, |seed, found| {
+        if found.is_empty() {
+            println!("  seed {seed}: ok");
+        } else {
+            for finding in found {
+                eprintln!("FAIL {finding}");
+            }
+        }
+    });
+
+    if findings.is_empty() {
+        println!(
+            "no findings over {count} seed(s) x {ticks} tick(s) x {} variant(s)",
+            variants.len()
+        );
+        return Ok(());
+    }
+
+    eprintln!();
+    eprintln!("{} finding(s). Reproduce the first with:", findings.len());
+    eprintln!("{}", findings[0].reproduce());
+    bail!("fuzz found {} failing seed(s)", findings.len())
 }
