@@ -143,7 +143,7 @@ fn check_variant<S: Scalar + 'static>(
     ticks: u64,
     bodies: u32,
     variant: Variant,
-) -> Result<(), Finding> {
+) -> Result<Hash, Finding> {
     let finding = |tick: Option<u64>, what: String| Finding {
         seed,
         ticks,
@@ -178,7 +178,13 @@ fn check_variant<S: Scalar + 'static>(
         seed,
         variant,
     )?;
-    check_streams(&parsed.stream, &replayed).map_err(|(tick, what)| finding(Some(tick), what))
+    check_streams(&parsed.stream, &replayed).map_err(|(tick, what)| finding(Some(tick), what))?;
+    // Returned so `final_root` reaches it through this same path rather than
+    // through a second dispatch of its own.
+    replayed
+        .last()
+        .copied()
+        .ok_or_else(|| finding(None, "the run produced no state roots".into()))
 }
 
 /// Compares a replayed stream against the recorded one.
@@ -217,17 +223,37 @@ pub fn check_streams(recorded: &[Hash], replayed: &[Hash]) -> Result<(), (u64, S
 /// Every variant this sweep covers.
 pub const ALL_VARIANTS: [Variant; 2] = [Variant::Fixed, Variant::StrictF64];
 
+/// The final state root a variant produces for a seed.
+///
+/// Exists so a test can prove the dispatch in [`check_seed`] really routes each
+/// variant to its own scalar type. Independent QA showed the `StrictF64` arm
+/// could be pointed at `Fx` with the whole suite still green: an injected
+/// defect reachable only from the `f64` path went undetected, while the CLI
+/// still printed `variants: fixed, f64`. A length check on `ALL_VARIANTS` is
+/// not coverage.
+pub fn final_root(seed: u64, ticks: u64, bodies: u32, variant: Variant) -> Option<Hash> {
+    run_variant(seed, ticks, bodies, variant).ok()
+}
+
+/// The single place a `Variant` becomes a concrete scalar type.
+///
+/// Both [`check_seed`] and [`final_root`] go through here, deliberately. An
+/// earlier attempt at this gave `final_root` a `match` of its own, and was
+/// vacuous for the same reason the defect was: repointing `check_seed`'s
+/// `StrictF64` arm at `Fx` left the parallel dispatch untouched and the suite
+/// green. One dispatch means one thing to mutate and one test that notices.
+fn run_variant(seed: u64, ticks: u64, bodies: u32, variant: Variant) -> Result<Hash, Finding> {
+    match variant {
+        Variant::Fixed => check_variant::<Fx>(seed, ticks, bodies, variant),
+        Variant::StrictF64 => check_variant::<F64>(seed, ticks, bodies, variant),
+    }
+}
+
 /// Checks one seed against every variant.
 pub fn check_seed(seed: u64, ticks: u64, bodies: u32, variants: &[Variant]) -> Vec<Finding> {
     variants
         .iter()
-        .filter_map(|variant| {
-            match variant {
-                Variant::Fixed => check_variant::<Fx>(seed, ticks, bodies, *variant),
-                Variant::StrictF64 => check_variant::<F64>(seed, ticks, bodies, *variant),
-            }
-            .err()
-        })
+        .filter_map(|variant| run_variant(seed, ticks, bodies, *variant).err())
         .collect()
 }
 

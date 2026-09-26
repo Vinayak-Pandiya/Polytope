@@ -208,9 +208,25 @@ pub fn run(root: &Path) -> Result<()> {
 /// A deferral that is only visible when something else fails is a deferral
 /// nobody reads.
 fn report_deferrals() {
-    for (id, subject, owner, closes) in DEFERRALS {
-        eprintln!("note: deferral {id} open -- {subject} (owner: {owner}; closes when {closes})");
+    for line in deferral_lines() {
+        eprintln!("{line}");
     }
+}
+
+/// The lines `report_deferrals` prints.
+///
+/// Split out so a test can assert every deferral actually reaches the output.
+/// Independent QA showed that emptying the loop body left all 20 xtask tests
+/// green and produced an entirely silent lint -- the promise in
+/// `VERIFICATION.md` section 2.1 that every deferral "is printed on every run so
+/// it cannot quietly become permanent" was itself unenforced.
+fn deferral_lines() -> Vec<String> {
+    DEFERRALS
+        .iter()
+        .map(|(id, subject, owner, closes)| {
+            format!("note: deferral {id} open -- {subject} (owner: {owner}; closes when {closes})")
+        })
+        .collect()
 }
 
 fn scan_sources(root: &Path, metadata: &Metadata) -> Result<Vec<Finding>> {
@@ -541,6 +557,43 @@ mod tests {
                 "deferral names {crate_name}, which is not a workspace member"
             );
         }
+    }
+
+    /// Every deferral reaches the output.
+    ///
+    /// `VERIFICATION.md` section 2.1 promises each one is "printed by `cargo
+    /// xtask lint-determinism` on every run so it cannot quietly become
+    /// permanent". That promise was unenforced: emptying `report_deferrals` left
+    /// the suite green and the lint silent.
+    #[test]
+    fn every_deferral_is_printed() {
+        let lines = deferral_lines();
+        assert_eq!(
+            lines.len(),
+            DEFERRALS.len(),
+            "the ledger has {} entries but {} line(s) are printed",
+            DEFERRALS.len(),
+            lines.len()
+        );
+        for (id, subject, owner, closes) in DEFERRALS {
+            let line = lines
+                .iter()
+                .find(|l| l.contains(id))
+                .unwrap_or_else(|| panic!("deferral {id} is never printed"));
+            for part in [subject, owner, closes] {
+                assert!(
+                    line.contains(part),
+                    "the line for {id} omits {part:?}, so a reader cannot act on it"
+                );
+            }
+        }
+        // D1 and D2 both exist in VERIFICATION.md 2.1. A ledger that lost one
+        // would still be self-consistent, so the count is pinned here too.
+        assert!(
+            DEFERRALS.len() >= 2,
+            "VERIFICATION.md 2.1 lists D1 and D2; the ledger has {}",
+            DEFERRALS.len()
+        );
     }
 
     /// Every crate the audit skips must appear in the printed ledger.

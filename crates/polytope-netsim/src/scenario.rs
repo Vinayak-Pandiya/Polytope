@@ -158,6 +158,29 @@ impl Scenario {
     /// seed and the output must not move. It is `pub(crate)` because it is a
     /// property to be tested, never a knob to be turned.
     pub(crate) fn run_with_turmoil_seed(&self, turmoil_seed: u64) -> Transcript {
+        self.run_inner(turmoil_seed, true)
+    }
+
+    /// The same run with the link's latency left at turmoil's default, which is
+    /// `Exp(5)` over 0-100ms drawn from turmoil's own RNG.
+    ///
+    /// This is a **positive control**, and it is the reason
+    /// `turmoil_rng_does_not_reach_the_transcript` means anything. That test
+    /// asserts a transcript does *not* move when `turmoil_seed` changes -- an
+    /// assertion that passes just as happily if the seed never reaches turmoil
+    /// at all. Independent QA demonstrated exactly that: replacing
+    /// `.rng_seed(turmoil_seed)` with an expression that consumes the argument
+    /// and discards it left all 22 tests green and `clippy -D warnings` clean.
+    ///
+    /// So the pair is: unpinned MUST move with the seed, pinned MUST NOT. The
+    /// first proves the seed is plumbed through; only then does the second say
+    /// what it claims.
+    #[cfg(test)]
+    pub(crate) fn run_unpinned(&self, turmoil_seed: u64) -> Transcript {
+        self.run_inner(turmoil_seed, false)
+    }
+
+    fn run_inner(&self, turmoil_seed: u64, pin_latency: bool) -> Transcript {
         let schedule = FaultSchedule::new(self.seed, self.config);
         let records: Arc<Mutex<Vec<Record>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -186,7 +209,7 @@ impl Scenario {
             });
         }
 
-        let tally = drive(&mut sim, &schedule, self.ticks);
+        let tally = drive(&mut sim, &schedule, self.ticks, pin_latency);
         // Cloned out rather than unwrapped: turmoil keeps the host closures
         // alive after their software returns, so the `Arc` still has strong
         // references and `try_unwrap` would fail.
@@ -259,7 +282,12 @@ async fn run_node(node: Node, seed: u64, ticks: u64, records: Arc<Mutex<Vec<Reco
 /// Every fault is applied through turmoil's *manual* controls. None of the
 /// entry points that draw from turmoil's own RNG are used, and `xtask`'s
 /// `FORBIDDEN_APIS` denylist is what keeps it that way.
-fn drive(sim: &mut turmoil::Sim<'_>, schedule: &FaultSchedule, ticks: u64) -> FaultTally {
+fn drive(
+    sim: &mut turmoil::Sim<'_>,
+    schedule: &FaultSchedule,
+    ticks: u64,
+    pin_latency: bool,
+) -> FaultTally {
     let a = Node::A.name();
     let b = Node::B.name();
 
@@ -280,11 +308,25 @@ fn drive(sim: &mut turmoil::Sim<'_>, schedule: &FaultSchedule, ticks: u64) -> Fa
     //
     // The `FORBIDDEN_APIS` denylist cannot catch this: an omission is not a call
     // site. `turmoil_rng_does_not_reach_the_transcript` is what catches it.
-    sim.set_link_latency(a, b, Duration::ZERO);
+    //
+    // NOTE, because it is easy to get wrong when editing this: the call below is
+    // *belt*, and `applied_latency`'s sentinel below is *braces*. The sentinel
+    // is what actually holds the line -- `u32::MAX` forces the first loop
+    // iteration to call `set_link_latency` before the first `sim.step()`, so
+    // deleting this call alone changes nothing and every test still passes.
+    // Independent QA confirmed that deletion is inert. Do not read a green
+    // suite after removing one of them as evidence that the other is redundant.
+    if pin_latency {
+        sim.set_link_latency(a, b, Duration::ZERO);
+    }
 
     let mut tally = FaultTally::default();
     let mut state = LinkState::Healthy;
-    let mut applied_latency = u32::MAX; // forces the first assertion
+    // `u32::MAX` forces the first loop iteration to assert the latency, which is
+    // what actually keeps turmoil's sampler off the delivery path. `0` here is
+    // the original Phase G defect: a scenario with no latency faults would never
+    // call `set_link_latency` and would inherit turmoil's `Exp(5)` default.
+    let mut applied_latency = if pin_latency { u32::MAX } else { 0 };
 
     for tick in 0..ticks {
         let Faults {

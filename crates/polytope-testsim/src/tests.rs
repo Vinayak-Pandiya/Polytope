@@ -1421,6 +1421,42 @@ fn spawns_stop_at_the_window() {
     assert_eq!(after, 0, "{after} spawn(s) emitted after the window closed");
 }
 
+/// Each variant in the sweep really drives its own scalar type.
+///
+/// `ALL_VARIANTS.len() == 2` is not coverage. Independent QA pointed the
+/// `StrictF64` arm of `check_seed` at `Fx` and the whole suite stayed green: an
+/// injected defect reachable only from the `f64` path went undetected while the
+/// CLI still printed `variants: fixed, f64`. The nightly would have swept
+/// fixed-point twice and reported coverage of both.
+///
+/// E1 and E1b are different numeric types, so their roots must differ. If they
+/// ever match, one arm is dispatching to the other.
+#[test]
+fn the_sweep_drives_a_distinct_variant_for_each_name() {
+    use crate::fuzz::{ALL_VARIANTS, final_root};
+
+    let (seed, ticks, bodies) = (31, 120, 24);
+    let mut roots = Vec::new();
+    for variant in ALL_VARIANTS {
+        let root = final_root(seed, ticks, bodies, variant)
+            .unwrap_or_else(|| panic!("{} produced no root", variant.name()));
+        roots.push((variant, root));
+    }
+
+    assert_eq!(roots.len(), 2, "the sweep must cover two variants");
+    assert_ne!(
+        roots[0].1,
+        roots[1].1,
+        "{} and {} produced the same root, so one arm is dispatching to the other          and half the sweep is a duplicate of the other half",
+        roots[0].0.name(),
+        roots[1].0.name()
+    );
+
+    // And the names must be distinct, or the label lies even if the dispatch is
+    // right.
+    assert_ne!(roots[0].0.name(), roots[1].0.name());
+}
+
 // ---------------------------------------------------------------------------
 // 8. Parameters
 // ---------------------------------------------------------------------------

@@ -65,24 +65,61 @@ fn sent(transcript: &Transcript) -> usize {
 /// The `FORBIDDEN_APIS` denylist cannot see an omission; only this can.
 #[test]
 fn turmoil_rng_does_not_reach_the_transcript() {
-    for config in [
-        FaultConfig::CLEAN,
-        FaultConfig::loss(25),
-        FaultConfig::partition(40),
-        FaultConfig::reorder(40),
-        FaultConfig::latency(3),
-        COMBINED,
-    ] {
-        let scenario = Scenario::new(SEED, TICKS, config);
+    // Derived from SCENARIOS rather than a second hand-written list. A seventh
+    // scenario added there would otherwise get a committed digest and
+    // cross-platform coverage while silently opting out of the only check that
+    // contains deferral D1.
+    for (name, config, _) in SCENARIOS {
+        let scenario = Scenario::new(SEED, TICKS, *config);
         let baseline = scenario.run_with_turmoil_seed(0).to_bytes();
         for turmoil_seed in [1u64, 0xDEAD_BEEF, u64::MAX] {
             assert_eq!(
-                scenario.run_with_turmoil_seed(turmoil_seed).to_bytes(),
                 baseline,
-                "{config:?} moved when turmoil's RNG seed changed, so the transcript \
+                scenario.run_with_turmoil_seed(turmoil_seed).to_bytes(),
+                "{name} moved when turmoil's RNG seed changed, so the transcript \
                  depends on turmoil's sampler"
             );
         }
+    }
+}
+
+/// The positive control for the test above.
+///
+/// `turmoil_rng_does_not_reach_the_transcript` asserts a transcript does NOT
+/// move when turmoil's seed changes. That assertion passes just as happily if
+/// the seed never reaches turmoil at all -- independent QA proved it by
+/// replacing `.rng_seed(turmoil_seed)` with an expression that consumes the
+/// argument and discards it, leaving all 22 tests green and clippy clean.
+///
+/// So this asserts the opposite on an unpinned link: with turmoil's default
+/// `Exp(5)` latency in the path, the transcript MUST move with the seed. If this
+/// ever goes green, the invariance test above has stopped proving anything and
+/// deferral D1's containment argument is hollow.
+#[test]
+fn the_turmoil_seed_really_reaches_turmoil() {
+    let scenario = Scenario::new(SEED, TICKS, FaultConfig::CLEAN);
+    let baseline = scenario.run_unpinned(0).to_bytes();
+
+    let moved = [1u64, 0xDEAD_BEEF, u64::MAX]
+        .iter()
+        .any(|&turmoil_seed| scenario.run_unpinned(turmoil_seed).to_bytes() != baseline);
+
+    assert!(
+        moved,
+        "an unpinned link produced identical transcripts under different turmoil \
+         seeds, so the seed is not reaching turmoil and the invariance test that \
+         contains deferral D1 proves nothing"
+    );
+
+    // And the pinned path must be invariant over the same seeds -- the two
+    // halves together are what make the claim meaningful.
+    let pinned = scenario.run_with_turmoil_seed(0).to_bytes();
+    for turmoil_seed in [1u64, 0xDEAD_BEEF, u64::MAX] {
+        assert_eq!(
+            pinned,
+            scenario.run_with_turmoil_seed(turmoil_seed).to_bytes(),
+            "pinning the link did not remove turmoil's sampler from the path"
+        );
     }
 }
 
