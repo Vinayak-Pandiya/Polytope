@@ -48,7 +48,7 @@ use crate::sim::BODY_COUNT;
 /// with 100, so the three cadences drift against one another instead of always
 /// landing on the same tick.
 const IMPULSE_EVERY: u64 = 7;
-const SPAWN_EVERY: u64 = 101;
+pub const SPAWN_EVERY: u64 = 101;
 const DESPAWN_EVERY: u64 = 103;
 
 /// Spawns stop after this tick, so the population is bounded.

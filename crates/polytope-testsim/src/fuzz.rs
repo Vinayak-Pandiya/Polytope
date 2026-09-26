@@ -123,15 +123,10 @@ fn drive<S: Scalar + 'static>(
         };
         stream.push(advance_tick(&mut world, sim::schedule::<S>(), input));
 
-        if let Some((id, _)) = world.iter().find(|(_, body)| body.is_saturated()) {
-            return Err(finding(
-                Some(tick),
-                format!(
-                    "entity {:#018x} saturated -- a value reached the edge of the numeric \
-                     type, so the run is no longer meaningful",
-                    id.to_bits()
-                ),
-            ));
+        if let Some((id, body)) = world.iter().find(|(_, body)| body.is_saturated())
+            && let Some(what) = saturation_finding(body, id.to_bits())
+        {
+            return Err(finding(Some(tick), what));
         }
     }
     Ok(stream)
@@ -185,6 +180,20 @@ fn check_variant<S: Scalar + 'static>(
         .last()
         .copied()
         .ok_or_else(|| finding(None, "the run produced no state roots".into()))
+}
+
+/// Describes a saturated body, or `None` if it is healthy.
+///
+/// Split out so a test can hand it a body that has actually saturated. The
+/// check above used to inline `is_saturated`, and replacing it with
+/// `is_saturated() && false` left the entire suite green -- the detector was
+/// tested one layer down and nothing proved a caller acted on it.
+pub fn saturation_finding<S: Scalar>(body: &Body<S>, id: u64) -> Option<String> {
+    body.is_saturated().then(|| {
+        format!(
+            "entity {id:#018x} saturated -- a value reached the edge of the numeric              type, so the run is no longer meaningful"
+        )
+    })
 }
 
 /// Compares a replayed stream against the recorded one.

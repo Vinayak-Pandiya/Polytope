@@ -1378,7 +1378,9 @@ fn a_long_run_keeps_its_population_bounded() {
 
     // Spawns fire every SPAWN_EVERY ticks until the window closes, and nothing
     // removes them afterwards, so this is the ceiling the cadences imply.
-    let ceiling = START as usize + (crate::scenario::SPAWN_WINDOW / 101) as usize + 1;
+    let ceiling = START as usize
+        + (crate::scenario::SPAWN_WINDOW / crate::scenario::SPAWN_EVERY) as usize
+        + 1;
     assert!(
         peak <= ceiling,
         "population reached {peak}, above the {ceiling} the spawn window allows"
@@ -1400,6 +1402,33 @@ fn a_long_run_keeps_its_population_bounded() {
 
 /// No spawn is emitted after the window closes. The cheap, exact half of the
 /// property `a_long_run_keeps_its_population_bounded` measures behaviourally.
+/// `SPAWN_WINDOW` is protocol for how long a run takes, so it is pinned.
+///
+/// Both population tests derive their bounds from the constant, so raising it
+/// leaves them green while re-introducing the regression it exists to prevent:
+/// independent QA measured 20_000 -> 100_000 taking the pair from 1.4s to 33.3s
+/// with nothing asserting. The value is also load-bearing in a second way --
+/// it must stay above every tick count the suite uses, or the committed E1/E1b
+/// digests would move.
+#[test]
+fn the_spawn_window_is_pinned_above_every_test_tick_count() {
+    use crate::scenario::SPAWN_WINDOW;
+    assert_eq!(
+        SPAWN_WINDOW, 20_000,
+        "SPAWN_WINDOW is pinned: raising it lengthens every long run, and lowering          it below ACCEPTANCE_TICKS would move the committed digests"
+    );
+    // A const assertion: both sides are constants, so this is checked at compile
+    // time and clippy is right that a runtime `assert!` would be dead weight.
+    // Lowering the window below the acceptance run would move the committed
+    // E1/E1b roots.
+    const {
+        assert!(
+            SPAWN_WINDOW > ACCEPTANCE_TICKS,
+            "the spawn window must close after the acceptance run, or the committed              digests change"
+        )
+    };
+}
+
 #[test]
 fn spawns_stop_at_the_window() {
     use crate::scenario::{SPAWN_WINDOW, events_for};
@@ -1455,6 +1484,30 @@ fn the_sweep_drives_a_distinct_variant_for_each_name() {
     // And the names must be distinct, or the label lies even if the dispatch is
     // right.
     assert_ne!(roots[0].0.name(), roots[1].0.name());
+}
+
+/// The fuzz reports a saturated body rather than only computing one.
+///
+/// `saturation_is_actually_detected` proves `Fx`/`F64::is_saturated` work.
+/// Nothing proved any caller acts on them: replacing the fuzz's check with
+/// `is_saturated() && false` left the whole suite green. The same gap, one layer
+/// up, that mutation testing found one layer down.
+#[test]
+fn the_fuzz_reports_a_saturated_body() {
+    use crate::fuzz::saturation_finding;
+
+    let healthy = Body::new(Vec2::zero(), Vec2::zero(), Fx::ONE);
+    assert!(
+        saturation_finding(&healthy, 7).is_none(),
+        "a healthy body was reported as saturated"
+    );
+
+    let saturated = Body::new(Vec2::new(Fx::MAX, Fx::ZERO), Vec2::zero(), Fx::ONE);
+    let what = saturation_finding(&saturated, 7).expect("a saturated body must be reported");
+    assert!(
+        what.contains("saturat"),
+        "the finding does not say what went wrong: {what}"
+    );
 }
 
 // ---------------------------------------------------------------------------

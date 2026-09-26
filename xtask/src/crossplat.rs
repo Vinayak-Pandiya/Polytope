@@ -1,6 +1,11 @@
 //! `cargo xtask crossplat-verify` -- PLAN.md F2.
 //!
-//! Reads every gate artifact in a directory and compares them byte for byte.
+//! Reads every gate artifact in a directory and compares them byte for byte --
+//! the world root, the entity id list and every per-entity digest, at every
+//! tick. Comparing roots alone would be enough to catch a simulation
+//! divergence, because the root is a hash over the leaves, but it would let an
+//! artifact corrupted in transit between CI jobs pass green while the module
+//! said "byte for byte".
 //! This is the job `CLAUDE.md` calls sacred: if it goes red, fixing it is the
 //! only work that happens.
 //!
@@ -255,8 +260,23 @@ fn first_divergence(traces: &[&Trace]) -> Option<usize> {
     (0..reference.ticks.len()).find(|&tick| {
         traces[1..]
             .iter()
-            .any(|t| t.ticks[tick].root != reference.ticks[tick].root)
+            .any(|t| t.ticks[tick] != reference.ticks[tick])
     })
+}
+
+/// Whether the platforms agree on the world root at `tick`, ignoring everything
+/// below it.
+///
+/// Used to tell two different failures apart. A real simulation divergence moves
+/// the root, because the root is a hash over the leaves. Entity digests that
+/// differ while the roots agree cannot come from the simulation -- it means an
+/// artifact was corrupted after it was written, or that something above the
+/// leaves is not hashing what it claims to.
+fn roots_agree(traces: &[&Trace], tick: usize) -> bool {
+    let reference = &traces[0];
+    traces[1..]
+        .iter()
+        .all(|t| t.ticks[tick].root == reference.ticks[tick].root)
 }
 
 /// The divergence report.
@@ -272,6 +292,26 @@ fn report(traces: &[&Trace], tick: usize, dir: &Path) -> String {
     let _ = writeln!(out, "=== cross-platform divergence ===");
     out.push('\n');
     let _ = writeln!(out, "First divergent tick: {tick}");
+    if roots_agree(traces, tick) {
+        out.push('\n');
+        let _ = writeln!(
+            out,
+            "NOTE: every platform agrees on the world root at this tick, but the"
+        );
+        let _ = writeln!(
+            out,
+            "per-entity data below it does not match. The root is a hash over the"
+        );
+        let _ = writeln!(
+            out,
+            "leaves, so a simulation divergence cannot produce this. Suspect a"
+        );
+        let _ = writeln!(
+            out,
+            "corrupted artifact -- re-run the upload -- or a bug in the trace"
+        );
+        let _ = writeln!(out, "writer rather than in the simulation.");
+    }
     if tick > 0 {
         let _ = writeln!(
             out,
@@ -324,7 +364,10 @@ fn report(traces: &[&Trace], tick: usize, dir: &Path) -> String {
     let reference = &traces[0];
     out.push('\n');
     for trace in &traces[1..] {
-        if trace.ticks[tick].root == reference.ticks[tick].root {
+        // Skip only when the WHOLE tick matches. Skipping on the root alone
+        // meant a corrupted digest was detected but never attributed, so the
+        // report named the tick and then said nothing about which entity.
+        if trace.ticks[tick] == reference.ticks[tick] {
             continue;
         }
         let differing = differing_entities(&reference.ticks[tick], &trace.ticks[tick]);
@@ -333,6 +376,19 @@ fn report(traces: &[&Trace], tick: usize, dir: &Path) -> String {
                 let _ = writeln!(
                     out,
                     "{} vs {}: cannot name entities -- {reason}",
+                    reference.label, trace.label
+                );
+            }
+            Ok(ids) if ids.is_empty() => {
+                // Roots differ but no leaf does. Printing "0 of 512 differ" here
+                // reads as an ordinary answer; it is a contradiction and the
+                // report has to say so or the reader chases the wrong thing.
+                let _ = writeln!(
+                    out,
+                    "{} vs {}: the roots differ at tick {tick} but every entity digest \
+                     matches. Nothing below the root changed, so the difference is in \
+                     the tick number, the entity count, or the root computation itself \
+                     -- not in any entity.",
                     reference.label, trace.label
                 );
             }
@@ -764,6 +820,79 @@ mod tests {
             text.matches("generation 1)").count(),
             MAX_ENTITIES_LISTED,
             "more entities were listed than the cap allows"
+        );
+    }
+
+    /// A corrupted per-entity digest must fail the gate.
+    ///
+    /// It did not, until independent QA flipped one byte inside a digest and the
+    /// gate reported "3 platform(s) agree on every one of 500 tick(s)" and
+    /// exited 0. The digests were only ever read by `report`, which runs after a
+    /// root divergence -- so the module could claim "byte for byte" while
+    /// comparing one field per tick. A real simulation divergence does move the
+    /// root, so this was not a determinism hole; it was a gate that did not do
+    /// what it said, and an artifact corrupted in transit passing green.
+    #[test]
+    fn a_corrupted_entity_digest_fails_the_gate() {
+        let good = synth("linux/release", 20, 8, 0);
+        let mut bad = synth("windows/release", 20, 8, 0);
+        // Roots left alone: only a leaf moves.
+        bad.ticks[11].digests[5][0] ^= 0xFF;
+        assert_eq!(
+            bad.ticks[11].root, good.ticks[11].root,
+            "the roots must match, or this tests the wrong thing"
+        );
+
+        let dir = scratch("corrupt-digest");
+        lay_out(&dir, &[good, bad]);
+        let err = format!("{:#}", run(&dir, None).unwrap_err());
+        assert!(
+            err.contains("tick 11"),
+            "the tick is not named:
+{err}"
+        );
+        assert!(
+            err.contains("agrees on the world root"),
+            "the report does not distinguish corruption from a divergence:
+{err}"
+        );
+    }
+
+    /// A corrupted entity ID list must fail too -- the ids are what name the
+    /// entity in every other diagnostic.
+    #[test]
+    fn a_corrupted_entity_id_fails_the_gate() {
+        let good = synth("linux/release", 20, 8, 0);
+        let mut bad = synth("windows/release", 20, 8, 0);
+        bad.ticks[7].ids[2] = EntityId::from_bits(0xDEAD_BEEF_0000_0001);
+
+        let dir = scratch("corrupt-id");
+        lay_out(&dir, &[good, bad]);
+        run(&dir, None).expect_err("a corrupted id list must fail the gate");
+    }
+
+    /// Roots that differ with no leaf differing is a contradiction, and the
+    /// report must say so rather than printing "0 of N entities differ".
+    #[test]
+    fn a_root_only_divergence_is_called_out() {
+        let good = synth("linux/release", 20, 8, 0);
+        let mut bad = synth("windows/release", 20, 8, 0);
+        bad.ticks[4].root[0] ^= 0xFF; // leaves untouched
+
+        let dir = scratch("root-only");
+        lay_out(&dir, &[good, bad]);
+        let traces = load(&dir).expect("load");
+        let refs: Vec<&Trace> = traces.iter().collect();
+        let text = report(&refs, 4, &dir);
+        assert!(
+            text.contains("every entity digest matches"),
+            "a root-only divergence was not called out:
+{text}"
+        );
+        assert!(
+            !text.contains("0 of 8 entities differ"),
+            "the report still prints a bare zero as if it were an answer:
+{text}"
         );
     }
 
