@@ -457,7 +457,13 @@ fn linted_crate_dirs(metadata: &Metadata) -> Result<Vec<std::path::PathBuf>> {
 fn policy_for(relative: &str) -> Policy {
     POLICY_OVERRIDES
         .iter()
-        .filter(|(prefix, _)| relative.starts_with(prefix))
+        // Whole path components only: `src/noise` must not also cover
+        // `src/noise_quantize.rs`, which would silently lose the float ban.
+        .filter(|(prefix, _)| {
+            relative
+                .strip_prefix(prefix)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+        })
         .max_by_key(|(prefix, _)| prefix.len())
         .map_or(Policy::Fixed, |(_, policy)| *policy)
 }
@@ -1099,6 +1105,11 @@ mod tests {
         );
         assert_eq!(
             policy_for("crates/polytope-worldgen/src/lib.rs"),
+            Policy::Fixed
+        );
+        // A sibling file sharing the prefix is not inside the override.
+        assert_eq!(
+            policy_for("crates/polytope-worldgen/src/noise_quantize.rs"),
             Policy::Fixed
         );
         assert_eq!(
