@@ -224,6 +224,37 @@ are computed offline at arbitrary precision and are independent of the compiler
 (`PLAN.md` C3). If an upgrade makes a golden test fail, the implementation
 changed — the reference did not.
 
+## Bevy pin
+
+**Bevy is pinned to exactly `0.19.1`** (`bevy = "=0.19.1"` in the root
+`[workspace.dependencies]`, locked in `Cargo.lock`), default features. Only
+`polytope-client` depends on it. No sim, determinism-relevant or boundary crate
+may reach Bevy, and the lint rejects it if one does. `polytope-bridge` holds the
+std channels and the sim thread with no Bevy in it. The client wraps it.
+
+Why 0.19.1 and not 0.20.x: Bevy 0.20 requires rustc 1.97.1, and the toolchain
+is pinned to 1.95.0. Bumping the compiler only to get a newer renderer would
+throw away the M0 cross-platform determinism evidence. 0.19.1 declares
+`rust-version = 1.95.0`.
+
+Because sim state never lives in Bevy's ECS (`SPEC.md` §11.1), a Bevy upgrade
+is a presentation-only change. It still goes through its own branch:
+
+1. Open a branch that changes **only** the `bevy` pin in the root `Cargo.toml`
+   (plus any client code the API changes force).
+2. `cargo update -p bevy --precise <new version>`. Check that the lock diff
+   adds Bevy's tree and changes no version a sim or determinism-relevant crate
+   uses: `cargo tree -p <sim crate> | grep -i bevy` must stay empty for each.
+3. Check the new version's `rust-version` against `rust-toolchain.toml`. If it
+   needs a newer compiler, stop: that is a toolchain upgrade (above) first.
+4. Build and run the client on all three platforms. On Linux, compare Bevy's
+   `docs/linux_dependencies.md` against the apt step in `.github/workflows/ci.yml`.
+5. Run `cargo xtask lint-determinism` and let CI run every gate. A Bevy bump
+   must not move a single hash; if one moves, something crossed the boundary.
+6. From phase G, check `bevy_egui` compatibility and bump it in the same branch.
+   The `bevy_egui` line for Bevy 0.19 is `0.42.x` (0.42.0 requires `bevy ^0.19`
+   and rustc 1.95.0; 0.43 moves to Bevy 0.20).
+
 ## The replay gate
 
 CI runs the same recorded input log on Linux x86-64, Windows x86-64 and macOS

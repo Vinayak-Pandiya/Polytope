@@ -50,6 +50,13 @@ polytope-bridge = { path = "crates/polytope-bridge" }
 # `default-features = false` drops std so that sim-core stays `no_std`.
 blake3 = { version = "1.8", default-features = false }
 
+# Presentation only: polytope-client. Exact pin (PLAN.md A3, SPEC.md 11.3);
+# README.md "Bevy pin" has the why and the upgrade procedure. Never a
+# dependency of a sim, determinism-relevant or boundary crate -- the lint's
+# presentation tripwire rejects it there.
+# ponytail: default features; trim to the used subset if build time hurts.
+bevy = "=0.19.1"
+
 # Test and tooling only. None of these may appear in a sim crate's
 # `[dependencies]` -- only in `[dev-dependencies]` or in xtask.
 proptest = "1.11"
