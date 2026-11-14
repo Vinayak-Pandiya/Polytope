@@ -135,6 +135,10 @@ const POLICY_OVERRIDES: &[(&str, Policy)] = &[
     // The strict-f64 utilities themselves (PLAN.md C7). Floats are the whole
     // point; every other rule applies, and the libm rule gets stricter.
     ("crates/polytope-f64", Policy::StrictF64),
+    // Worldgen noise (SPEC.md 7.2: strict f64, PLAN.md C1). Only the noise
+    // subtree: the rest of worldgen keeps the float ban, so quantization to
+    // u8 density and MaterialId stays a declared boundary.
+    ("crates/polytope-worldgen/src/noise", Policy::StrictF64),
     // The network harness. Not a sim crate: it may use std and floats, because
     // turmoil and tokio require both, but its transcripts must still be
     // reproducible across all three platforms. See Policy::DeterminismRelevant
@@ -1088,6 +1092,14 @@ mod tests {
         assert_eq!(
             policy_for("crates/polytope-testsim/src/strict_f64/body.rs"),
             Policy::StrictF64
+        );
+        assert_eq!(
+            policy_for("crates/polytope-worldgen/src/noise/mod.rs"),
+            Policy::StrictF64
+        );
+        assert_eq!(
+            policy_for("crates/polytope-worldgen/src/lib.rs"),
+            Policy::Fixed
         );
         assert_eq!(
             policy_for("crates/polytope-netsim/src/lib.rs"),

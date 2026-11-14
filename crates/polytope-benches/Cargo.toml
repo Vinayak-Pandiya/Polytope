@@ -20,6 +20,8 @@ polytope-rng.workspace = true
 # which was "not measurable until Phase E" and now is.
 polytope-testsim.workspace = true
 polytope-sim-core.workspace = true
+# PLAN.md C1: noise ns/sample.
+polytope-worldgen.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
@@ -30,4 +32,8 @@ harness = false
 
 [[bench]]
 name = "testsim"
+harness = false
+
+[[bench]]
+name = "noise"
 harness = false
