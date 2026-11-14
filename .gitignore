@@ -10,3 +10,8 @@
 # NOTE: Cargo.lock is deliberately committed. Dependency versions are part of the
 # determinism guarantee -- an unpinned patch bump to a transitive dependency can
 # change numeric output, and "it reproduced last week" is not a guarantee.
+
+# Private chat/memory exports kept beside the project docs. Never commit.
+/.claude/conversations.json
+/.claude/*-*-*-*-*.json
+/.claude/settings.local.json

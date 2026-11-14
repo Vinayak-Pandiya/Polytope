@@ -28,6 +28,13 @@ jobs:
       # platforms disagree" is the first question, and fail-fast hides the answer.
       fail-fast: false
       matrix:
+        # `os` MUST be a real axis. With only `include` entries beside the
+        # `profile` axis, GitHub merges every entry into both profile legs and
+        # each one overwrites the last, leaving two jobs that are both macOS --
+        # which is what ran until this was fixed. As an axis, each `include`
+        # entry below matches its own `os` and only adds `triple`.
+        os: [ubuntu-24.04, windows-2025, macos-15]
+        profile: [debug, release]
         include:
           # Runner labels are pinned to a specific image version rather than
           # `*-latest`. GitHub-hosted runners cannot be pinned by digest -- that
@@ -42,7 +49,6 @@ jobs:
             triple: x86_64-pc-windows-msvc
           - os: macos-15
             triple: aarch64-apple-darwin
-        profile: [debug, release]
     defaults:
       run:
         shell: bash
