@@ -3,94 +3,65 @@
 //! "Chunk" is the 1024 m unit; the 32 m unit is a "section" (CLAUDE.md
 //! invariant 15). Rejects identifiers containing `chunk` in the mesh and voxel
 //! crates, where "section" is almost always what was meant. Crude by design:
-//! a hand-written scan that skips comments and string literals.
+//! any identifier token containing `chunk`, outside comments and literals.
 //!
 //! Escape hatch: a line containing `// vocabulary: chunk` is exempt.
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
+use proc_macro2::{TokenStream, TokenTree};
 use walkdir::WalkDir;
 
 const CRATES: [&str; 2] = ["crates/polytope-mesh/src", "crates/polytope-voxel/src"];
 const MARKER: &str = "// vocabulary: chunk";
 
+/// Slice and iterator APIs from std and rayon; not our vocabulary.
+const STD_NAMES: [&str; 10] = [
+    "chunks",
+    "chunks_mut",
+    "chunks_exact",
+    "chunks_exact_mut",
+    "rchunks",
+    "rchunks_mut",
+    "par_chunks",
+    "par_chunks_mut",
+    "Chunks",
+    "ChunksExact",
+];
+
 /// `(line, identifier)` for each offending identifier, 1-based lines.
-fn scan(src: &str) -> Vec<(usize, String)> {
-    let c: Vec<char> = src.chars().collect();
-    let (mut i, mut line) = (0, 1);
-    let mut found = Vec::new();
-    while i < c.len() {
-        let ch = c[i];
-        let next = c.get(i + 1).copied();
-        if ch == '\n' {
-            line += 1;
-            i += 1;
-        } else if ch == '/' && next == Some('/') {
-            while i < c.len() && c[i] != '\n' {
-                i += 1;
-            }
-        } else if ch == '/' && next == Some('*') {
-            // Rust block comments nest.
-            let mut depth = 0;
-            while i < c.len() {
-                if c[i] == '/' && c.get(i + 1) == Some(&'*') {
-                    depth += 1;
-                    i += 2;
-                } else if c[i] == '*' && c.get(i + 1) == Some(&'/') {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
+/// Tokenized by proc-macro2, so comments and every literal form are skipped
+/// by the real lexer rather than by hand.
+fn scan(src: &str) -> Result<Vec<(usize, String)>> {
+    fn walk(tokens: TokenStream, found: &mut Vec<(usize, String)>) {
+        for t in tokens {
+            match t {
+                TokenTree::Group(g) => walk(g.stream(), found),
+                TokenTree::Ident(i) => {
+                    let name = i.to_string();
+                    if name.to_lowercase().contains("chunk") && !STD_NAMES.contains(&name.as_str())
+                    {
+                        found.push((i.span().start().line, name));
                     }
-                } else {
-                    line += usize::from(c[i] == '\n');
-                    i += 1;
                 }
+                _ => {}
             }
-        } else if ch == '"' {
-            i += 1;
-            while i < c.len() && c[i] != '"' {
-                if c[i] == '\\' {
-                    i += 1;
-                }
-                line += usize::from(c.get(i) == Some(&'\n'));
-                i += 1;
-            }
-            i += 1;
-        } else if ch == '\'' {
-            // Char literal ('"', '\n') versus lifetime ('a).
-            if next == Some('\\') {
-                i += 2;
-                while i < c.len() && c[i] != '\'' {
-                    i += 1;
-                }
-                i += 1;
-            } else if c.get(i + 2) == Some(&'\'') {
-                i += 3;
-            } else {
-                i += 1;
-            }
-        } else if ch.is_alphabetic() || ch == '_' {
-            let start = i;
-            while i < c.len() && (c[i].is_alphanumeric() || c[i] == '_') {
-                i += 1;
-            }
-            let ident: String = c[start..i].iter().collect();
-            if ident.to_lowercase().contains("chunk") {
-                found.push((line, ident));
-            }
-        } else {
-            i += 1;
         }
     }
-    found
+    let tokens: TokenStream = src
+        .parse()
+        .map_err(|e| anyhow::anyhow!("cannot tokenize: {e}"))?;
+    let mut found = Vec::new();
+    walk(tokens, &mut found);
+    Ok(found)
 }
 
 /// Findings for one file's text, already formatted, marker lines exempt.
-fn check(path: &str, src: &str) -> Vec<String> {
+fn check(path: &str, src: &str) -> Result<Vec<String>> {
     let lines: Vec<&str> = src.lines().collect();
-    scan(src)
+    Ok(scan(src)
+        .with_context(|| path.to_string())?
         .into_iter()
         .filter(|(l, _)| !lines.get(l - 1).is_some_and(|t| t.contains(MARKER)))
         .map(|(l, id)| {
@@ -100,7 +71,7 @@ fn check(path: &str, src: &str) -> Vec<String> {
                  `{MARKER}`."
             )
         })
-        .collect()
+        .collect())
 }
 
 pub fn run(root: &Path) -> Result<()> {
@@ -111,7 +82,7 @@ pub fn run(root: &Path) -> Result<()> {
             if entry.path().extension().is_some_and(|e| e == "rs") {
                 let rel = entry.path().strip_prefix(root).unwrap_or(entry.path());
                 let rel = rel.to_string_lossy().replace('\\', "/");
-                findings.extend(check(&rel, &std::fs::read_to_string(entry.path())?));
+                findings.extend(check(&rel, &std::fs::read_to_string(entry.path())?)?);
             }
         }
     }
@@ -130,7 +101,7 @@ mod tests {
     use super::*;
 
     fn idents(src: &str) -> Vec<String> {
-        scan(src).into_iter().map(|(_, i)| i).collect()
+        scan(src).unwrap().into_iter().map(|(_, i)| i).collect()
     }
 
     #[test]
@@ -149,6 +120,35 @@ mod tests {
         assert!(idents(src).is_empty());
     }
 
+    /// Literals with odd quotes used to desynchronise a hand-written scanner
+    /// and hide every later offender in the file.
+    #[test]
+    fn offender_after_awkward_literals_is_still_found() {
+        for lit in [
+            r##"r#"say "hi"#"##,
+            r#"r"C:\""#,
+            r#"['\'', '"']"#,
+            r#"b"\"""#,
+        ] {
+            let src =
+                format!("const D: _ = {lit};\nfn real_chunk<'a>() {{}}\nconst X: &str = \"end\";");
+            assert_eq!(
+                scan(&src).unwrap(),
+                [(2, "real_chunk".to_string())],
+                "{lit}"
+            );
+        }
+    }
+
+    #[test]
+    fn std_slice_apis_are_not_flagged() {
+        assert!(idents("fn f(d: &[u8]) { d.chunks_exact(32); d.chunks(4); }").is_empty());
+        assert_eq!(
+            idents("let num_chunks = 1; let r#chunk = 2;"),
+            ["num_chunks", "r#chunk"]
+        );
+    }
+
     #[test]
     fn section_is_fine() {
         assert!(idents("struct SectionMesh; const SECTION_BITS: u8 = 5;").is_empty());
@@ -157,15 +157,15 @@ mod tests {
     #[test]
     fn marker_allows_line() {
         let ok = "struct ChunkRoot; // vocabulary: chunk\n";
-        assert!(check("f.rs", ok).is_empty());
-        assert_eq!(check("f.rs", "struct ChunkRoot;\n").len(), 1);
+        assert!(check("f.rs", ok).unwrap().is_empty());
+        assert_eq!(check("f.rs", "struct ChunkRoot;\n").unwrap().len(), 1);
     }
 
     #[test]
     fn line_numbers_survive_comments_and_strings() {
         let src = "/* a\nb */\nlet s = \"x\ny\";\nfn chunky() {}\n";
-        assert_eq!(scan(src), [(5, "chunky".to_string())]);
-        let msg = &check("p.rs", src)[0];
+        assert_eq!(scan(src).unwrap(), [(5, "chunky".to_string())]);
+        let msg = &check("p.rs", src).unwrap()[0];
         assert!(msg.starts_with("p.rs:5: identifier `chunky` contains \"chunk\""));
     }
 
