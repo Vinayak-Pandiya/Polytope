@@ -12,6 +12,7 @@
 mod buildenv;
 mod crossplat;
 mod lint;
+mod vocabulary;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,6 +36,10 @@ enum Command {
     ///
     /// The transitive dependency audit is PLAN.md B2 and is not here yet.
     LintDeterminism,
+
+    /// Reject "chunk" in identifiers in polytope-mesh and polytope-voxel, where the
+    /// 32 m "section" is meant (PLAN.md A4). Exempt a line with `// vocabulary: chunk`.
+    LintVocabulary,
 
     /// Compare the gate artifacts from the CI platforms byte for byte.
     ///
@@ -81,6 +86,7 @@ enum Command {
 fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::LintDeterminism => lint::run(&repo_root()),
+        Command::LintVocabulary => vocabulary::run(&repo_root()),
         Command::CrossplatVerify {
             dir,
             expect_platforms,
