@@ -1,6 +1,6 @@
 //! Voxels, section storage, canonical form, section hashing and edit
-//! application -- `SPEC.md` section 6. So far (B1): voxels and section working
-//! storage.
+//! application -- `SPEC.md` section 6. So far (B1, B2): voxels, section working
+//! storage and the canonical section encoding.
 //!
 //! # Class: sim
 //!
@@ -36,7 +36,7 @@ mod voxel;
 mod tests;
 
 pub use section::{
-    LocalPos, MAX_PALETTE_LEN, PositionOutOfRange, Representation, SECTION_EDGE, SECTION_VOLUME,
-    Section,
+    CANONICAL_VERSION, DecodeError, LocalPos, MAX_PALETTE_LEN, PositionOutOfRange, Representation,
+    SECTION_EDGE, SECTION_VOLUME, Section,
 };
 pub use voxel::{InvalidVoxel, MaterialId, Voxel};

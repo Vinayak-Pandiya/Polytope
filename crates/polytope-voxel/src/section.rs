@@ -9,6 +9,10 @@ use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 
 use crate::voxel::Voxel;
 
+mod canonical;
+
+pub use canonical::{CANONICAL_VERSION, DecodeError};
+
 /// Voxels along one edge of a section (32 m at 1 m per voxel, `SPEC.md` section 4).
 pub const SECTION_EDGE: u8 = 32;
 
@@ -100,6 +104,8 @@ pub enum Representation {
 #[derive(Clone, Debug)]
 pub struct Section {
     repr: Repr,
+    /// Cached canonical encoding; `None` means dirty. See `canonical.rs`.
+    canonical: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug)]
@@ -118,6 +124,7 @@ impl Section {
     pub const fn uniform(voxel: Voxel) -> Self {
         Self {
             repr: Repr::Uniform(voxel),
+            canonical: None,
         }
     }
 
@@ -137,6 +144,10 @@ impl Section {
     /// representation included.
     pub fn set(&mut self, pos: LocalPos, voxel: Voxel) {
         let i = pos.index();
+        if self.get_index(i) == voxel {
+            return;
+        }
+        self.canonical = None;
         if let Repr::Paletted { palette, .. } = &self.repr
             && palette.len() == MAX_PALETTE_LEN
             && !palette.contains(&voxel)
@@ -180,9 +191,10 @@ impl Section {
     /// smallest representation that holds the voxels -- uniform for one
     /// distinct value, paletted for up to 4096, otherwise dense.
     ///
-    /// The rebuilt palette happens to be in first-occurrence scan order, but
-    /// this is not canonical form: B2 owns that contract and its encoding.
-    pub fn compact(&mut self) {
+    /// The rebuilt palette is in first-occurrence scan order at minimum width,
+    /// which `canonical.rs` relies on. Voxels are unchanged, so the canonical
+    /// cache stays valid.
+    pub(crate) fn compact(&mut self) {
         if let Repr::Uniform(_) = self.repr {
             return;
         }
