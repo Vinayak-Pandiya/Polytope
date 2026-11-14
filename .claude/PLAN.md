@@ -1,206 +1,286 @@
-# Polytope M0 — Plan
+# Polytope M1 — Plan
 
 Ordered tasks. Each has its own acceptance criterion; do not proceed past a task whose
-acceptance is unmet. Estimated 14–16 weeks.
+acceptance is unmet. Estimated **7 months**.
 
-Tasks within a phase may be parallelized across developers. Phases are ordered by
-dependency.
-
----
-
-## Phase A — Repo and toolchain (weeks 1–2)
-
-**A1. Workspace skeleton**
-Cargo workspace with the five crates from `SPEC.md` §2, each empty but with correct
-dependency edges declared. `polytope-fixed` and `polytope-field` depend on nothing;
-BLAKE3 belongs to `polytope-sim-core` alone (see `SPEC.md` §2).
-→ *Accept:* `cargo build --workspace` succeeds; dependency graph matches the spec.
-
-**A2. Toolchain pin**
-`rust-toolchain.toml` with an exact version. Document the upgrade procedure in the repo
-README: upgrades require a full cross-platform replay verification before merge.
-→ *Accept:* CI fails if the pinned toolchain is not used.
-
-**A3. Codegen policy**
-Workspace `Cargo.toml` profile settings and per-crate `RUSTFLAGS` documented and
-applied. No fast-math equivalents, no `+fma` on sim crates, `opt-level` chosen and
-justified for both profiles.
-→ *Accept:* policy documented in `SPEC.md` §7 and enforced in CI config.
-
-**A4. CI matrix**
-Three-target build and test on every push: Linux x86-64, Windows x86-64, macOS
-aarch64. Both debug and release.
-→ *Accept:* all six jobs green on an empty workspace.
+Phases are ordered by dependency. Tasks within a phase parallelize across developers.
+Phase G (UI) is independent of everything but A and can run alongside B–F throughout.
 
 ---
 
-## Phase B — Determinism lint (weeks 2–6, parallel with C)
+## Phase A — Groundwork (weeks 1–2)
 
-**B1. Lint harness**
-`xtask lint-determinism` walks the sim crates' source and fails on the rules in
-`SPEC.md` §8. Syn-based AST inspection, not grep — grep produces false negatives on
-formatting and false positives in comments.
-→ *Accept:* each rule has a positive and negative fixture in `xtask/fixtures/`, and the
-lint correctly classifies all of them.
+**A1. Crate skeleton**
+Add `polytope-voxel`, `-worldgen`, `-store`, `-mesh`, `-ui`, `-bridge`, `-client`, and a
+`polytope-worldtool` CLI, with classes and dependency edges per `SPEC.md` §14.
+→ *Accept:* workspace builds; the layering lint recognizes the four crate classes and
+names `polytope-bridge` as the sole permitted sim↔presentation crossing.
 
-**B2. Dependency audit**
-Extend the lint to scan transitive dependencies for `mul_add` and libm usage, reporting
-the path to any offender.
-→ *Accept:* the audit flags a deliberately-added test dependency that uses `mul_add`.
+**A2. Lint extensions**
+Extend `lint-determinism` for the M1 invariants that are statically checkable:
+- no Bevy dependency edge into any sim crate
+- no serde derives on types in sim crates
+- no third-party noise crate in any sim crate
+- any crate depending on both a sim and a presentation crate, other than `-bridge`,
+  fails the build
+→ *Accept:* positive and negative fixtures for each new rule; all block merge.
 
-**B3. Wire into CI**
-Lint runs on every push and blocks merge.
-→ *Accept:* a PR introducing `let x: f64` into a sim crate is rejected by CI.
-
----
-
-## Phase C — `polytope-fixed` (weeks 4–12)
-
-**C1. Core types**
-`Fx`, `FxSmall`, `FxAng` with construction, conversion, comparison, and Display for
-debugging (Display must not use floats — render as a decimal string from the integer
-representation).
-→ *Accept:* round-trip conversion tests; ordering tests; no float in the crate.
-
-**C2. Arithmetic**
-Add, subtract, multiply, divide, negate, abs, min, max, clamp. Saturating by default,
-`checked_*` variants, `FxAng::wrapping_add`. Divide-by-zero per `SPEC.md` §4.2.
-→ *Accept:* property tests for identities and commutativity where they hold;
-boundary tests at `MIN`/`MAX`; divide-by-zero returns the specified value on all three
+**A3. Bevy pin**
+Choose and pin an exact Bevy version. Record it and the upgrade procedure in the README.
+→ *Accept:* `Cargo.lock` pins it; README documents it; CI builds the client on all three
 platforms.
 
-**C3. Reference vector generation**
-An offline script (Python + `mpmath`, or Rust + `rug`) that emits high-precision
-reference tables for `sin`, `cos`, `atan2`, `sqrt`, `exp`, `ln` across their domains,
-including edge cases and denormal-equivalent boundaries. Committed to the repo.
-→ *Accept:* tables committed with the generating script and a documented regeneration
-procedure. The script is never run in CI.
-
-**C4. Transcendentals**
-Implement per `SPEC.md` §4.3. Fixed iteration counts. No convergence loops.
-→ *Accept:* every function within 2 ULP of its reference table across the full domain,
-on all three platforms, with identical bit patterns everywhere.
-
-**C5. PRNG — two derivation paths**
-Counter-based derivation per `SPEC.md` §4.4. `SimRng::roll(world_seed, tick, entity,
-purpose)` where the purpose tag is mandatory and **carries a provability class**:
-`Provable` routes through Poseidon over Goldilocks, `Bulk` through splitmix64.
-→ *Accept:* identical output across platforms for both paths; the class is visible at
-every call site and greppable; statistical smoke test (chi-square uniformity, no
-correlation between adjacent purpose tags); no state.
-
-**C7. `f64` strict-determinism utilities**
-Whatever `f64` sim code needs that cannot come from libm — fixed-iteration equivalents
-sharing `polytope-fixed`'s reference tables. `sqrt` uses the intrinsic (IEEE-exact).
-→ *Accept:* bit-identical across all three platforms; documented list of which `f64`
-operations are permitted and why.
-
-**C6. Benchmarks**
-Criterion benchmarks against the §9 budget.
-→ *Accept:* budget met, or a written analysis of why not and what it implies for M1.
+**A4. Vocabulary sweep**
+Add a lint or CI grep rejecting the word "chunk" in identifiers within `polytope-mesh`
+and `polytope-voxel` section code, where "section" is meant.
+→ *Accept:* the check runs in CI. Crude is fine — the goal is catching the habit early.
 
 ---
 
-## Phase D — `polytope-sim-core` (weeks 8–14)
+## Phase B — Voxel model (weeks 2–8)
 
-**D1. Entity storage**
-Stable u64 IDs, generation counters, dense component storage with a sorted-ID iteration
-API. The *only* iteration API exposed is the sorted one.
-→ *Accept:* insertion order does not affect iteration order; spawn/despawn cycles do not
-reuse an ID with a stale generation.
+**B1. Voxel and section types**
+`Voxel { material, density }`, uniform / paletted / dense representations, transitions
+on write. Material 0 implies density 0, enforced.
+→ *Accept:* unit tests for every representation transition in both directions; invalid
+voxels are rejected.
 
-**D2. Canonical tree hashing**
-Derive macro producing a fixed field order. **Tree-shaped** per `SPEC.md` §5: entity →
-leaf, chunk → subtree, world → root. One notional chunk at M0, structured anyway.
-→ *Accept:* reordering struct fields in source changes the hash only if the declared
-order changes; identical roots across platforms for a fixture world; an inclusion path
-for a single entity can be produced and verified against the root.
+**B2. Canonical form**
+Canonicalization per `SPEC.md` §6.3 with a dirty-flag cache.
+→ *Accept:* property test — for random voxel content written in random orders, the
+canonical encoding is identical; one-entry palettes always collapse to uniform; unused
+entries are always removed.
 
-**D3. Tick loop**
-Fixed 30 Hz, static system order, input log consumption with one entry per tick.
-→ *Accept:* a missing log entry produces a replay error, not a silent no-op.
+*This is the test most likely to catch a real bug in M1. Make it adversarial: shuffle
+write order, overwrite and restore values, grow and shrink the palette.*
 
-**D4. Record / replay**
-Record captures `(seed, input log)`. Replay drives the same sim and emits a per-tick
-hash stream.
-→ *Accept:* record then replay on the same machine yields identical hash streams for
-10,000 ticks.
+**B3. Section hashing and the voxel branch**
+BLAKE3 over canonical encoding; fixed-depth-15 sparse Merkle over section index; path
+recomputation on dirty.
+→ *Accept:* single-voxel edit rehashes only the path to the root; inclusion path for one
+section verifies against the chunk root and the world root.
 
----
+**B4. Chunk subtree integration**
+Extend M0's chunk subtree with voxel and deposit branches per `SPEC.md` §6.4.
+→ *Accept:* M0 entity-branch tests still pass unchanged; world root covers all three
+branches; M0 cross-platform gates stay green.
 
-## Phase E — `polytope-testsim` (weeks 10–14)
-
-**E1. Toy simulation — fixed-point variant**
-512 bodies, `Fx` positions and velocities, constant gravity, elastic collision against
-AABB walls and pairwise, fixed solver iteration count, deterministic pair ordering.
-Under ~1000 lines. It is a fixture, not a physics engine.
-→ *Accept:* runs 10,000 ticks without saturation events; produces a stable hash stream.
-
-**E1b. Toy simulation — strict-`f64` variant**
-The same simulation on `f64`, under the §4.5 rules. Same structure, same solver, same
-ordering — only the numeric type differs, so a divergence isolates to numerics rather
-than logic.
-→ *Accept:* runs 10,000 ticks; produces a stable hash stream; **passes the same
-three-platform bit-identical gate as the fixed-point variant.**
-
-*This variant is the rehearsal for the M2 Rapier audit. Treat a divergence here as a
-finding about float determinism in practice, not as a bug in the fixture.*
-
-**E2. CLI**
-`record`, `replay --verify`, `hashes` subcommands per `CLAUDE.md`.
-→ *Accept:* commands behave as documented.
+**B5. Edit operations**
+`SetVoxel`, `Mine`, `Place`, `FillBox` applied in the sim, input-log driven, fixed scan
+order, materialize-on-first-edit, deterministic rejection records.
+→ *Accept:* edits replay to identical roots; out-of-reach and invalid edits reject
+identically on replay; `FillBox` above the declared maximum volume rejects.
 
 ---
 
-## Phase F — Cross-platform gate (weeks 12–16)
+## Phase C — Worldgen (weeks 3–12)
 
-**F1. Hash artifact publication**
-Each CI platform job records a run and uploads its hash stream as an artifact.
-→ *Accept:* three artifacts produced per push.
+**C1. OpenSimplex2 in strict `f64`**
+2D and 3D, in-house. Gradient selection via `polytope-rng` Bulk path. No transcendentals.
+→ *Accept:* bit-identical output across all three platforms over a fixed sample grid;
+passes the M0 `f64` permitted-operation audit.
 
-**F2. Comparison job**
-`xtask crossplat-verify` downloads all three and compares byte for byte, reporting the
-first divergent tick and the entities that differ.
-→ *Accept:* comparison job green; deliberately perturbing one platform's build produces
-a clear diagnostic naming the tick and entity.
+**C2. Periodic sampling**
+Horizontal periodicity with period equal to the world's initial extent (4D torus
+embedding, or lattice-periodic variant if measured faster).
+→ *Accept:* samples at `x` and `x + period` are bit-identical; a mesh across the wrap
+seam shows no discontinuity.
 
-**F3. Make the gate blocking**
-The comparison job blocks merge. Document in `CLAUDE.md` that it is never bypassed.
-→ *Accept:* a PR that breaks cross-platform equality cannot merge.
+**C3. Fractal stacks**
+fBm, ridged, domain warp — fixed octave counts declared per stack.
+→ *Accept:* cross-platform bit-identical; no adaptive octave logic anywhere.
+
+**C4. Descriptors and the density pipeline**
+`ChunkDescriptor` per `SPEC.md` §7.4, including the reserved blend-profile field.
+Pipeline of pure stages; single declared quantization boundary per stack,
+round-half-to-even.
+→ *Accept:* worldgen is callable only as `f(descriptor, section_index)`; moving a chunk
+in the adjacency graph does not change its generated content.
+
+**C5. Reference stages**
+Heightfield, 3D caves, overhang warp, material strata. Enough for a walkable, varied
+test world. **Not biome content.**
+→ *Accept:* a generated test region contains hills, caves, overhangs, and at least three
+strata; cross-platform bit-identical.
+
+**C6. Deposits**
+Deposit noise stage; deterministic `DepositId`; computed voxel → deposit membership;
+lazy counters in the deposit branch; `Mine` decrements.
+→ *Accept:* no per-voxel deposit storage exists; mining a deposit to exhaustion stops
+decrementing; counters replay identically.
+
+**C7. Generated-default hashing**
+On-demand default leaf hashes for unedited sections, cached.
+→ *Accept:* an unedited chunk's root equals the root computed by explicitly generating
+and hashing every section, verified on a test chunk; the on-demand path is measurably
+faster than the explicit one.
+
+**C8. Worldgen gate**
+CI generates a fixed set of chunks from a fixed seed on all three platforms and compares
+chunk roots. Golden roots committed with a documented regeneration procedure.
+→ *Accept:* gate green and blocking; a deliberately perturbed noise function is caught
+with a diagnostic naming the first divergent section.
 
 ---
 
-## Phase G — `polytope-netsim` (weeks 12–16)
+## Phase D — Persistence (weeks 8–14)
 
-**G1. Turmoil harness**
-Virtual clock driving the sim tick, seeded RNG, in-memory sockets. No `Instant::now`
-anywhere in the test path.
-→ *Accept:* a two-node scenario produces identical transcripts across runs and platforms
-for a given seed.
+**D1. Canonical encoding**
+Hand-written, versioned, little-endian encoding for sections, deposit counters, edit
+records, snapshots, descriptors. No serde on sim types.
+→ *Accept:* encode → decode round-trips; every record carries a version; decoding an
+unknown version fails cleanly rather than misreading.
 
-**G2. Fault injection**
-Configurable loss, latency distribution, partition, and reordering, all seed-driven.
-→ *Accept:* the same seed reproduces the same fault pattern exactly; different seeds
-produce different patterns.
+**D2. `ChunkStore` and redb backend**
+Trait plus redb implementation holding opaque canonical bytes.
+→ *Accept:* store never interprets sim state; iteration used only by declared key order.
 
-**G3. Scenario suite**
-Two nodes exchanging per-tick commitments under each fault class.
-→ *Accept:* every scenario is deterministic per seed on all three platforms.
+**D3. Delta log, snapshots, compaction**
+Append-only per-chunk log; snapshots with chunk root; compaction after verified
+snapshot.
+→ *Accept:* load = snapshot + log replay reproduces the saved root exactly; compaction
+never discards a record before its superseding snapshot is verified.
+
+**D4. Crash safety**
+Kill the process at random points during save and compaction.
+→ *Accept:* every surviving save loads to a root that matches either the pre-save or the
+post-save state — never a third state, never a corrupt load.
+
+**D5. Save/load gate**
+Save on one platform, load on the other two.
+→ *Accept:* loaded roots identical on all three.
 
 ---
 
-## Phase H — Nightly fuzz (week 14 onward, continuous)
+## Phase E — Meshing (weeks 6–16)
 
-**H1. Replay fuzz**
-Nightly job generating random input logs, running record/replay, asserting hash
-stability.
-→ *Accept:* job runs nightly; any failure files an issue automatically with the seed
-attached.
+**E1. Resolution-agnostic Surface Nets**
+Takes a sampled scalar field plus voxel size, not a `Section`. Material per vertex from
+dominant contributing cell.
+→ *Accept:* meshes a section, a synthetic sphere field at 0.1 m resolution, and a
+synthetic field at 4 m resolution with the same code path.
+
+**E2. Section meshing with borders**
+One-voxel neighbour border read for seamless equal-LOD boundaries.
+→ *Accept:* no cracks between adjacent sections at LOD 0 across a test region.
+
+**E3. LOD 0–5 with skirts**
+Downsampled density per level; skirts at LOD transitions.
+→ *Accept:* no visible holes at LOD transitions from any camera position on the test
+terrain; 1 km view distance achieved.
+
+**E4. Remesh-on-edit**
+Dirty sections from `TickOutput` remesh before the next presented frame. Mesh-dirty and
+light-dirty tracked separately.
+→ *Accept:* an edit is visible on the first presented frame after its applying tick,
+measured; light-dirty path exists and is exercised even though it does nothing yet.
+
+**E5. Meshing budget**
+→ *Accept:* < 1 ms per section at LOD 0 single-core on the reference machine, or a
+written analysis.
 
 ---
 
-## Parallel, not part of M0
+## Phase F — Client (weeks 10–22)
 
-Start **Vivarium** (see the separate project kit) at week 1. It answers a
-taste-and-iteration question that cannot be compressed later and is on the critical
-path for M3. It does not depend on anything M0 produces.
+**F1. Bridge**
+Sim thread at fixed 30 Hz; `InputCommand` channel in; `TickOutput` channel out; section
+snapshots as `Arc` of canonical form.
+→ *Accept:* presentation holds no mutable reference into sim storage; the sim thread
+runs at 30 Hz regardless of render frame rate; a stalled render does not stall the sim.
+
+**F2. Bevy client**
+Window, camera, flat directional light, section rendering, entity interpolation between
+tick snapshots.
+→ *Accept:* smooth motion at 30, 60, and 144 Hz display rates with the sim at 30 Hz.
+
+**F3. Kinematic scaffold**
+Strict-`f64` swept AABB against the density field; gravity, step-up, fly mode. Marked
+for replacement at M2.
+→ *Accept:* player walks the test terrain, climbs steps, cannot pass through solid
+voxels; under ~400 lines; player position replays identically.
+
+**F4. Targeting and edits**
+`f32` raycast against the render mesh → integer voxel coordinate → `InputCommand`.
+→ *Accept:* no `f32` in any `InputCommand`; an edit targeting beyond 25 m is rejected by
+the sim, not filtered by the client.
+
+*Test the rejection by bypassing the client filter deliberately. If the client is the
+only thing enforcing reach, the M7 authority has nothing to build on.*
+
+**F5. Save/load in the client**
+New world from seed, save, quit, load, continue.
+→ *Accept:* root after load equals root at save; edits made after load replay
+correctly.
+
+**F6. Edit-replay gate**
+CI replays a recorded client session — walking, flying, mining, placing, a `FillBox` —
+on all three platforms.
+→ *Accept:* per-tick world roots bit-identical; gate blocking.
+
+---
+
+## Phase G — UI widget layer (weeks 3–24, parallel)
+
+**G1. Scroll container**
+→ *Accept:* nested scrolling, clipping, wheel and drag.
+
+**G2. Virtualized list and grid**
+→ *Accept:* 10,000 items at ≥ 60 fps on the medium tier; only visible rows instantiated,
+verified by entity count.
+
+**G3. Text input**
+Single and multi-line, cursor, selection, clipboard, IME passthrough.
+→ *Accept:* works with a non-Latin IME on at least one platform.
+
+**G4. Rich text**
+Mixed styles in a run; inline icons.
+→ *Accept:* renders a styled paragraph with inline icons, wrapping correctly.
+
+**G5. Focus and navigation**
+Keyboard and gamepad traversal, visible focus ring.
+→ *Accept:* every M1 screen is fully operable without a mouse.
+
+**G6. Theming**
+Title-supplied style tokens; no hardcoded colours in engine widgets.
+→ *Accept:* swapping the token set restyles every widget; a grep finds no colour
+literals in `polytope-ui`.
+
+**G7. M1 screens**
+Debug overlay, material picker (virtualized grid), save/load menu (text input).
+→ *Accept:* built entirely from G1–G6 widgets.
+
+---
+
+## Phase H — Hardening (weeks 24–28)
+
+**H1. Budgets**
+Measure every `SPEC.md` §15 budget on the reference and medium-tier machines.
+→ *Accept:* met, or a written analysis per miss.
+
+**H2. Long-run soak**
+Nightly: generate, walk a scripted path through ≥ 25 chunks, perform 100,000 random
+edits, save, load, replay, compare roots.
+→ *Accept:* two weeks of nightly green.
+
+**H3. Fuzz**
+Nightly fuzz of edit sequences and canonical-form transitions.
+→ *Accept:* running, filing issues with seeds on failure.
+
+---
+
+## Named deferrals
+
+Carried forward explicitly, each with an owner and a due milestone:
+
+| Deferral | Due | Why deferred |
+|---|---|---|
+| Seam blending for hot-inserted chunks | M7 | Needs the live chunk-insertion protocol |
+| Transvoxel LOD stitching (replacing skirts) | M10 | Visual quality; skirts are acceptable until the renderer milestone |
+| Dual Contouring | Review at M5 | Only if prefab and masonry sharp features look unacceptable under Surface Nets |
+| Multiplayer rule for distant edited terrain | M7 | Depends on interest management |
+
+## Parallel, not part of M1
+
+Vivarium continues independently. Its result gates M3, not M1. If Vivarium concludes
+during M1, record the outcome in `PROJECT.md` — it changes what M3 builds on.

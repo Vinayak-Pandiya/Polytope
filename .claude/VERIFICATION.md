@@ -1,245 +1,189 @@
-# Polytope M0 — Verification & Exit
+# Polytope M1 — Verification & Exit
 
-Test plan, then the sign-off checklist that gates M1.
+Test plan, then the sign-off checklist that gates M2.
 
 ---
 
 ## 1. Test plan
 
-### 1.1 Unit and property — `polytope-fixed`
+### 1.1 Canonical form — the highest-risk area
 
 | Test | Asserts |
 |---|---|
-| Round-trip conversion | `Fx → i64 → Fx` and integer/rational constructors preserve value |
-| Ordering | `Fx` ordering matches rational ordering across the range |
-| Additive identity / inverse | `a + 0 == a`, `a + (-a) == 0` |
-| Multiplicative identity | `a * 1 == a` |
-| Commutativity | `a + b == b + a`, `a * b == b * a` |
-| Saturation boundaries | Operations at `MIN`/`MAX` saturate rather than wrap; no panic |
-| Checked variants | `checked_*` returns `None` exactly where saturating clamps |
-| Divide by zero | Returns signed saturation per spec; zero numerator returns zero; never panics |
-| `FxAng` wrap | `wrapping_add` across the turn boundary is continuous |
+| Write-order independence | Random content written in N random orders → one canonical encoding, one hash |
+| Overwrite-and-restore | Write, overwrite, restore original → hash equals the original |
+| Palette growth and shrink | Grow a palette past a bit-width boundary, then remove entries → canonical encoding equals a fresh write of the final content |
+| Uniform collapse | Any section whose voxels are all equal encodes as uniform, never as a one-entry palette |
+| Unused entries | No canonical encoding contains an unused palette entry |
+| Dense fallback | A section forced past 4,096 distinct values round-trips and hashes canonically |
 
-Property tests use `proptest` with a **fixed seed** committed to the repo, so a failure
-is reproducible. Do not use a random seed.
+Property tests with a **fixed committed seed**, per M0 practice.
 
-**Associativity is deliberately not tested** — fixed-point multiply is not associative
-under rounding, and asserting it would be wrong. Document this in the crate docs so
-nobody adds the test later.
-
-### 1.2 Golden vectors — transcendentals
-
-Compare `sin`, `cos`, `atan2`, `sqrt`, `exp`, `ln` against the committed reference
-tables from PLAN C3.
-
-- Full domain sweep at a fixed step, plus explicitly enumerated edge cases: zero, ±1,
-  ±π/2, ±π, the largest and smallest representable magnitudes, and values immediately
-  adjacent to each CORDIC iteration boundary.
-- **Assert ≤ 2 ULP of `Fx`.** Not "approximately equal" — an absolute ULP bound.
-- **Assert bit-identical results across the three platforms**, which is a stronger and
-  more important claim than the accuracy bound.
-
-### 1.3 Canonical tree hashing — `polytope-sim-core`
+### 1.2 Voxel hashing and the tree
 
 | Test | Asserts |
 |---|---|
-| Insertion-order independence | Building the same world by different insertion orders yields one root |
-| Field-order stability | Reordering struct fields in source does not change the root unless the declared order changes |
-| Sensitivity | Changing any single component value changes the tick root |
-| Cross-platform | A fixture world produces an identical root on all three targets |
-| **Inclusion proof** | An inclusion path for a single entity verifies against the root without rehashing the world |
+| Path-only rehash | A single-voxel edit recomputes exactly the path to the root (counted) |
+| Section inclusion | Inclusion path for one section verifies against chunk and world roots |
+| Deposit inclusion | Same for one deposit counter |
+| Generated default | Unedited chunk root via on-demand defaults equals the root from explicitly generating and hashing every section |
+| M0 regression | Entity branch and M0 testsim gates unchanged |
 
-The inclusion-proof test is what confirms the hash is genuinely tree-shaped rather than a
-flat stream with a tree-shaped API. It is the property M8 depends on.
-
-### 1.3b Strict `f64` determinism
-
-Everything in §1.4 below, run against the `f64` variant of `polytope-testsim` as well as
-the fixed-point one. Both hash streams must be bit-identical across all three platforms.
-
-Additionally:
+### 1.3 Worldgen determinism
 
 | Test | Asserts |
 |---|---|
-| Permitted-operation list | Only the `f64` operations documented in `SPEC.md` §4.5 appear in the `f64` variant |
-| `sqrt` exactness | `f64::sqrt` produces identical bits on all three targets across a domain sweep |
-| `f64` transcendentals | `polytope-f64`'s `sin`, `cos`, `atan2`, `exp`, `ln` against correctly-rounded `f64` references — **not** the Q32.32 tables, which pin a result only to 2^-32 |
-| No NaN, no infinity | No input to `polytope-f64` produces either, checked over every reference row and at the representable extremes |
-| Dependency audit | No `mul_add` or libm transcendental in any dependency path of the `f64` variant |
+| Noise grid | OpenSimplex2 2D/3D bit-identical across platforms over a fixed grid |
+| Periodicity | `sample(x) == sample(x + period)` bit for bit; no mesh discontinuity at the wrap seam |
+| Fractal stacks | Bit-identical across platforms; octave counts fixed |
+| Descriptor purity | Moving a chunk in the adjacency graph leaves its generated roots unchanged |
+| Quantization ties | Constructed inputs landing exactly on a quantization boundary resolve identically everywhere |
+| Operation audit | Worldgen crate passes the M0 `f64` permitted-operation audit |
+| Worldgen gate | Fixed chunk set, fixed seed → golden roots on all three platforms |
 
-### 1.4 Replay
+### 1.4 Edits
 
-- **Same-machine:** record 10,000 ticks, replay, assert per-tick hash equality.
-- **Cross-platform:** the same recorded log replayed on all three targets, hash streams
-  compared byte for byte. This is the gate.
-- **Long-run:** 1,000,000 ticks nightly, checking for slow drift and saturation events
-  that short runs miss.
-- **Divergence diagnostic:** deliberately perturb one platform and confirm the tooling
-  names the first divergent tick and the differing entities. A gate that fails without
-  a usable diagnostic will be bypassed under pressure.
-
-### 1.5 Determinism lint
-
-Positive and negative fixtures for every rule in `SPEC.md` §8. A rule with no negative
-fixture is untested and will drift.
-
-### 1.6 Network harness
-
-| Scenario | Asserts |
+| Test | Asserts |
 |---|---|
-| Clean two-node exchange | Identical transcripts per seed, across platforms |
-| Packet loss | Same seed reproduces the same loss pattern exactly |
-| Latency variation | Deterministic per seed |
-| Partition and heal | Deterministic per seed |
-| Reordering | Deterministic per seed |
-| No wall clock | Grep and lint confirm no `Instant::now` in the test path |
+| Replay | Recorded edit sequences replay to identical per-tick roots |
+| Reach rejection | An edit beyond 25 m, submitted with the client filter bypassed, is rejected by the sim |
+| Rejection replay | Rejected edits are rejected identically on replay |
+| `FillBox` bounds | Above the declared maximum volume rejects |
+| Materialize-on-edit | First edit to an unedited section produces the same root as editing an explicitly pre-generated copy |
+| No `f32` in input | Static check: `InputCommand` and everything it contains is integer-only |
 
-### 1.7 Nightly fuzz
+### 1.5 Deposits
 
-Random input logs through record/replay, asserting hash stability. Failures file an
-issue with the seed attached so they are reproducible on a developer machine.
+| Test | Asserts |
+|---|---|
+| Deterministic identity | `DepositId`s identical across platforms and across regeneration |
+| No per-voxel storage | Memory and type inspection confirm no per-voxel deposit field |
+| Exhaustion | Counter stops at zero; further mining does not underflow |
+| Laziness | Counters exist only for deposits that have been mined |
 
-### 1.8 Benchmarks
+### 1.6 Persistence
 
-Criterion, against `SPEC.md` §9, in `polytope-benches`. Measured results and the verdict
-are in `BENCHMARKS.md`: the multiply budget is met at 3.7×, the transcendental budget is
-missed (7.1× to 51.9×) with a written analysis concluding no change to the fixed-point
-approach, and the toy-sim tick rate waits on Phase E.
+| Test | Asserts |
+|---|---|
+| Round trip | Save → load → identical root |
+| Cross-platform load | Save on each platform, load on the other two → identical roots |
+| Compaction | Snapshot + compaction + load → identical root; no record discarded before its snapshot verifies |
+| Crash safety | Randomized kills during save and compaction → every load matches pre- or post-save state, never a third state |
+| Versioning | Unknown record versions fail cleanly |
+| Save size | An explored-but-unedited world's save contains no section data |
 
-Tracked over time; a regression greater than 20% fails the build. **The gate is not wired
-yet** — it needs committed baselines and a nightly job, and a percentage threshold on a
-machine whose clock speed varies is worse than nothing if it flakes. Deferral D2 in §2.1.
+### 1.7 Meshing
+
+Presentation domain — correctness is visual, not bit-exact.
+
+| Test | Asserts |
+|---|---|
+| Resolution agnosticism | Same mesher handles a section, a 0.1 m synthetic field, and a 4 m synthetic field |
+| Seams, equal LOD | No cracks between adjacent sections across a test region |
+| Seams, LOD transitions | No holes visible from a scripted camera sweep over the test terrain |
+| Remesh latency | Edit visible on the first presented frame after its applying tick, measured |
+| Schedule split | Mesh-dirty and light-dirty paths exist independently |
+| Collision independence | Static check: no sim crate depends on `polytope-mesh` |
+
+### 1.8 Client and bridge
+
+| Test | Asserts |
+|---|---|
+| Sim independence | Sim ticks at 30 Hz while render is artificially stalled |
+| One-way boundary | Presentation holds no mutable reference into sim storage |
+| Interpolation | Smooth entity motion at 30, 60, 144 Hz display rates |
+| Scaffold | Walks, climbs steps, never passes through solid voxels; position replays identically |
+| Edit-replay gate | Recorded client session → bit-identical per-tick world roots on all three platforms |
+
+### 1.9 UI
+
+| Test | Asserts |
+|---|---|
+| Virtualization | 10,000-item list at ≥ 60 fps; instantiated entity count bounded by visible rows |
+| Text input | Cursor, selection, clipboard, and a non-Latin IME on at least one platform |
+| Navigation | Every M1 screen operable by keyboard alone and by gamepad alone |
+| Theming | Token swap restyles all widgets; no colour literals in `polytope-ui` |
+
+### 1.10 Soak and fuzz
+
+Nightly long-run (≥ 25 chunks, 100,000 edits, save/load/replay, root comparison) and
+nightly fuzz of edit sequences and canonical-form transitions.
 
 ---
 
 ## 2. Exit criteria
 
-M0 is complete when **every** line below is true. Partial completion does not unblock
-M1 — the whole value of this milestone is that the guarantee is unconditional.
+M1 is complete when **every** line is true.
 
-### Must be true
+### Determinism
 
-- [ ] **Three-platform bit-identical replay is green in CI** for a 10,000-tick run, for
-      **both the fixed-point and the strict-`f64` variants**, and has been green for at
-      least 10 consecutive merges.
-- [ ] The cross-platform comparison job **blocks merge** and has been observed to
-      correctly reject a deliberately-broken build.
-- [ ] Divergence diagnostics name the first divergent tick and the differing entities.
-- [ ] Every transcendental is within **2 ULP** of its reference table and **bit-identical
-      across all three platforms**. Measured: `Fx` 0 ULP except `atan2` at 1;
-      `polytope-f64` 0–2 ULP against correctly-rounded `f64`.
-- [ ] The `f64` permitted-operation list is documented, and no `polytope-f64` function
-      returns a NaN or an infinity for any input.
-- [ ] Performance benchmarks exist and their verdict against §9 is written down
-      (`BENCHMARKS.md`), including the analysis for anything missed.
-- [ ] The determinism lint has a positive and a negative fixture for every rule, blocks
-      merge, and **no `allow` attribute anywhere in the workspace silences it**.
-- [ ] Transitive dependency audit passes: no `mul_add`, no libm, in any sim-crate
-      dependency path.
-- [ ] `polytope-fixed` and `polytope-field` depend on nothing beyond `core`/`alloc`, and
-      no crate below `polytope-sim-core` depends on BLAKE3.
-- [ ] `polytope-field` matches Plonky2 on every committed golden vector — field
-      operations (including `reduce128`'s borrow branch), the permutation, and the sponge.
-- [ ] Canonical hashing is insertion-order independent, field-order stable, and
-      **tree-shaped** — a single-entity inclusion path verifies against the root.
-      Implemented and tested at D2; the cross-platform half waits on CI.
-- [ ] Entity IDs and generations are reproducible from the input log alone, and a
-      reused slot never hands back an ID with a stale generation.
-- [ ] The PRNG exposes **two derivation paths** with the provability class carried in the
-      purpose tag, both bit-identical across platforms.
-- [ ] Network harness is deterministic per seed across all fault classes and platforms.
-- [ ] Nightly long-run (1M ticks) and fuzz jobs have run for **at least two weeks**
-      without an unexplained failure.
-- [ ] Toolchain is pinned to an exact version and the upgrade procedure is documented.
-- [ ] Performance budget met, or a written analysis of the shortfall and its
-      implications for M1.
-- [ ] Both debug and release profiles pass the full suite.
+- [ ] **Worldgen gate** green and blocking, green for ≥ 10 consecutive merges.
+- [ ] **Edit-replay gate** green and blocking, green for ≥ 10 consecutive merges.
+- [ ] **Save/load gate** — save on any platform, load on any other, identical roots.
+- [ ] Each gate has been observed rejecting a deliberately broken build, with a
+      diagnostic naming the first divergent tick and section.
+- [ ] **M0 gates still green** — fixed-point and strict-`f64` testsim, unchanged.
+- [ ] Canonical-form property tests pass, including every §1.1 case.
+- [ ] Section and deposit inclusion paths verify against the world root.
+
+### Architecture
+
+- [ ] No sim state in Bevy's ECS; `polytope-bridge` is the sole sim↔presentation
+      crossing, enforced by lint.
+- [ ] No sim crate depends on `polytope-mesh`, Bevy, serde, or a third-party noise crate.
+- [ ] Worldgen is callable only as `f(descriptor, section_index)`.
+- [ ] Mesher is resolution-agnostic, demonstrated on three resolutions.
+- [ ] No `f32` anywhere in `InputCommand`.
+- [ ] Reach is enforced by the sim, demonstrated with the client filter bypassed.
+- [ ] Kinematic scaffold under ~400 lines and clearly marked for M2 replacement.
+
+### Function
+
+- [ ] Walkable, editable, savable single-player world with hills, caves, overhangs, and
+      strata, 1 km view distance, no visible seams.
+- [ ] Deposits generate, deplete, and persist, with no per-voxel storage.
+- [ ] UI widget layer passes §1.9; the three M1 screens are built entirely from it.
+- [ ] Crash-safe persistence per §1.6.
+
+### Operational
+
+- [ ] Every `SPEC.md` §15 budget met, or a written analysis per miss.
+- [ ] Nightly soak and fuzz green for **two weeks**.
+- [ ] Bevy version pinned and upgrade procedure documented.
+- [ ] Named deferrals recorded with owners and due milestones.
 
 ### Explicitly not required
 
-Voxels, rendering, Bevy, real physics, real networking, gameplay, any performance work
-beyond the stated budget. If any of these exist in the repo at exit, they were scope
-creep and should be reviewed for removal.
-
----
-
-## 2.1 Open deferrals
-
-Deliberate, time-boxed gaps in coverage. Each has an owner and a closing event, and
-each is printed by `cargo xtask lint-determinism` on every run so it cannot quietly
-become permanent. **A deferral is not an allow** — an allow has no owner and no expiry,
-so the project keeps believing it has coverage it lost. Nothing here may still be open
-at M0 exit.
-
-| # | Deferral | Owner | Closes when |
-|---|---|---|---|
-| D1 | `polytope-netsim` is excluded from the transitive dependency audit | Engine lead | PLAN.md G2 passes on all three platforms |
-| D2 | §1.8's 20%-regression gate on benchmarks is not wired | Infrastructure / CI owner | A nightly benchmark job compares against committed baselines |
-
-**D1 — netsim and the dependency audit.**
-
-The audit reports 83 platform-libm call sites in `polytope-netsim`'s dependency closure:
-`rand_distr` (65), `num-traits`, `rand`, and two in `tokio`'s scheduler metrics. All
-arrive through turmoil. `polytope-fixed`, `polytope-sim-core` and `polytope-testsim` are
-clean.
-
-The finding is real but the audit cannot settle it. Turmoil's own documentation claims
-only that a fixed seed makes a test deterministic; it never claims results are identical
-across platforms, and it uses `rand::rngs::SmallRng`, which rand documents as
-"non-portable … results may be platform-dependent". Concretely, `Topology::delay` is on
-the unconditional send path and always samples `Exp<f64>`, and `Exp1::sample` is a
-ziggurat rejection loop whose iteration count depends on a platform libm `exp()` — so
-the number of draws taken per message, and therefore turmoil's RNG stream position, can
-diverge between platforms.
-
-Containment is by construction rather than by suppression. `polytope-netsim` is in the
-**determinism-relevant** crate class: full source rules except the float ban, plus a
-denylist of the turmoil entry points that hand the fault schedule to turmoil's RNG
-(`set_message_latency_curve`, `set_fail_rate`, `min`/`max_message_latency`,
-`enable_random_order` and friends). Turmoil supplies the virtual clock and in-memory
-sockets and nothing else; fault schedules are generated from `polytope-rng`'s
-counter-based `SimRng` and applied as scripted events at declared ticks.
-
-**G2 is the proof, not the audit.** G2's acceptance already requires that the same seed
-reproduces the same fault pattern on all three platforms. That is strictly stronger
-evidence than a static dependency scan: if a transcendental were leaking into the fault
-pattern, G2 fails. When G2 is green on all three platforms, this deferral closes. If G2
-fails, the containment is insufficient and the answer is to replace turmoil, not to
-widen the deferral.
+Physics, creatures, crystals, inventory, authority, prefabs, combat, networking,
+multiplayer, global illumination, biome content, node-graph editors. If any exist in the
+repo at exit, review them for removal.
 
 ---
 
 ## 3. Sign-off
 
-M0 exit requires three signatures, and each is a distinct kind of review:
-
 | Role | Confirms |
 |---|---|
-| **Engine lead** | Exit criteria met; no known determinism gaps; the lint rule set is complete rather than merely passing |
-| **Infrastructure / CI owner** | The gate genuinely blocks; artifacts are retained; the nightly jobs run and alert |
-| **A developer who did not write M0** | Reproduced the cross-platform replay from a clean checkout on their own machine following only the README |
+| **Engine lead** | Exit criteria met; the voxel branch genuinely extends the M0 tree; no known determinism gaps |
+| **Infrastructure / CI owner** | All five gates block, retain artifacts, and alert |
+| **A developer who did not write M1** | Built from a clean checkout on their own machine, generated a world, edited it, saved on one platform, and loaded it on another with matching roots — following only the README |
+| **Presentation lead** | Meshing, LOD, UI, and client quality acceptable as a base for M2–M5 |
 
-That third signature matters more than it looks. A determinism guarantee that only
-reproduces on the author's setup is not a guarantee, and this is the cheapest possible
-time to discover that.
+## 4. If M1 slips
 
-## 4. If M0 slips
+**Worldgen diverges across platforms.** Almost certainly a noise path using an operation
+outside the M0-proven `f64` set, or a quantization tie. This is exactly what the gate is
+for. Do not add a tolerance; do not fall back to a third-party crate that "seems
+deterministic." Find the operation.
 
-Two failure modes worth naming in advance, so they're recognized rather than
-rationalized:
+**Canonical form keeps breaking.** Likely too many representation transitions with
+subtly different canonicalization paths. Consolidate to one canonicalization function
+called from every write path, and make the property test harsher, not softer.
 
-**Cross-platform equality proves harder than estimated.** Most likely cause is a
-dependency doing something unexpected, or an aarch64/x86 difference in a path we
-assumed was exact. This is *good news arriving early* — it is exactly what M0 exists to
-find. Extend M0; do not proceed to M1 with a known divergence.
+**Meshing or LOD quality disappoints.** Presentation-only, so it cannot block
+determinism — but it can block the sign-off. Prefer shipping skirts and deferring to M10
+over sinking weeks into stitching now.
 
-**The `f64` variant diverges and the fixed-point one doesn't.** Expect this to be the
-harder of the two, and treat it as the most valuable result M0 can produce. It means the
-M2 Rapier audit is a bigger job than estimated, and knowing that in month four rather
-than month twenty is worth the whole milestone. Do not "solve" it by dropping the `f64`
-variant — that converts a known problem into an unknown one.
-
-**The lint is fighting the team.** If developers are routinely blocked by rules that
-feel wrong, the rules may be wrong. Change them deliberately, with a written rationale
-in `SPEC.md` §8. Do not accumulate `allow` attributes — that converts a hard guarantee
-into a soft convention, which is worse than having neither because it looks safe.
+**The UI widget layer runs long.** Expected; the spec says months. Descope *screens*, not
+*widgets*: M3's editors need the virtualized list, text input, and focus navigation, and
+those are the ones not to cut.

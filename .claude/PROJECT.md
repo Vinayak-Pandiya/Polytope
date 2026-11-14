@@ -5,11 +5,9 @@
 Read it to understand where the project is going. Do **not** build anything described
 here that is not in the current milestone's `PLAN.md`.
 
-Its purpose is narrow and specific: several decisions that look obviously correct for
-the milestone in front of you are wrong for the project. A flat state hash is the right
-call for M0 in isolation and forces a rewrite at M8. A fast PRNG is the right call for
-M0 in isolation and forces every call site to change at M8. This document exists so
-those choices get made once.
+Its purpose is narrow: several decisions that look obviously correct for the milestone
+in front of you are wrong for the project. This document exists so those choices get
+made once.
 
 If something here seems to require work now, it doesn't. Raise it instead of building it.
 
@@ -20,203 +18,171 @@ If something here seems to require work now, it doesn't. Raise it instead of bui
 Polytope is a base engine for multiple MMO RPG titles. The full specification is
 `polytope-spec-v1.0.md`; this is the shape of it in one page.
 
-A voxel world, chunked at 1024 m, where biology, materials, magic and permission are all
+A voxel world, chunked at 1024 m, where biology, materials, magic and permission are
 editable data rather than hardcoded content. Players connect to *networks* rather than
 servers — maintained ones with enforced rules, private ones with community rules.
 
 Clients simulate; the server orders and samples. Every client runs the full simulation
-locally and submits a small commitment per window; the server verifies a sampled fraction
-and adjudicates challenges by bisecting to a single disputed tick. This is why
-determinism is load-bearing: not for anti-cheat, but because two clients disagreeing
-about a falling tree escalates to the arbiter, and re-simulation is exactly the cost the
-architecture exists to avoid.
+locally and submits a small commitment per window; the server verifies a sampled
+fraction and adjudicates challenges by bisecting to a single disputed tick. That is why
+determinism is load-bearing: two clients disagreeing about a falling tree escalates to
+the arbiter, and re-simulation is exactly the cost the architecture exists to avoid.
 
-Progression is authority, not numbers. Capabilities are grants in an IAM-style system,
-and races, jobs, titles, death states and miracles all fall out of it.
-
-The milestone arc:
-
-| M | What it establishes |
-|---|---|
-| **M0** | Determinism, provable in CI. **← current** |
-| M1 | Voxel world, meshing, chunk model, single-player, UI widget layer |
-| M2 | Physics: Rapier fork, determinism audit, chunk entities |
-| M3 | Genome pipeline in-engine; schema DSL; schema-driven editors |
-| M4 | Authority system; crystal substrate; inventory |
-| M5 | Spell IR and VM; artificer prefabs |
-| M6 | Combat, prediction, small-scale multiplayer — **the fun gate** |
-| M7 | Chunk sharding, boundary bands, transit, interest management |
-| M8 | Verification tiers, aggregation tree, VDF, circuit pipeline |
-| M9 | Three-tier ecosystem, full food web |
-| M10 | Renderer global illumination |
-| M11 | Sieges, cities, dungeons, governance |
-| M12 | Content, balance, launch |
-
-Roughly five years parallelized. **Vivarium** runs in parallel with M0, answering
-whether procedural creatures are viable at all.
-
----
-
-## 2. Forward constraints that bind current work
-
-These are the reason this document exists. Each is a decision you will make in M0 or
-Vivarium whose consequences land in a later milestone.
-
-### 2.1 There are two hashes, and confusing them costs a rewrite
-
-**State hashing** (replay comparison) and **randomness derivation** are different jobs
-with different requirements. Use one hash for both and M8 rewrites every RNG call site.
-
-| Use | Hash | Why |
+| M | What it establishes | Status |
 |---|---|---|
-| Per-tick state hash, replay comparison | **BLAKE3** | Fast, never enters a circuit |
-| Randomness that may need proving — loot, craft resolution, drop tables | **Poseidon over Goldilocks** | Plonky2's native hash; BLAKE3 in-circuit is brutally expensive |
-| Bulk simulation randomness — ecosystem wandering, cosmetic variation | Fast hash (splitmix64 etc.) | Never proven; verified by recomputation instead |
+| M0 | Determinism, provable in CI | **Complete** |
+| **M1** | Voxel world, worldgen, meshing, persistence, single-player client, UI widget layer | **← current** |
+| M2 | Physics: Rapier fork, determinism audit, chunk entities | |
+| M3 | Genome pipeline in-engine; schema DSL; schema-driven editors | |
+| M4 | Authority system; crystal substrate; inventory | |
+| M5 | Spell IR and VM; artificer prefabs | |
+| M6 | Combat, prediction, small-scale multiplayer — **the fun gate** | |
+| M7 | Chunk sharding, boundary bands, transit, interest management | |
+| M8 | Verification tiers, aggregation tree, VDF, circuit pipeline | |
+| M9 | Three-tier ecosystem, full food web | |
+| M10 | Renderer global illumination | |
+| M11 | Sieges, cities, dungeons, governance | |
+| M12 | Content, balance, launch | |
 
-**Design the PRNG API so the choice is explicit and auditable.** The `purpose` tag
-should carry a provability class, so a call site that may one day need a proof is
-visibly distinct from one that never will. Retrofitting that distinction across a
-codebase is far worse than declaring it now.
-
-### 2.2 State hashing must be tree-shaped, not a flat stream
-
-A flat BLAKE3 stream over all entities is the obvious M0 implementation and it works
-perfectly for replay comparison. It is also useless at M8, where commitments require
-proving *one entity's* inclusion without rehashing the world.
-
-**Build the hash as a tree from the start:** entity → leaf, chunk → subtree, world →
-root. Almost no extra work in M0, and it means the M0 state hash *becomes* the M8 state
-Merkle root rather than being replaced by it.
-
-At M0 there is one chunk and it is notional. Structure it anyway.
-
-### 2.3 Entity IDs end up inside circuits
-
-Entity IDs appear in Merkle commitments and circuit witnesses at M8. So ID assignment
-must be **deterministic and reproducible from the input log alone** — never derived from
-allocation order, memory address, wall clock, or a global counter that can drift.
-
-Generation counters must also be reproducible. If two replays of the same log produce a
-different generation on the same slot, the commitment differs and the replay gate fails
-for a reason that will take days to find.
-
-### 2.4 Prefer squared distances; avoid `sqrt` in provable paths
-
-Movement-bound verification at M8 compares distance against `v_max × Δt`. Comparing
-*squared* distances against `(v_max × Δt)²` gives the same answer with no square root,
-and square root is meaningfully expensive to arithmetize.
-
-Establish squared-magnitude comparison as the idiom in M0's APIs. It costs nothing now
-and keeps the M8 circuit small.
-
-### 2.5 Physics is `f64`, and M0 must prove `f64` determinism too
-
-**This is the constraint most likely to be missed.**
-
-M0 as originally drafted proves fixed-point determinism. But per spec v1.0 §2, the
-*physics domain runs on strict IEEE `f64`* — fixed-point is only for values entering
-circuits. Rapier is forked at M2 with an `f64` feature.
-
-So if M0 only exercises fixed-point, cross-platform `f64` determinism goes untested until
-M2, which is precisely the late discovery M0 exists to prevent.
-
-**`polytope-testsim` must exist in two variants — fixed-point and strict-`f64` — and both
-must pass the three-platform bit-identical replay gate.** See the M0 kit amendment.
-
-The `f64` variant is also the rehearsal for the Rapier audit: it teaches the team what
-breaks float determinism in practice (dependency `mul_add`, libm, autovectorized
-reduction) on code they wrote, before they meet it in code they didn't.
-
-### 2.6 Tick rate and window structure are fixed downstream
-
-30 Hz sim tick is not an M0 convenience — netcode submission windows (2–5 s), VDF chain
-cadence, and rollback depth are all expressed in ticks. Do not make it configurable "for
-flexibility"; a configurable tick rate is a configurable protocol.
-
-### 2.7 `polytope-sim-core`'s entity storage is scaffolding; its conventions are not
-
-Bevy ECS is the M1 storage. M0's entity storage is a stand-in that will be replaced.
-
-**Do not over-invest in it.** Do not build a general-purpose ECS — it will be discarded
-and it will fight Bevy.
-
-But the *conventions* around it persist: sorted-ID iteration, canonical field ordering,
-tree-shaped hashing, the tick loop contract. Those carry into M1 unchanged. Invest in the
-conventions, not the container.
-
-### 2.8 Vivarium: gene values become `FxSmall`
-
-Vivarium uses floats, correctly. But at M3 the pipeline ports into the sim domain, where
-gene values are `FxSmall` — `i32` Q16.16, range ±32,768, resolution 1.5 × 10⁻⁵.
-
-**Keep gene ranges inside what Q16.16 can represent.** No gene needing more than about
-four decimal digits of precision, none spanning enormous dynamic range. A gene space that
-only works in `f32` is a gene space that has to be redesigned at M3, invalidating the
-prototype's result.
-
-### 2.9 Vivarium: keep the volume stage a sampled scalar field
-
-M3 reuses the engine's Surface Nets implementation for isosurface extraction. Vivarium
-may use any extraction crate it likes, but the *volume representation* it feeds should be
-a sampled scalar field that Surface Nets can consume — not a mesh-space blend or anything
-exotic. Otherwise the M3 port is a rewrite of the stage most likely to have been tuned by
-taste.
-
-### 2.10 Vivarium: canonical genome serialization
-
-M3 content-addresses generated meshes by `hash(genome, LOD)`. That requires genome
-serialization to be canonical — stable key ordering, no float formatting ambiguity, no
-map iteration order.
-
-Cheap to establish now, tedious to retrofit, and it makes Vivarium's own reproducibility
-guarantees stronger in the meantime.
+**Vivarium** runs in parallel, answering whether procedural creatures are viable. Its
+result gates M3.
 
 ---
 
-## 3. Decisions that look right locally and are wrong globally
+## 2. What M0 established — now load-bearing
 
-A checklist for the moment you're about to do something sensible.
+These are no longer forward constraints; they are the foundation. Everything in M1
+builds on them unchanged.
+
+| Established | Consequence for later work |
+|---|---|
+| Sim crates are `no_std` (+alloc) | `f64::sin`, `HashMap`, `Instant::now`, `mul_add`, `rayon` are compile errors in sim code, not lint findings |
+| Crate split: `fixed` / `field` / `rng` | `polytope-fixed` and `polytope-field` have **empty** dependency sets |
+| Two derivation paths in `polytope-rng` | Purpose tag carries a provability class: **Provable** → Poseidon over Goldilocks, **Bulk** → splitmix64 |
+| Tree-shaped state hash | entity → leaf, chunk → subtree, world → root; the M8 Merkle root *is* this tree |
+| Strict-`f64` determinism proven | Physics and worldgen may use `f64` within the documented permitted-operation set |
+| Provable rolls are power-of-two or fixed-width multiply-shift | Rejection sampling cannot be arithmetized |
+| Declared `i64` ↔ field encoding | Never an implicit `as u64` |
+| `Cargo.lock` committed, `--locked`, `target-cpu` pinned, `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` asserted unset | The baseline cannot be quietly unpinned |
+| Turmoil wrapped, fault schedules from `polytope-rng` | Turmoil provides clock and sockets, never randomness |
+| Four crate classes: sim / determinism-relevant / boundary / presentation | Every crate declares its class; the lint enforces it |
+
+---
+
+## 3. Forward constraints that bind M1
+
+Decisions you will make in M1 whose consequences land later. Each is written into M1's
+`SPEC.md`; this is why.
+
+### 3.1 Sim state does not live in Bevy's ECS — *amends the earlier §2.7*
+
+An earlier version of this document said Bevy ECS would be M1's storage. That was wrong.
+Bevy queries iterate in storage order, its scheduler runs systems in parallel, it
+requires `std`, and it changes across releases. Every one of those breaks an M0
+invariant, and the last would make every Bevy upgrade a determinism audit for ten years.
+
+**The sim world lives in `polytope-sim-core`'s own storage. Bevy is the presentation
+host.** `polytope-bridge` is the single crossing point.
+
+### 3.2 Collision derives from the voxel field — for M2
+
+Rapier at M2 will build collision from voxel data. It must be the **sim-domain density
+field**, never the render mesh — the mesh is `f32`, LOD-dependent, and non-authoritative.
+This is why density is sim state in M1 and why no sim crate may depend on
+`polytope-mesh`.
+
+### 3.3 The mesher is resolution-agnostic — for M3 and M5
+
+The same Surface Nets code meshes creature scalar fields at M3 (Vivarium's volume stage,
+ported) and artificer prefabs at arbitrary resolution at M5. It must take a sampled
+scalar field and a voxel size, not a `Section`.
+
+### 3.4 Voxel state joins the M0 tree — for M7 and M8
+
+Section leaves and deposit leaves live in the chunk subtree. At M7 a chunk authority
+sequences edits against exactly this subtree; at M8 an inclusion path proves one
+section's content against a committed root. M1 must demonstrate the inclusion path.
+
+### 3.5 Worldgen is a function of the descriptor — for M7
+
+Chunks are hot-insertable (spec v1.0 §3). If worldgen were `f(coordinates)`, inserting a
+chunk would change the terrain of its neighbours. Worldgen is `f(descriptor,
+section_index)` with an immutable descriptor, and the descriptor reserves a
+blend-profile field so M7 can smooth seams around inserted chunks.
+
+### 3.6 Edits carry coordinates, and the sim enforces reach — for M7
+
+At M7 the chunk authority validates every edit. It can only do that if edits arrive as
+integer coordinates and the validation logic already lives in the sim. M1's client may
+filter out-of-reach targets for UX, but the sim must reject them independently.
+
+### 3.7 Mesh and lighting schedules stay separate — for M10
+
+M1's lighting is flat, but the mesh-dirty and light-dirty paths must already be
+independent. M10's probe grid plugs into the light path; if M1 merges them, M10 has to
+untangle them first.
+
+### 3.8 Deposits are per-deposit, computed, never per-voxel — for M4 and M9
+
+M4 attaches crystal yields to deposit depletion; M9's ecosystem and economy tuning read
+deposit geography. A per-voxel deposit field would be the per-instance memory blowup
+the spec forbids.
+
+### 3.9 Canonical encoding, never derived serialization — for M7 and M8
+
+Anything hashed or persisted as sim state is hand-encoded and versioned. At M7 these
+bytes cross the network between authorities; at M8 they are committed. A serde upgrade
+that changes byte layout would silently fork every world.
+
+### 3.10 Vivarium carries-over, unchanged
+
+Gene values will be `FxSmall` (Q16.16) at M3 — keep gene ranges representable. The
+volume stage must stay a sampled scalar field the resolution-agnostic mesher can consume.
+Genome serialization must be canonical for M3's content addressing.
+
+---
+
+## 4. Decisions that look right locally and are wrong globally
 
 | Tempting | Why not |
 |---|---|
-| One hash for everything | §2.1 — costs an M8 rewrite of every RNG call site |
-| Flat state hash stream | §2.2 — cannot produce inclusion proofs |
-| Fast RNG everywhere | §2.1 — provable rolls need a circuit-friendly hash |
-| Skip the `f64` test variant | §2.5 — defers the real determinism risk to M2 |
-| Configurable tick rate | §2.6 — the tick rate is protocol |
-| A really good ECS in M0 | §2.7 — discarded at M1, fights Bevy |
-| `sqrt` in distance comparisons | §2.4 — expensive to arithmetize |
-| Global entity counter | §2.3 — not reproducible from the log |
-| Fixed-point in Vivarium | Slows every iteration for zero benefit; it's a taste question |
-| Engine abstractions in Vivarium | It's throwaway; abstractions cost iterations |
-| Wide gene ranges in Vivarium | §2.8 — must survive the Q16.16 port |
+| Store the world in Bevy ECS | §3.1 — every Bevy upgrade becomes a determinism audit |
+| Use a popular noise crate | Worldgen is consensus; most crates use `f32`, SIMD reassociation, or `mul_add` |
+| Hash the section's bytes | Palette order depends on write history; hash canonical form |
+| Store generated sections | Inflates saves; breaks procedural-base + delta |
+| Worldgen from chunk coordinates | §3.5 — hot insertion changes neighbours' terrain |
+| Build collision from the render mesh | §3.2 — mesh is `f32` and LOD-dependent |
+| Put the camera ray in the input log | §3.6 — the input log is integer sim input |
+| Let the client enforce reach | §3.6 — the M7 authority needs sim-side validation |
+| serde for saves | §3.9 — derive output can change across versions |
+| Merge mesh and light dirty tracking | §3.7 — M10 has to untangle it |
+| Mesher that takes a `Section` | §3.3 — M3 and M5 need arbitrary fields and resolutions |
+| Grow the kinematic scaffold into physics | Replaced wholesale at M2 |
+| Call 32 m units "chunks" | "Chunk" is 1024 m; the 32 m unit is a section |
 
 ---
 
-## 4. Do not build these yet
+## 5. Do not build these yet
 
-Present in the specification, absent from current scope. If you are writing any of it,
-stop and ask.
+Physics · Rapier · creatures and genomes in-engine · crystals · inventory · the
+authority system · prefabs · the spell VM · combat · networking · multiplayer · chunk
+authorities · Plonky2 · circuits · VDF · ecosystem · global illumination · probes ·
+biome content · node-graph editors · the schema DSL.
 
-Voxels · meshing · rendering · Bevy integration · real physics · Rapier · real
-networking · WebRTC · Plonky2 · circuits · VDF · the authority system · crystals ·
-the spell VM · schema DSL · UI beyond Vivarium's debug sliders · gameplay of any kind.
-
-M0's exit criteria are in `VERIFICATION.md` and **nothing else counts as progress.** The
-milestone is deliberately small. Its value is that its guarantee is unconditional, and
-scope creep is the main way that value gets lost.
+M1's exit criteria are in its `VERIFICATION.md`. Nothing else counts as progress.
 
 ---
 
-## 5. Where to look things up
+## 6. Where to look things up
 
 | Question | Source |
 |---|---|
 | What is the engine, overall | `polytope-spec-v1.0.md` |
-| What am I building right now | milestone `SPEC.md` and `PLAN.md` |
-| How do I work in this repo | milestone `CLAUDE.md` |
-| When is it done | milestone `VERIFICATION.md` |
-| Why does a later milestone need X | `polytope-spec-v1.0.md`, then this document §2 |
+| What am I building right now | M1 `SPEC.md` and `PLAN.md` |
+| How do I work in this repo | M1 `CLAUDE.md`, plus M0 `CLAUDE.md` for sim crates |
+| When is it done | M1 `VERIFICATION.md` |
+| Why does a later milestone need X | `polytope-spec-v1.0.md`, then this document §3 |
+| What did M0 settle | This document §2 |
 
 When the spec and a milestone document disagree, the milestone document wins for current
 work and the disagreement is a bug — report it. The spec is the destination; the

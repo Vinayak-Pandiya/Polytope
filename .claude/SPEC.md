@@ -1,422 +1,491 @@
-# Polytope M0 — Foundation
+# Polytope M1 — Voxel World
 
-**Specification and problem statement.** Derived from engine spec v1.0 §2 and §22.
+**Specification and problem statement.** Derived from engine spec v1.0 §3–§5, §16–§18,
+and the M0 foundation as shipped.
 
 ---
 
 ## 1. Problem statement
 
-Polytope's networking, verification, and dispute-resolution design all rest on one
-assumption: **two clients given the same inputs compute the same outputs, bit for bit,
-on different hardware and operating systems.**
+M0 proved that Polytope can compute the same thing on every platform. M1 gives it
+something worth computing: a world.
 
-If that assumption fails, the consequences are not graceful degradation. They are:
+The world is the largest body of consensus state the engine will ever hold. Every
+voxel a player mines, every deposit they deplete, every section of generated terrain is
+state that two clients must agree on bit for bit, that a chunk authority will sequence
+at M7, and that a Merkle commitment will cover at M8. Collision at M2 derives from it.
+Prefabs at M5 are built from it. Creatures at M3 are meshed by the same extractor.
 
-- A falling tree lands differently on two clients, both submit valid proofs, and the
-  arbiter must re-simulate — which is exactly the cost the architecture exists to avoid.
-- Bisection fraud proofs cannot terminate, because re-running the disputed tick on the
-  arbiter's hardware produces a third answer.
-- Honest players are convicted of cheating because their CPU rounds differently.
+So M1 is not "make a voxel game." It is: **build a voxel world whose state is
+deterministic, canonically hashed, persistent, and replayable — and put a playable
+single-player client on top of it without letting the client contaminate the state.**
 
-Nondeterminism is also uniquely difficult to retrofit. It enters through hundreds of
-small paths — a hash map iteration here, a `sin` call there, a parallel reduction
-somewhere else — and each is invisible in isolation. By the time a desync is observed
-in a live world, the cause is buried under years of code and cannot be bisected.
+Three things make this hard, and they are the reasons this specification is long:
 
-**M0 exists to make determinism a CI-enforced property before there is any world to be
-nondeterministic about.** It builds the numeric primitives, the state-hashing
-convention, the replay harness, and the lint that together make violations impossible
-to merge.
+1. **Worldgen is consensus.** No client ever downloads terrain. Every client regenerates
+   it from the seed, so worldgen noise must be bit-identical across platforms. Most noise
+   crates do not guarantee this.
+2. **Compression is not canonical.** A palette-compressed section's byte layout depends
+   on the order voxels were written. Hash the bytes and two identical worlds disagree.
+3. **The presentation stack wants to own everything.** Bevy's ECS, scheduler, and
+   asset systems are the natural home for world state, and every one of them violates an
+   M0 invariant. The boundary has to be designed, not discovered.
 
 ## 2. Scope
 
-Nine crates and a CI configuration.
-
-| Crate | Contents | Dependencies |
-|---|---|---|
-| `polytope-fixed` | `Fx`, `FxSmall`, `FxAng`; CORDIC/polynomial transcendentals | none |
-| `polytope-field` | Goldilocks prime field; Poseidon permutation and sponge | none |
-| `polytope-rng` | `SimRng` — counter-based randomness, both derivation paths (§4.4) | `-fixed`, `-field` |
-| `polytope-f64` | Strict-IEEE `f64` transcendentals, fixed iteration counts (§4.5) | none |
-| `polytope-hash-derive` | `#[derive(CanonicalHash)]`: declared field order, checked at compile time | proc-macro |
-| `polytope-sim-core` | Fixed-rate tick loop, entity storage with stable IDs, canonical state hashing | `-fixed`, `-rng`, `-hash-derive`, BLAKE3 |
-| `polytope-netsim` | Turmoil-based deterministic network harness with fault injection | `-sim-core`, turmoil, tokio |
-| `polytope-testsim` | Toy bouncing-body simulation in **two variants — fixed-point and strict-`f64`** — used only as a subject for the harness | `-fixed`, `-sim-core` |
-| `polytope-benches` | Criterion benchmarks against §9 | tooling |
-| `xtask` | Determinism lint, cross-platform hash comparison | tooling |
-
-**Why `polytope-field` is not part of `polytope-fixed`.** Fixed-point arithmetic is
-scaled integers in two's complement. Goldilocks is modular arithmetic over the prime
-`p = 2^64 - 2^32 + 1`. Different domain, different invariants, no shared code — putting
-Poseidon in `polytope-fixed` would be a scope error that happens also to be a dependency
-violation. Split, the constraint gets stronger rather than weaker: both foundation
-crates depend on nothing, and BLAKE3 moves up to `polytope-sim-core`, the only crate
-that does state hashing.
-
-`polytope-field` is **transcribed from Plonky2, not derived** from the papers, and is
-pinned by golden vectors generated by Plonky2 itself. The generator,
-`crates/polytope-field-tests`, is a std crate *outside* the workspace with Plonky2 as a
-dev-dependency and its own pinned nightly toolchain; Plonky2 never enters the engine's
-build graph, lockfile, or CI.
+| Area | Deliverable |
+|---|---|
+| Voxel model | Sparse, palette-compressed, canonically hashed voxel storage in the sim domain |
+| Worldgen framework | Deterministic noise, density pipeline, chunk descriptors, deposits — hooks, not content |
+| Edits | Deterministic edit operations through the input log |
+| Meshing | Surface Nets extraction with LOD, in the presentation domain |
+| Persistence | Seed + delta log + snapshots; canonical encoding; save/load round trip |
+| Client | Single-player Bevy application hosting the sim on its own thread |
+| Player scaffolding | Kinematic controller and edit targeting — replaced by physics at M2 |
+| UI | Bevy UI widget-layer foundation |
+| Gates | Cross-platform worldgen and edit-replay determinism |
 
 ## 3. Non-goals
 
-Explicitly not in M0, and not to be added opportunistically:
+Physics and Rapier (M2) · creatures and genomes (M3) · crystals, inventory, authority
+(M4) · prefabs (M5) · combat, multiplayer, networking (M6+) · chunk authorities (M7) ·
+proofs, circuits (M8) · ecosystem (M9) · global illumination, probes, shadows beyond a
+single directional light (M10) · biome *content* · any gameplay loop beyond mine, place,
+walk, fly, save.
 
-Voxels · rendering · Bevy integration · real physics · real networking · gameplay ·
-schema · proofs · Plonky2 · SIMD optimization · performance work beyond meeting the
-stated budget.
+The kinematic player controller is scaffolding. It exists so the world can be walked
+and edited before M2. Do not grow it into a physics system.
 
-`polytope-testsim` is a test fixture, not a prototype of the physics engine. Each
-variant should stay under ~1000 lines and be boring.
+## 4. Vocabulary
 
-**Both variants are required.** Spec v1.0 §2 puts the physics domain on strict IEEE
-`f64`, with fixed-point reserved for values entering circuits. If M0 only exercises
-fixed-point, cross-platform `f64` determinism goes untested until the Rapier fork at M2 —
-which is exactly the late discovery M0 exists to prevent. The `f64` variant is also the
-rehearsal for that audit: it teaches the team what actually breaks float determinism, on
-code they wrote, before they meet it in code they didn't.
+"Chunk" already means the 1024 m shard (spec v1.0 §3). The meshing unit needs a
+different word, or every conversation from here to launch is ambiguous.
 
-## 4. Numeric specification
-
-### 4.1 Types
-
-| Type | Repr | Fractional bits | Range | Resolution |
-|---|---|---|---|---|
-| `Fx` | `i64` | 32 | ±2.147 × 10⁹ | 2.33 × 10⁻¹⁰ |
-| `FxSmall` | `i32` | 16 | ±32,768 | 1.53 × 10⁻⁵ |
-| `FxAng` | `i32` | full `i32` range = one turn | wraps | 2π / 2³² rad |
-
-`Fx` is world space. `FxSmall` is stats, ratios, normalized values, gene values.
-`FxAng` wraps for free on `wrapping_add`, so no modulo is ever needed for angles.
-
-### 4.2 Arithmetic policy
-
-- **Multiply:** `((a as i128 * b as i128) >> 32) as i64`, saturating on narrow.
-- **Divide:** `(((a as i128) << 32) / (b as i128)) as i64`, saturating on narrow.
-- **Divide by zero:** returns saturated `MAX` or `MIN` by sign of the numerator; zero
-  numerator returns zero. **Never panics.** A panic in a sim tick is a worse failure
-  than a saturated value, and both are deterministic.
-- **Overflow:** saturating by default. `checked_*` variants exist for call sites that
-  want to detect it. **Wrapping is forbidden** except on `FxAng`.
-- Saturation is deterministic and therefore safe. This is the reason it is the default.
-
-### 4.3 Transcendentals
-
-All in-repo. Fixed iteration counts — never convergence-threshold loops, which are
-input-dependent and therefore a divergence risk.
-
-| Function | Method | Iterations | Measured vs C3 table |
+| Term | Size | Voxels | Role |
 |---|---|---|---|
-| `sin`, `cos` | CORDIC rotation mode, then one first-order residual correction | 32 | 0 ULP |
-| `atan2` | CORDIC vectoring mode | 32 | ≤ 1 ULP of `FxAng` |
-| `sqrt` | Integer digit-by-digit, one iteration per result bit | **48** | 0 ULP (correctly rounded) |
-| `exp` | `x = k ln2 + r`, degree-20 Taylor by Horner in 128-bit fractions | degree 20 | 0 ULP |
-| `ln` | Bit-scan exponent, mantissa in `[1/√2, √2]`, `2 atanh(s)` series by Horner | 11 terms | 0 ULP |
+| **Voxel** | 1 m | 1 | Material + density |
+| **Section** | 32 m | 32³ = 32,768 | Storage, compression, meshing, hashing unit |
+| **Chunk** | 1024 m | 32³ sections | Shard, consistency domain, authority unit |
+| **Region** | Presentation-only | varies | LOD grouping for distant rendering |
 
-**`sqrt` runs 48 iterations, not the 32 originally specified.** The digit-by-digit method
-produces one result bit per iteration, and a correctly rounded Q32.32 root of a value up
-to `2^31` has 48 bits (16 integer, 32 fractional). 32 iterations would compute only the
-top 32. The property that matters — a count fixed at compile time, identical for every
-input — is unchanged.
+Use these words exactly. "Chunk" never means 32 m in code, docs, or commit messages.
 
-**`sin`/`cos` add a residual correction after the 32 iterations.** The unrotated angle
-left after 32 iterations can be as large as `atan(2^-31)`, which is about 2 ULP of `Fx`
-on its own — at the bound before any rounding. One step of `sin(a+r) ≈ sin a + r cos a`
-shrinks that to order `r²`. It is arithmetic on the result, not a 33rd iteration.
+## 5. World extent
 
-**`exp` needs 128-bit internal fractions.** `Fx`'s ULP is absolute, so a result near
-`2^31` held to `2^-32` is a relative precision of `2^-63`. The polynomial runs in U1.127
-using an exact `128 × 128 → high 128` multiply, and `ln 2` for the range reduction is
-carried at 96 bits.
+Chunks are **cubic: 1024 m × 1024 m × 1024 m**, 32 × 32 × 32 sections. Vertical range
+is **−512 m to +512 m** relative to the datum.
 
-Rounding is `floor(v · 2^32 + ½)` — nearest, ties toward +∞ — in every function and in
-the C3 tables. Out-of-domain inputs never panic: `sqrt` of a negative is 0, `ln` of zero
-or a negative is `Fx::MIN`, `exp` saturates to `Fx::MAX` above ~21.49 and rounds to 0
-below ~-22.18, and `atan2(0, 0)` is 0.
+A chunk is therefore 32,768 sections, but the overwhelming majority are uniform — solid
+rock or empty air — and store as a single palette entry (§6.2). A generated chunk's
+memory footprint is dominated by the few hundred sections that intersect the surface.
 
-The irrational constants (CORDIC arctangent table and gain, `π/2`, `ln 2`, `√2`) are
-generated offline by the same script as the tables, into `src/consts.rs`. The rational
-coefficients (`1/k!`, `1/(2k+1)`) are computed in `const` by integer division, since there
-is nothing to transcribe.
+Horizontal extent is set by the chunk adjacency graph (spec v1.0 §3), not by this
+milestone. Vertical adjacency is fixed: chunks do not stack. The −512 / +512 bound is
+the world.
 
-**Accuracy target:** ≤ 2 ULP of `Fx` against reference values computed offline at
-arbitrary precision. Reference tables are generated once, checked into the repo, and
-never regenerated on a developer machine.
+## 6. Voxel model
 
-`exp` and `ln` use polynomials rather than hyperbolic CORDIC deliberately —
-hyperbolic CORDIC needs repeated iterations for convergence, which complicates the
-fixed-count guarantee for no benefit.
+### 6.1 The voxel
 
-### 4.4 Randomness
-
-Counter-based, stateless, O(1) per call.
-
-```
-seed  = splitmix64(hash64(world_seed, tick, entity_id, purpose_tag))
-value = splitmix64(seed)
+```rust
+#[repr(C)]
+struct Voxel {
+    material: MaterialId, // u16, index into the world's material table
+    density:  u8,         // 0 = empty, 255 = solid; surface at 128
+}
 ```
 
-`purpose_tag` is a compile-time constant per call site, so two different rolls on the
-same entity in the same tick never collide. There is no RNG state, no stream, no
-`thread_rng`, and no advancement order to get wrong.
+**Density is sim state, not a rendering hint.** At M2, collision derives from the voxel
+field, and collision must be deterministic. If density lived only in the presentation
+domain, collision would have to derive from binary occupancy while rendering showed a
+smooth surface — and a player would stand on air or sink into a slope. One field feeds
+both.
 
-Gameplay randomness does not need cryptographic quality. Cryptographic randomness is a
-separate concern and does not belong in the sim domain.
+Material `0` is reserved for empty. A voxel with material `0` has density `0`; the
+validator enforces this.
 
-**Two derivation paths, chosen per call site.** Some rolls must be provable in-circuit at
-M8; most never will be. Plonky2's native hash is Poseidon over Goldilocks, and BLAKE3
-in-circuit is brutally expensive — so a single hash for both jobs forces a rewrite of
-every call site later.
+### 6.2 Section storage
 
-| Class | Hash | Used for |
-|---|---|---|
-| `Provable` | Poseidon over Goldilocks | Loot, craft resolution, drop tables |
-| `Bulk` | splitmix64 | Ecosystem wandering, cosmetic variation, anything verified by recomputation |
+- **Uniform section:** one voxel value, no index array. The common case by far.
+- **Paletted section:** palette of distinct voxel values plus a bit-packed index array,
+  bits per index = ⌈log₂(palette length)⌉, minimum 1.
+- **Dense fallback:** raw array when the palette would exceed 4,096 entries (it never
+  should in practice; the fallback exists so the code has no failure path).
 
-**The `purpose` tag carries the provability class**, so the choice is explicit at every
-call site and auditable by grep. Declaring this now is far cheaper than retrofitting the
-distinction across a codebase.
+Transitions between representations happen on write and are deterministic.
 
-Implemented in `polytope-rng` as `SimRng::roll(world_seed, tick, entity, purpose)`. A
-`Purpose` can only be made by `Purpose::provable(tag)` or `Purpose::bulk(tag)`, so
-`grep Purpose::provable` lists every roll an M8 circuit must reproduce. `SimRng` is an
-uninhabited type — there is no instance and therefore no state.
+### 6.3 Canonical form — the hashing rule
 
-Both derivations are **protocol**: changing either changes every recorded replay.
+Palette compression is not canonical. Two sections with identical voxels can have
+different palettes, in different orders, depending on write history. **Hashing encoded
+bytes would make identical worlds disagree.**
 
-- **Bulk.** `hash64(a, b, c, d) = sm(sm(sm(sm(a) ^ b) ^ c) ^ d)`, where `sm(x)` is the
-  first output of a SplitMix64 generator seeded with `x`. Then, literally as above,
-  `seed = sm(hash64(world_seed, tick, entity, tag))` and `value = sm(seed)`. Uniform over
-  `u64`. `sm` is pinned to SplitMix64's published reference outputs.
-- **Provable.** Each of `(world_seed, tick, entity, tag)` split into two 32-bit limbs,
-  low then high, in argument order: eight Goldilocks elements, each below `2^32 < p`, so
-  the encoding is injective and cheap to range-check in-circuit. `value` is the first
-  element of Plonky2's `PoseidonHash::hash_no_pad` over those eight. Uniform over
-  `[0, p)`; the missing top `2^32 - 1` values of `u64` are a `2^-32` bias no roll can
-  observe. Pinned by known answers computed by Plonky2 itself.
+Canonical form is defined as:
 
-`SimRng::roll_unit` returns the roll's top 32 bits as an `Fx` in `[0, 1)`.
+1. Palette entries ordered by **first occurrence in a fixed scan order** — x fastest,
+   then z, then y (matching the meshing traversal).
+2. Unused palette entries removed.
+3. Minimum bit width for the palette length.
+4. Uniform sections always encoded as uniform, never as a one-entry palette.
 
-### 4.5 Strict `f64` determinism
+A section is canonicalized **before hashing and before serialization**, never lazily on
+read. Canonicalization is cached with a dirty flag so an unchanged section is never
+re-canonicalized.
 
-The physics domain runs on `f64`. IEEE-754 specifies add, subtract, multiply, divide and
-square root exactly, and every conforming implementation rounds them identically — so
-`f64` is bit-deterministic across platforms *provided* nothing in the toolchain or
-dependency tree reassociates, contracts, or substitutes.
+### 6.4 Hashing — joining the M0 tree
 
-Rules for `f64` sim code, identical in spirit to the fixed-point rules:
+M0's state hash is a tree: entity → leaf, chunk → subtree, world → root. M1 extends
+the chunk subtree:
 
-- No `mul_add`. Rust does not contract FMA by default, so it enters only via explicit
-  calls or a dependency.
-- No `-C target-feature=+fma` on sim crates, and no autovectorized reduction over float
-  loops.
-- No platform libm transcendentals. `sqrt` is IEEE-exact and may use the intrinsic;
-  everything else comes from `polytope-fixed`'s tables or a fixed-iteration `f64`
-  equivalent.
-- Deterministic operation and iteration order, as everywhere else.
+```
+world root
+└── chunk subtree
+    ├── entity branch        (M0, unchanged)
+    ├── voxel branch
+    │   └── section leaves   hash(canonical section encoding), sparse Merkle over section index
+    └── deposit branch
+        └── deposit leaves   hash(deposit id, remaining counter)
+```
 
-`sqrt` is the one exception to the no-intrinsics rule, and it is exact by the standard
-rather than by convention.
+- Section index is a fixed 15-bit key (5 bits per axis), so the voxel branch is a
+  **sparse Merkle tree of fixed depth 15**. Absent sections hash as the canonical
+  *generated* value, not as a sentinel — see §6.5.
+- Section leaf hashes are BLAKE3 (state hashing, per PROJECT §2.1). Never Poseidon here.
+- Dirty sections recompute their leaf and the path to the root; untouched sections are
+  never rehashed.
 
-Implemented in `polytope-f64`, whose crate documentation carries the authoritative
-permitted-operation list: the four arithmetic operations, `sqrt`, comparison, negation,
-`to_bits`/`from_bits`, the classification predicates, `as` casts, and that crate's own
-functions. Everything else is forbidden and the lint enforces it — under the strict-`f64`
-policy it matches transcendental method names directly, since with floats legal it can no
-longer rule out `x.sin()` by the absence of a float to call it on.
+**An inclusion path for a single section must verify against the world root.** That is
+the M8 property, and M1 must demonstrate it for voxels as M0 did for entities.
 
-`sin`, `cos`, `atan2`, `exp` and `ln` are provided there, golden-tested against
-correctly-rounded `f64` references rather than against the Q32.32 tables — an Fx
-reference pins a result only to 2^-32, which a badly wrong `f64` implementation would
-pass. Out-of-domain input saturates: no function in that crate returns a NaN or an
-infinity, for any input, which matters because a NaN's payload bits are not specified and
-it spreads through every later operation.
+### 6.5 Generated vs. edited state
 
-### 4.6 Prefer squared magnitudes
+A section's content is `worldgen(descriptor, section_index)` until the first edit, after
+which it is stored. Two consequences:
 
-Movement-bound verification at M8 compares distance against `v_max × Δt`. Comparing
-*squared* distances against `(v_max × Δt)²` is equivalent and needs no square root, and
-square root is expensive to arithmetize in a circuit.
+- **An unedited section need not be stored or hashed individually.** Its leaf hash is a
+  pure function of the descriptor and index, so it can be derived. The sparse Merkle
+  tree treats "never edited" as "equal to its generated value," and the default hash at
+  each position is the generated section's hash.
+- **This is the procedural-base + delta design from spec v1.0 §3**, applied at section
+  granularity. A world that has been walked but never edited has an empty delta log.
 
-Establish squared-magnitude comparison as the idiom in M0's APIs. It costs nothing now
-and keeps the M8 circuit small.
+Computing default hashes for 32,768 sections per chunk up front is too slow. Default
+hashes are computed **on demand** and cached; M1's gates exercise this path.
 
-## 5. State hashing
+## 7. Worldgen framework
 
-The replay gate compares hashes, so the hash must be canonical or the gate is
-meaningless. It must also be **tree-shaped**, not a flat stream.
+### 7.1 Worldgen is consensus
 
-A flat hash over all entities is the obvious implementation and works perfectly for
-replay comparison. It is useless at M8, where commitments require proving *one entity's*
-inclusion without rehashing the world. Structuring it as a tree now costs almost nothing
-and means the M0 state hash *becomes* the M8 state Merkle root rather than being replaced
-by it. At M0 there is one chunk and it is notional; structure it anyway.
+Every client regenerates terrain from the seed. If two clients generate a different
+voxel at the same position, they disagree about collision, about what was mined, and
+about the chunk root. **Worldgen output is sim state and follows M0's rules without
+exception.**
 
-- Shape: entity → leaf, chunk → subtree, world → root.
-- Hash function: BLAKE3. **State hashing only** — never for randomness derivation, see
-  §4.4.
-- Entities are hashed in **ascending stable-ID order**, never storage order.
-- Each entity's components are hashed in a **fixed, declared field order**, defined by
-  a derive macro, not by struct layout.
-- All values are hashed as little-endian raw integers. No `Debug` formatting, no
-  floats, no serde.
-- The per-tick hash covers: tick number, entity count, and every entity's component
-  data. Nothing derived, nothing cached.
+Most Rust noise crates are unsuitable: they use `f32`, SIMD paths that reassociate, or
+`mul_add`. The engine implements its own noise.
 
-Implemented in `polytope-sim-core` (PLAN D2). The concrete shape, which is protocol:
+### 7.2 Noise
 
-- Every hash is prefixed with a tag byte naming the node kind — leaf, interior, chunk,
-  world, empty — so a leaf can never be read as an interior node or a root. Without it a
-  one-entity tree and that entity's own leaf would be the same 32 bytes, and at M8 these
-  are commitments an adversary chooses inputs to.
-- `leaf = H(0x00 ‖ entity_id_le ‖ fields in declared order)`.
-- `interior = H(0x01 ‖ left ‖ right)`. A level with an odd node count carries the last
-  node up **unchanged** rather than duplicating it; duplication is the classic Merkle
-  malleability bug, where two leaf sets share a root.
-- `chunk = H(0x02 ‖ chunk_index_le ‖ leaf_count_le ‖ subtree_root)`. The count is what
-  makes the carry-up rule unambiguous: a verifier that knows it knows the tree's shape.
-- `world = H(0x03 ‖ tick_le ‖ entity_count_le ‖ subtree_root over chunk roots)`.
+- **OpenSimplex2 (2D and 3D)**, implemented in-house in `polytope-worldgen`.
+- **Strict `f64`** per M0 SPEC §4.5. Simplex noise needs only add, subtract, multiply,
+  and table lookup — no transcendentals — so it sits entirely inside the proven-safe `f64`
+  operation set.
+- Gradient selection via `polytope-rng`'s **Bulk** path. Worldgen randomness is never
+  proven in-circuit; it is verified by recomputation.
+- Fractal composition (fBm, ridged, domain warp) with **fixed octave counts**, declared
+  per noise stack. No adaptive octaves.
+- Quantization to `u8` density and `MaterialId` happens at a single declared boundary
+  per stack, with round-half-to-even. Ties are rare and must still be exact.
 
-At M0 there is one chunk, index 0. An `InclusionProof` carries the sibling hashes plus
-the counts a verifier needs, and recomputes the root from one entity's component data
-without touching the rest of the world — the property M8 depends on, and the test that
-distinguishes a real tree from a flat stream behind a tree-shaped API.
+### 7.3 Periodic noise — the wrap-around consequence
 
-Field order is declared by `#[hash(n)]` attributes, not by struct layout, so moving a
-field in source changes nothing and changing its index changes the hash. The derive
-**fails the build** if any field lacks an index: an unhashed field would be invisible to
-the root, so the sensitivity requirement in `VERIFICATION.md` §1.3 becomes a property of
-the type rather than of someone's diligence. Indices are protocol numbers — assign once,
-never renumber, never reuse a retired one. Gaps are the correct outcome of deleting a
-field.
+Spec v1.0 §3 makes the world wrap: opposing edges neighbour each other. Ordinary noise
+is not periodic, so the terrain would tear at the wrap seam.
 
-## 6. Tick loop
+**Noise is sampled periodically in the horizontal axes, with period equal to the
+world's initial horizontal extent.** OpenSimplex2 on a torus via 4D embedding is the
+standard technique; a lattice-periodic variant is an acceptable alternative if faster.
+The vertical axis is not periodic.
 
-- Fixed 30 Hz. No variable timestep, no accumulator drift.
-- Systems run in a **declared static order**. No dynamic scheduling, no dependency
-  graph inference, in M0.
-- One input log entry per tick, even if empty. Missing entries are a replay error, not
-  a no-op. A short log that ran as empty ticks would agree with the full log on every
-  tick it did have, which is the most expensive possible way to fail.
-- Time *is* the tick number; nothing reads a clock and there is no accumulator.
-  `tick_to_nanos` converts exactly rather than multiplying a rounded 33,333,333 ns step,
-  which would drift about a millisecond per 30 million ticks — eleven days of simulation.
+### 7.4 Chunk descriptors
 
-## 7. Toolchain
+Chunks have stable IDs and mutable coordinates, and can be hot-inserted (spec v1.0 §3).
+Worldgen therefore cannot be a function of chunk coordinates alone — insertion would
+change the terrain of every chunk whose coordinate shifted.
 
-- `rust-toolchain.toml` pins an exact version. **Pinned, not floating.** Toolchain
-  upgrades are a deliberate, tested change.
-- No `-ffast-math` equivalent, no `-C target-feature=+fma` on sim crates.
-- **`-C target-cpu` is pinned per target** in `.cargo/config.toml` to a fixed floor —
-  `x86-64-v2` on both x86-64 targets, `apple-m1` on aarch64. Never `native`. The
-  requirement is that it is *fixed*, not that it is minimal: a runner with AVX-512 and a
-  developer machine without it autovectorize the same source differently.
-- **Rustflags do not merge — they replace.** Cargo picks exactly one source, in
-  precedence order: `CARGO_ENCODED_RUSTFLAGS`, then `RUSTFLAGS`, then
-  `[target.<triple>].rustflags`, then `[build].rustflags`. So either environment
-  variable silently unpins the baseline above, and a `[target.<triple>]` entry
-  discards `[build]` entirely. There is therefore **no `[build]` section**; every
-  target carries its own explicit entry.
-- `cargo xtask preflight` asserts all of the above on a developer machine, and CI runs
-  the same command. The environment variables are the likelier hazard locally than in
-  CI — one set in a shell profile diverges that developer's replay and presents as a
-  determinism bug rather than as a configuration problem.
-- `Cargo.lock` is committed and every CI invocation passes `--locked`. Dependency
-  versions are part of the guarantee.
-- Every replay artifact carries an **environment fingerprint** — compiler version and
-  commit, host triple, configured `target-cpu`, the target features rustc actually
-  resolved, rustflags overrides present in the environment, `Cargo.lock` hash, and CI
-  runner image. When the cross-platform comparison fails, the first question is which
-  variable differed; the fingerprint answers it by diff instead of by bisection.
-- CI matrix: `x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`,
-  `aarch64-apple-darwin`. Runner labels are pinned to specific image versions rather
-  than `*-latest`; GitHub-hosted runners cannot be pinned by digest, so the fingerprint's
-  recorded `ImageVersion` is what makes an image change visible.
-- Both `debug` and `release` profiles tested — checked-arithmetic behaviour differs.
+```rust
+struct ChunkDescriptor {
+    id:          ChunkId,
+    gen_origin:  [i64; 3],   // noise-space origin, fixed at chunk creation, never changes
+    gen_seed:    u64,
+    stack:       StackId,     // which worldgen stack generates this chunk
+    params:      StackParams, // title-defined biome parameters, opaque to the engine
+}
+```
 
-## 8. Determinism lint
+**Worldgen is `f(descriptor, section_index)`.** The descriptor is immutable once a chunk
+exists. Moving a chunk in the adjacency graph changes where it is, never what it is.
 
-### 8.1 Crate classes
+**Seam continuity** holds between chunks whose `gen_origin` values are contiguous in
+noise space — which is every chunk created with the initial world. A hot-inserted chunk
+breaks continuity with its neighbours; blending across that seam is **deferred to M7**
+as a named deferral, owned by the M7 lead. M1 must not preclude it: descriptors carry a
+reserved field for a blend profile.
 
-Rules apply per file, by the class of the crate (or subtree) it belongs to. Three
-classes, because two were not enough:
+### 7.5 The density pipeline
 
-| Class | Crates | Rules |
-|---|---|---|
-| **Sim** | `polytope-fixed`, `polytope-field`, `polytope-rng`, `polytope-sim-core`, `polytope-testsim` | All of them, including the float ban. Dependency-audited. |
-| **Strict `f64`** | `polytope-testsim/src/strict_f64` (§4.5, PLAN E1b) | All but the float ban; the libm rule tightens to method-name matching, since the absence of a float can no longer rule a call out. Dependency-audited. |
-| **Determinism-relevant** | `polytope-netsim` | Same rules as strict `f64`. May use `std` and floats — turmoil and tokio require both — but its transcripts must still be reproducible across all three platforms. |
-| **Presentation** | none yet | No rules. Must never appear in a sim crate's dependency graph. |
+The engine provides a pipeline, titles provide stages:
 
-`polytope-netsim` is neither a sim crate nor a presentation crate, and forcing it into
-either was the wrong answer: exempting it wholesale loses the rules that do apply, and
-calling it a sim crate means suppressing the consequences. The class is explicit
-instead.
+```
+descriptor → [stage 0: base density] → [stage 1..N: modifiers] → quantize → section
+```
 
-### 8.2 Rules
+A stage is a pure function `(world_pos, previous_density, params) → density`. The
+engine ships reference stages — heightfield, 3D caves, overhang warp, material strata —
+enough to exercise the pipeline and produce a walkable test world. **Biome content is
+title scope.** The engine's job is that any stage a title writes is deterministic by
+construction, which means stages live in sim crates and inherit the lint.
 
-`cargo xtask lint-determinism` fails the build on:
+### 7.6 Deposits
 
-| Rule | Detects |
+Per-deposit depletion (spec v1.0 §12, Q35). A deposit is a contiguous region of one ore
+material, placed by a deposit noise stage.
+
+- **Deposit identity is deterministic:** `DepositId = hash(chunk_id, deposit_ordinal)`
+  where the ordinal comes from a fixed scan order over deposit seeds within the chunk.
+- **Voxel → deposit membership is computed, not stored.** The deposit stage can answer
+  "which deposit, if any, contains this position" from the descriptor alone. No
+  per-voxel deposit field — that is exactly the per-instance memory blowup the spec
+  forbids.
+- **Remaining capacity is sim state**, in the deposit branch of the chunk tree (§6.4),
+  created lazily on first mine.
+- M1 decrements counters on mining. What mining *yields* (crystals) is M4.
+
+### 7.7 Generation cost
+
+Chunks and sections generate **lazily**, on demand, never whole-chunk up front. A
+section is generated when first needed for simulation, meshing, or hashing.
+
+## 8. Edits
+
+### 8.1 Edits are inputs
+
+A voxel edit enters the sim **only through the input log**, as a declared operation.
+Replay therefore covers edits automatically, and M0's replay gate extends to the world
+with no new mechanism.
+
+| Operation | Payload |
 |---|---|
-| No float types | `f32`, `f64` in signatures, fields, locals, literals |
-| No FMA | `mul_add` calls |
-| No libm | `f64::sin` and family, `libm` dependency edge |
-| No hash iteration | `.iter()`, `.keys()`, `.values()`, `for` over `HashMap`/`HashSet` |
-| No unordered reduction | `rayon::reduce`, `par_iter().sum()` and similar |
-| No wall clock | `Instant::now`, `SystemTime` |
-| No global RNG | `thread_rng`, `random()` |
-| Layering | any dependency edge from a sim crate to a presentation crate, and any internal edge not declared in §2 |
-| No nondeterministic API | library entry points that hand a schedule to the library's own RNG (the turmoil denylist; determinism-relevant crates) |
+| `SetVoxel` | position, voxel |
+| `Mine` | position — sim resolves material, density, and deposit |
+| `Place` | position, material |
+| `FillBox` | min, max, voxel — bounded by a declared maximum volume |
 
-**The hash rule bans the containers, not just iteration over them.** Detecting
-iteration needs type inference; guessing fails toward false negatives, which is the
-dangerous direction. A `HashMap` that is never iterated also buys nothing over a
-`BTreeMap` here. Deliberate tightening, recorded here per the paragraph below.
+### 8.2 Targeting is presentation; validation is sim
 
-Plus a transitive dependency audit for `mul_add` and libm usage in the normal-dependency
-closure. A dependency that calls `mul_add` internally breaks determinism just as
-thoroughly as we would.
+The client raycasts against the render mesh to decide *what the player is pointing at*.
+That raycast is presentation — `f32`, non-authoritative, fine.
 
-**The audit is symbol-level, not crate-level.** "Depends on `num-traits`" is not the
-hazard; "calls a platform transcendental" is — `num-traits` doing basic IEEE float
-arithmetic is exactly reproducible and fine. A crate-level denylist would keep producing
-findings a reader must dismiss, and false positives are the mechanism by which a gate
-eventually earns a blanket allow. Findings name the symbol and the call site.
+**The input carries the resolved voxel coordinate, not the ray.** The sim then validates:
+the position is within the 25 m interaction cap (spec v1.0 §3), the voxel exists and is
+editable, and the operation is permitted. A client that sends an out-of-reach coordinate
+gets a rejected op, deterministically — which is exactly the behaviour a chunk authority
+will need at M7.
 
-Bare `log` is excluded from the transcendental set: it collides with `log::Log::log` and
-flagged `tracing` for calls touching no float. `log2` and `log10` are unambiguous and
-stay.
+Never put camera rays or `f32` into the input log. The input log is sim input.
 
-Crates may be excluded from the audit only as a **named deferral** with an owner and a
-closing event, recorded in `VERIFICATION.md` §2.1 and printed by the lint on every run.
-Never as a silent exemption.
+### 8.3 Edit determinism
 
-**Allow attributes are not permitted to silence these.** If a rule is wrong, change the
-rule deliberately and document why.
+- Edits within a tick apply in input-log order.
+- `FillBox` iterates in the fixed scan order from §6.3.
+- An edit to an unedited section first materializes the generated section, then applies.
+- Rejected edits produce a deterministic rejection record in the tick's output, so
+  replay can confirm the same edits were rejected.
 
-## 9. Performance budget
+## 9. Meshing
 
-Not a performance milestone, but the numbers must not be absurd:
+### 9.1 Presentation domain
 
-- `Fx` multiply within 5× of `f64` multiply.
-- Transcendentals within 3× of libm equivalents.
-- `polytope-testsim` at 512 bodies sustains ≥ 1000 ticks/second single-threaded on the
-  reference machine.
+Meshing reads sim state and produces render geometry. It is `f32`, may use SIMD, may be
+parallel, and is **never authoritative**. A meshing bug is a visual bug, never a desync.
 
-If these are badly missed, the fixed-point approach needs review before M1 builds on it.
+**Collision never derives from the render mesh.** At M2 it derives from the voxel field
+in the sim domain. Write this into the mesher's docs so nobody takes the shortcut.
 
-**Measured (C6, `BENCHMARKS.md`).** `Fx` multiply is 3.7× `f64` — inside the budget, and
-the true scalar ratio is better still because the `f64` comparison loop autovectorizes and
-the `i128` one cannot. The transcendentals **miss** the 3× bound: `sin_cos` 7.1×, `ln`
-9.8×, `atan2` 12.9×, `exp` 19.8×, `sqrt` 51.9×. The toy-sim tick rate, measurable now
-that Phase E exists, is **met**: 2,479 ticks/second for E1 and 2,786 for E1b, both at
-512 bodies single-threaded.
+### 9.2 Surface Nets
 
-The written analysis is in `BENCHMARKS.md`; its conclusion is that the fixed-point
-approach does **not** need revising. The budget that governs the inner loop is met, the
-transcendental multiples cost a fraction of a percent of a 33 ms tick at 512 bodies, and
-§4.6's squared-magnitude idiom already keeps the worst case (`sqrt`) out of the hot path.
-`polytope-f64` measures 0.99–3.44× libm, so the `f64` physics domain pays almost nothing
-for refusing libm.
+- Naive Surface Nets over the density field, surface at 128.
+- **Dual Contouring is deferred.** Surface Nets is simpler and more robust; revisit only
+  if sharp features (placed blocks, masonry) look unacceptably soft in review.
+- Material assignment per vertex from the dominant material of the contributing cell.
+- A one-voxel border from neighbouring sections is read so section boundaries are
+  seamless at equal LOD.
+
+### 9.3 Resolution-agnostic by requirement
+
+The same extractor will mesh artificer prefabs at arbitrary resolution (M5) and creature
+scalar fields (M3, reusing Vivarium's volume stage). **The mesher takes a sampled scalar
+field and a voxel size, not a `Section`.** Section meshing is one caller of it.
+
+### 9.4 LOD
+
+The simulation bubble is 64 m; view distance is not. Distant terrain renders from
+coarser meshes.
+
+- LOD levels 0–5: voxel size 1, 2, 4, 8, 16, 32 m.
+- Coarse levels mesh a downsampled density field. Downsampling is presentation and need
+  not be deterministic.
+- **Seams between LOD levels** use skirts in M1. Transvoxel-style stitching is a known
+  better answer and a named deferral to M10.
+- Target view distance: 1 km at LOD 5 on the medium hardware tier.
+
+Distant terrain reflects player edits wherever the edited sections are loaded. In single
+player that is always; the multiplayer rule is M7's problem.
+
+### 9.5 Remesh schedule
+
+Spec v1.0 §5: mesh rebuild is synchronous on voxel change. In M1's architecture, "the
+same frame" means **the first presentation frame after the sim tick that applied the
+edit**. The client must not batch or defer section remeshing past that frame. Lighting
+has its own schedule (flat in M1, probes at M10) and must stay decoupled — keep the
+mesh-dirty and light-dirty paths separate even though the light path does nothing yet.
+
+## 10. Persistence
+
+### 10.1 Model
+
+World save = `seed + chunk descriptors + delta log + periodic snapshots`.
+
+- **Delta log:** append-only, per chunk, one record per applied edit, canonically encoded.
+- **Snapshot:** canonical encoding of every stored (edited) section and every deposit
+  counter in a chunk, plus the chunk root at that tick.
+- **Compaction:** a snapshot supersedes the log records before it; old records are
+  discarded after the snapshot is verified.
+
+Load = latest snapshot + replay of subsequent log records. **The loaded chunk root must
+equal the saved chunk root.** That is the persistence gate.
+
+### 10.2 Encoding
+
+Canonical and hand-specified. No serde-derived formats for anything hashed or persisted
+as sim state — derive output can change across crate versions. Little-endian integers,
+length-prefixed sequences, the canonical section form from §6.3. Every persisted
+record carries a format version.
+
+### 10.3 Storage engine
+
+A `ChunkStore` trait in `polytope-store`, with one M1 implementation over **`redb`**
+(pure Rust, embedded, ACID, no C++ toolchain). The store holds opaque canonical bytes; it
+never interprets sim state, so its internals do not affect determinism.
+
+The trait exists so server-side persistence at M7 can use a different backend without
+touching sim code.
+
+## 11. Client architecture
+
+### 11.1 The decision: sim state does not live in Bevy's ECS
+
+Bevy's ECS is tempting as the world store. It is ruled out for sim state because:
+
+| Bevy behaviour | M0 invariant violated |
+|---|---|
+| Query iteration in archetype/storage order | #7 — sorted-ID iteration |
+| Parallel system scheduling | #5 — ordered reduction |
+| Requires `std` | the `no_std` sim crates |
+| Changes across releases | every Bevy upgrade would become a determinism audit |
+
+So: **the sim world lives in `polytope-sim-core`'s own storage, and Bevy is the
+presentation host.** Bevy upgrades then never touch determinism, which alone justifies
+the split over a ten-year horizon.
+
+This amends PROJECT.md §2.7, which anticipated Bevy ECS as M1 storage.
+
+### 11.2 Threading
+
+```
+┌─ sim thread ──────────────────┐        ┌─ main thread (Bevy) ──────────────┐
+│ fixed 30 Hz                    │ input  │ input capture → InputCommand       │
+│ consume InputCommand per tick  │◄───────│ targeting raycast (f32)            │
+│ apply edits, advance world     │        │                                    │
+│ emit TickOutput:               │ output │ consume TickOutput                 │
+│   dirty section list           │───────►│   remesh dirty sections            │
+│   entity snapshot              │        │   interpolate entity transforms    │
+│   rejections, tick root        │        │ render, UI                         │
+└────────────────────────────────┘        └────────────────────────────────────┘
+```
+
+- **One bridge crate** (`polytope-bridge`) owns the channels and the sim thread. It is
+  the only crate depending on both sim and presentation crates, and the layering lint
+  names it as the single permitted crossing point.
+- Sim → presentation is one-way. Presentation never writes sim state except by
+  submitting `InputCommand`s.
+- Section data crosses the boundary as immutable shared snapshots (`Arc`) of canonical
+  sections, so meshing threads never block the sim.
+- Entity transforms interpolate between the last two tick snapshots; rendering runs at
+  any rate.
+
+### 11.3 Pinning Bevy
+
+Pin an exact Bevy version at M1 start. Upgrades are deliberate and — because of §11.1 —
+presentation-only. Record the chosen version in the repo README.
+
+## 12. Player scaffolding
+
+Walking and flying the world before physics exists.
+
+- **Kinematic controller in the sim domain**, strict `f64`, swept AABB against the voxel
+  density field. Gravity, step-up, fly mode. No rigid-body dynamics.
+- Player position is sim state and hashed.
+- Lives in `polytope-sim-core` behind a module clearly marked as **replaced at M2**.
+
+Strict `f64` rather than `Fx` because M2's physics is `f64`; the scaffold should live in
+the domain its replacement will.
+
+## 13. UI widget layer
+
+Spec v1.0 §17: Bevy UI only, and the widget layer is months of engine work, not weeks.
+M1 builds the foundation that M3's schema-driven editors stand on.
+
+| Widget | Requirement |
+|---|---|
+| Scroll container | Nested, wheel and drag, clipping, momentum optional |
+| Virtualized list and grid | Only visible rows instantiated; 10,000 items at 60 fps |
+| Text input | Single and multi-line, cursor, selection, clipboard, IME passthrough |
+| Rich text | Mixed styles within a run, inline icons |
+| Focus and navigation | Keyboard and gamepad traversal, visible focus |
+| Theming | Title-supplied style tokens; no hardcoded colours in engine widgets |
+
+M1 needs only enough in-game UI to exercise these: a debug overlay, a material picker
+(virtualized grid), a save/load menu (text input). **No node-graph editor yet** — that is
+M3 — but the widget API must not preclude one: widgets compose, and layout is data.
+
+## 14. Crates
+
+New in M1, with their class (M0 established sim / determinism-relevant / presentation):
+
+| Crate | Class | Contents |
+|---|---|---|
+| `polytope-voxel` | sim, `no_std` + alloc | Voxel, section storage, canonical form, section hashing, edit application |
+| `polytope-worldgen` | sim, `no_std` + alloc | Noise, density pipeline, descriptors, deposits, reference stages |
+| `polytope-store` | determinism-relevant, std | Canonical encoding, `ChunkStore` trait, redb backend |
+| `polytope-mesh` | presentation | Surface Nets, LOD, skirts |
+| `polytope-ui` | presentation | Widget layer |
+| `polytope-bridge` | boundary | Sim thread, channels, snapshots — the only sim/presentation crossing |
+| `polytope-client` | presentation | Bevy application |
+
+`polytope-sim-core` gains the chunk subtree extensions and the kinematic scaffold.
+
+## 15. Budgets
+
+| Metric | Target | Tier |
+|---|---|---|
+| Generate one surface-intersecting section | < 2 ms | single core, reference machine |
+| Mesh one section, LOD 0 | < 1 ms | single core |
+| Edit → visible remesh | First presentation frame after the applying tick | — |
+| Sim tick, player walking + 1 edit | < 5 ms | reference machine |
+| Rehash after single-voxel edit | < 0.2 ms | path to root only |
+| Memory, fully loaded bubble + LOD view | < 1.5 GB | medium tier |
+| Frame rate, 1 km view distance | ≥ 60 fps | medium tier |
+| Cold start to walkable | < 10 s | medium tier, SSD |
+
+Measured, not designed for. Badly missed budgets trigger review, not heroics.
