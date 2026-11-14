@@ -1,5 +1,6 @@
 //! Voxels, section storage, canonical form, section hashing and edit
-//! application -- `SPEC.md` section 6. Empty until phase B.
+//! application -- `SPEC.md` section 6. So far (B1): voxels and section working
+//! storage.
 //!
 //! # Class: sim
 //!
@@ -27,3 +28,15 @@ extern crate alloc;
 
 #[cfg(test)]
 extern crate std;
+
+mod section;
+mod voxel;
+
+#[cfg(test)]
+mod tests;
+
+pub use section::{
+    LocalPos, MAX_PALETTE_LEN, PositionOutOfRange, Representation, SECTION_EDGE, SECTION_VOLUME,
+    Section,
+};
+pub use voxel::{InvalidVoxel, MaterialId, Voxel};
