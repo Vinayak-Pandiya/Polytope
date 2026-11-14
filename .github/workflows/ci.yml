@@ -128,6 +128,9 @@ jobs:
         # on every run, pass or fail, so it cannot quietly become permanent.
         run: cargo run --locked --release --quiet --package xtask -- lint-determinism
 
+      - name: Vocabulary lint (PLAN.md A4)
+        run: cargo run --locked --release --quiet --package xtask -- lint-vocabulary
+
       # ---------------------------------------------------------------------
       # PLAN.md F1 -- the cross-platform gate artifact.
       #
