@@ -619,6 +619,7 @@ dependencies = [
  "polytope-rng",
  "polytope-sim-core",
  "polytope-testsim",
+ "polytope-worldgen",
 ]
 
 [[package]]

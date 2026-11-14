@@ -1,5 +1,13 @@
 //! Noise, the density pipeline, chunk descriptors and deposits -- `SPEC.md`
-//! section 7. Empty until phase C.
+//! section 7.
+//!
+//! # Where floats are legal
+//!
+//! Only under `src/noise`, which the lint holds to the strict-`f64` policy
+//! (`SPEC.md` section 7.2: noise is strict `f64`). Everything else in this
+//! crate stays under the float ban, so the quantization from noise to `u8`
+//! density and `MaterialId` (`SPEC.md` section 7.2) has to be a declared
+//! boundary rather than something a float can leak past.
 //!
 //! # Class: sim
 //!
@@ -23,3 +31,5 @@ extern crate alloc;
 
 #[cfg(test)]
 extern crate std;
+
+pub mod noise;
