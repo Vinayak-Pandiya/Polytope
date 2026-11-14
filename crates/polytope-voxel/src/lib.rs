@@ -1,6 +1,7 @@
 //! Voxels, section storage, canonical form, section hashing and edit
-//! application -- `SPEC.md` section 6. So far (B1, B2): voxels, section working
-//! storage and the canonical section encoding.
+//! application -- `SPEC.md` section 6. So far (B1-B3): voxels, section working
+//! storage, the canonical section encoding, and section hashing with the voxel
+//! branch of a chunk's subtree.
 //!
 //! # Class: sim
 //!
@@ -29,12 +30,17 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod branch;
 mod section;
 mod voxel;
 
 #[cfg(test)]
 mod tests;
 
+pub use branch::{
+    BRANCH_DEPTH, Hash, HashCounts, SECTION_COUNT, SectionIndex, SectionIndexOutOfRange,
+    VoxelBranch, branch_root_from_path, section_leaf_hash, verify,
+};
 pub use section::{
     CANONICAL_VERSION, DecodeError, LocalPos, MAX_PALETTE_LEN, PositionOutOfRange, Representation,
     SECTION_EDGE, SECTION_VOLUME, Section,

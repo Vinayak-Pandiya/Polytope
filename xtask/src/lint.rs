@@ -308,7 +308,7 @@ const DECLARED_INTERNAL_EDGES: &[(&str, &[&str])] = &[
 /// VERIFICATION.md exit criterion, enforced rather than reviewed: they are the
 /// base of everything, and a dependency added to either is a determinism risk
 /// the whole engine inherits forever. BLAKE3 belongs to state hashing, so it is
-/// allowed in sim-core and nowhere below it.
+/// allowed in sim-core and voxel (section hashing) and nowhere below them.
 const ALLOWED_EXTERNAL_DEPS: &[(&str, &[&str])] = &[
     ("polytope-fixed", &[]),
     ("polytope-f64", &[]),
@@ -317,8 +317,8 @@ const ALLOWED_EXTERNAL_DEPS: &[(&str, &[&str])] = &[
     ("polytope-hash-derive", &["syn", "quote", "proc-macro2"]),
     ("polytope-rng", &[]),
     ("polytope-sim-core", &["blake3"]),
-    // Empty until phase B brings section hashing, which will need blake3.
-    ("polytope-voxel", &[]),
+    // Section leaf and voxel-branch hashing (SPEC.md 6.4, PLAN B3).
+    ("polytope-voxel", &["blake3"]),
     // Worldgen is consensus: no third-party noise crate, ever (SPEC.md 7.1).
     ("polytope-worldgen", &[]),
     // The CLI front end and nothing else.

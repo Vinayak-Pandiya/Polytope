@@ -4653,6 +4653,9 @@ version = "0.0.0"
 [[package]]
 name = "polytope-voxel"
 version = "0.0.0"
+dependencies = [
+ "blake3",
+]
 
 [[package]]
 name = "polytope-worldgen"
