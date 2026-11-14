@@ -10,6 +10,10 @@ publish.workspace = true
 polytope-fixed.workspace = true
 polytope-rng.workspace = true
 polytope-hash-derive.workspace = true
+# M1 (SPEC.md 6.4, 12, 14): the chunk subtree gains a voxel branch, and the
+# kinematic scaffold sweeps against the voxel density field, both here. So
+# sim-core sits above voxel, never the reverse.
+polytope-voxel.workspace = true
 blake3.workspace = true
 
 [dev-dependencies]

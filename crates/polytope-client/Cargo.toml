@@ -1,0 +1,16 @@
+[package]
+name = "polytope-client"
+description = "The single-player Bevy client."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Presentation, and a guest: the world is the product. No sim crate appears
+# here, directly or behind any crate other than the bridge -- the layering lint
+# enforces that. Bevy arrives with the pin in PLAN.md A3.
+[dependencies]
+polytope-bridge.workspace = true
+# Remeshes dirty sections on the presentation side (SPEC.md 11.2).
+polytope-mesh.workspace = true
+polytope-ui.workspace = true

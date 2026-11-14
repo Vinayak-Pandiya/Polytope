@@ -6,7 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Tooling, not simulation: the lint does not apply (see NOT_LINTED in
+# Tooling, not simulation: the lint does not apply (see Class::Tooling in
 # xtask/src/lint.rs). It must not, because the budget is stated *relative to*
 # `f64` multiply and to libm, so measuring it requires calling exactly what the
 # sim domain forbids. Nothing here ships, and nothing in the workspace depends

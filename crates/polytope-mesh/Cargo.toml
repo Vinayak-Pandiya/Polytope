@@ -1,0 +1,13 @@
+[package]
+name = "polytope-mesh"
+description = "Surface Nets extraction, LOD and skirts over sampled scalar fields."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Presentation. No sim dependency, and not merely by convention: the mesher
+# takes a sampled scalar field and a voxel size, not a `Section` (SPEC.md 9.3),
+# so it has no reason to know the voxel crate exists. Turning sections into
+# fields is the bridge's job.
+[dependencies]

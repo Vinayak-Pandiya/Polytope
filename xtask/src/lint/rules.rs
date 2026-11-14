@@ -10,7 +10,8 @@
 //!
 //! # There is no suppression mechanism
 //!
-//! This visitor never reads attributes. `#[allow(...)]`, `#[expect(...)]` and
+//! The only attributes this visitor reads are `derive` and `cfg_attr`, and only
+//! to find serde derives in them. `#[allow(...)]`, `#[expect(...)]` and
 //! `#[cfg(...)]` are all invisible to it, so an `allow` cannot silence a finding
 //! and code excluded by `cfg` is still scanned. That is the point:
 //! `VERIFICATION.md` requires that no attribute anywhere in the workspace
@@ -34,10 +35,11 @@ pub enum Rule {
     WallClock,
     GlobalRng,
     NondeterministicApi,
+    SerdeDerive,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 8] = [
+    pub const ALL: [Rule; 9] = [
         Rule::Float,
         Rule::Fma,
         Rule::Libm,
@@ -46,6 +48,7 @@ impl Rule {
         Rule::WallClock,
         Rule::GlobalRng,
         Rule::NondeterministicApi,
+        Rule::SerdeDerive,
     ];
 
     /// Also the fixture directory name under `xtask/fixtures/`.
@@ -59,6 +62,7 @@ impl Rule {
             Rule::WallClock => "no-wall-clock",
             Rule::GlobalRng => "no-global-rng",
             Rule::NondeterministicApi => "no-nondeterministic-api",
+            Rule::SerdeDerive => "no-serde-derive",
         }
     }
 
@@ -97,6 +101,11 @@ impl Rule {
                 "this entry point hands the fault schedule to the library's own float \
                  RNG; schedules are generated from polytope-rng and applied as \
                  scripted events at declared ticks (see FORBIDDEN_APIS)"
+            }
+            Rule::SerdeDerive => {
+                "derived serde encodes the working form and changes when a field does; \
+                 hashed and persisted sim state is hand-encoded in canonical form with a \
+                 format version (CLAUDE.md invariant 16)"
             }
         }
     }
@@ -342,6 +351,32 @@ impl Scan<'_> {
 }
 
 impl<'ast> Visit<'ast> for Scan<'_> {
+    /// `derive(Serialize)`, `derive(serde::Deserialize)`, and either inside a
+    /// `cfg_attr` at any depth: any `Serialize`/`Deserialize` ident in the
+    /// attribute's tokens.
+    fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
+        fn walk(scan: &mut Scan<'_>, tokens: proc_macro2::TokenStream) {
+            for tree in tokens {
+                match tree {
+                    proc_macro2::TokenTree::Ident(ident)
+                        if ident == "Serialize" || ident == "Deserialize" =>
+                    {
+                        scan.flag(Rule::SerdeDerive, ident.span(), format!("derive({ident})"));
+                    }
+                    proc_macro2::TokenTree::Group(group) => walk(scan, group.stream()),
+                    _ => {}
+                }
+            }
+        }
+        let path = node.path();
+        if let syn::Meta::List(list) = &node.meta
+            && (path.is_ident("derive") || path.is_ident("cfg_attr"))
+        {
+            walk(self, list.tokens.clone());
+        }
+        visit::visit_attribute(self, node);
+    }
+
     fn visit_path(&mut self, node: &'ast syn::Path) {
         let segments: Vec<String> = node
             .segments

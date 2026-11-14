@@ -1,0 +1,14 @@
+[package]
+name = "polytope-store"
+description = "Canonical encoding of world state, the ChunkStore trait and its redb backend."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Determinism-relevant, not sim: it may use std, but the bytes it writes are
+# hashed and replayed, so they must be identical on every platform. redb
+# arrives in phase D.
+[dependencies]
+# Persists the canonical section form (SPEC.md 6.3, 10.2).
+polytope-voxel.workspace = true

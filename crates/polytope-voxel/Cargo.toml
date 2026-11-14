@@ -1,0 +1,15 @@
+[package]
+name = "polytope-voxel"
+description = "Voxels, section storage, canonical section form, section hashing and edit application."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# A sim crate, and the bottom of the M1 world: worldgen, sim-core, store and the
+# bridge all sit above it. It depends on no workspace crate, so nothing it does
+# can be shaped by anything above it.
+#
+# BLAKE3 for section leaf hashes (SPEC.md 6.4) arrives with that code in phase
+# B, through ALLOWED_EXTERNAL_DEPS in xtask/src/lint.rs, not before.
+[dependencies]

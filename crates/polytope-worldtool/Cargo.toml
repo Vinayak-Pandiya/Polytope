@@ -1,0 +1,17 @@
+[package]
+name = "polytope-worldtool"
+description = "World inspection and verification CLI: gen, replay, sections."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Classed as sim, the same way polytope-testsim is: a std binary whose output
+# (chunk roots, per-tick world roots) is what the worldgen and edit-replay
+# gates compare, so it gets every source rule and the dependency audit. Being
+# sim also means it can never reach a presentation crate.
+[dependencies]
+polytope-sim-core.workspace = true
+polytope-voxel.workspace = true
+polytope-worldgen.workspace = true
+polytope-store.workspace = true

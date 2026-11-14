@@ -1,0 +1,20 @@
+[package]
+name = "polytope-bridge"
+description = "The sim thread, its channels and section snapshots: the sole sim/presentation crossing."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# The boundary. This is the only crate permitted to depend on both a sim crate
+# and a presentation crate, and the layering lint names it as such
+# (SPEC.md 11.2). Everything on the presentation side reaches the sim through
+# here; nothing in the sim domain may depend on it.
+[dependencies]
+# Runs the tick loop on the sim thread.
+polytope-sim-core.workspace = true
+# Section snapshots cross the boundary as canonical sections (SPEC.md 11.2).
+polytope-voxel.workspace = true
+# The mesher takes a sampled field, not a section (SPEC.md 9.3), so turning one
+# into the other needs both sides -- which is this crate's whole job.
+polytope-mesh.workspace = true

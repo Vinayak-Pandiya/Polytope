@@ -1,0 +1,19 @@
+[package]
+name = "polytope-worldgen"
+description = "In-house noise, the density pipeline, chunk descriptors and deposits."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# A sim crate. Worldgen is consensus (SPEC.md 7.1), so no third-party noise
+# crate may ever appear here, and the lint holds this crate's external
+# dependency set at exactly empty.
+[dependencies]
+# Worldgen's output is sections of voxels.
+polytope-voxel.workspace = true
+# Gradient selection through the Bulk derivation path (SPEC.md 7.2). Direct
+# rather than through sim-core's re-export, because sim-core sits above voxel
+# and may come to sit above worldgen too; reaching down through it would be a
+# cycle waiting to happen.
+polytope-rng.workspace = true

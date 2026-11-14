@@ -622,6 +622,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "polytope-bridge"
+version = "0.0.0"
+dependencies = [
+ "polytope-mesh",
+ "polytope-sim-core",
+ "polytope-voxel",
+]
+
+[[package]]
+name = "polytope-client"
+version = "0.0.0"
+dependencies = [
+ "polytope-bridge",
+ "polytope-mesh",
+ "polytope-ui",
+]
+
+[[package]]
 name = "polytope-f64"
 version = "0.0.0"
 
@@ -645,6 +663,10 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "polytope-mesh"
+version = "0.0.0"
 
 [[package]]
 name = "polytope-netsim"
@@ -673,7 +695,15 @@ dependencies = [
  "polytope-fixed",
  "polytope-hash-derive",
  "polytope-rng",
+ "polytope-voxel",
  "proptest",
+]
+
+[[package]]
+name = "polytope-store"
+version = "0.0.0"
+dependencies = [
+ "polytope-voxel",
 ]
 
 [[package]]
@@ -684,6 +714,32 @@ dependencies = [
  "clap",
  "polytope-fixed",
  "polytope-sim-core",
+]
+
+[[package]]
+name = "polytope-ui"
+version = "0.0.0"
+
+[[package]]
+name = "polytope-voxel"
+version = "0.0.0"
+
+[[package]]
+name = "polytope-worldgen"
+version = "0.0.0"
+dependencies = [
+ "polytope-rng",
+ "polytope-voxel",
+]
+
+[[package]]
+name = "polytope-worldtool"
+version = "0.0.0"
+dependencies = [
+ "polytope-sim-core",
+ "polytope-store",
+ "polytope-voxel",
+ "polytope-worldgen",
 ]
 
 [[package]]

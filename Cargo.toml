@@ -10,6 +10,14 @@ members = [
     "crates/polytope-sim-core",
     "crates/polytope-netsim",
     "crates/polytope-testsim",
+    "crates/polytope-voxel",
+    "crates/polytope-worldgen",
+    "crates/polytope-store",
+    "crates/polytope-mesh",
+    "crates/polytope-ui",
+    "crates/polytope-bridge",
+    "crates/polytope-client",
+    "crates/polytope-worldtool",
     "xtask",
 ]
 # The plonky2 oracle for polytope-field's golden vectors. Excluded so plonky2
@@ -31,6 +39,12 @@ polytope-hash-derive = { path = "crates/polytope-hash-derive" }
 polytope-rng = { path = "crates/polytope-rng" }
 polytope-sim-core = { path = "crates/polytope-sim-core" }
 polytope-testsim = { path = "crates/polytope-testsim" }
+polytope-voxel = { path = "crates/polytope-voxel" }
+polytope-worldgen = { path = "crates/polytope-worldgen" }
+polytope-store = { path = "crates/polytope-store" }
+polytope-mesh = { path = "crates/polytope-mesh" }
+polytope-ui = { path = "crates/polytope-ui" }
+polytope-bridge = { path = "crates/polytope-bridge" }
 
 # State hashing only (SPEC.md 5), used by polytope-sim-core and nothing below it.
 # `default-features = false` drops std so that sim-core stays `no_std`.

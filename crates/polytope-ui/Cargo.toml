@@ -1,0 +1,10 @@
+[package]
+name = "polytope-ui"
+description = "The widget layer: scrolling, virtualized lists, text input, focus and theming."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+# Presentation. Bevy UI arrives with the pin in PLAN.md A3.
+[dependencies]

@@ -22,6 +22,14 @@ shape is what it is).
 | `crates/polytope-sim-core` | Tick loop, entity storage, canonical tree hashing. `no_std` + `alloc`. |
 | `crates/polytope-netsim` | Turmoil-based deterministic network harness. |
 | `crates/polytope-testsim` | Toy simulation, fixed-point and strict-`f64` variants, used only as a subject for the harness. |
+| `crates/polytope-voxel` | M1: voxels, sections, canonical form, section hashing, edits. `no_std` + `alloc`. Skeleton. |
+| `crates/polytope-worldgen` | M1: in-house noise, density pipeline, descriptors, deposits. `no_std` + `alloc`. Skeleton. |
+| `crates/polytope-store` | M1: canonical encoding and the `ChunkStore` trait. Skeleton. |
+| `crates/polytope-mesh` | M1: Surface Nets, LOD, skirts over sampled fields. Skeleton. |
+| `crates/polytope-ui` | M1: widget layer. Skeleton. |
+| `crates/polytope-bridge` | M1: sim thread, channels, snapshots — the only sim/presentation crossing. Skeleton. |
+| `crates/polytope-client` | M1: single-player Bevy client. Skeleton. |
+| `crates/polytope-worldtool` | M1: `gen` / `replay` / `sections` CLI. Skeleton; exits 1 until its subcommands land. |
 | `xtask` | Determinism lint, cross-platform hash comparison, build-environment tooling. |
 
 ## First thing to run on a new machine
@@ -65,15 +73,19 @@ that always passes is not.
 
 ## Crate classes
 
-The lint applies rules per file, by class:
+Every workspace crate has exactly one class, declared in `CRATE_CLASSES` in
+`xtask/src/lint.rs`; an unclassified crate fails the lint. No sim crate may reach a
+presentation crate or the bridge, and `polytope-bridge` is the only crate that may reach
+both sides. Source rules are then applied per file:
 
 | Class | Crates | Rules |
 |---|---|---|
-| Sim | `polytope-fixed`, `polytope-field`, `polytope-rng`, `polytope-hash-derive`, `polytope-sim-core`, `polytope-testsim` | All, including the float ban. Dependency-audited. |
-| Strict `f64` | `polytope-f64`, `polytope-testsim/src/strict_f64` | All but the float ban; the libm rule tightens to method names. Dependency-audited. |
-| Determinism-relevant | `polytope-netsim` | Same as strict `f64`. May use std and floats; transcripts must still reproduce across platforms. Audit deferred — see below. |
-| Presentation | none yet | None. May never appear in a sim crate's graph. |
-| Tooling | `xtask`, `polytope-benches` | None. The §9 budget is stated relative to `f64` and libm, so measuring it means calling both. |
+| Sim | `polytope-fixed`, `polytope-field`, `polytope-rng`, `polytope-hash-derive`, `polytope-sim-core`, `polytope-testsim`, `polytope-voxel`, `polytope-worldgen`, `polytope-worldtool` | All, including the float ban. Dependency-audited. |
+| Sim, strict `f64` | `polytope-f64`, `polytope-testsim/src/strict_f64` | All but the float ban; the libm rule tightens to method names. Dependency-audited. |
+| Determinism-relevant | `polytope-netsim`, `polytope-store` | May use std; output must still reproduce across platforms. netsim's audit is deferred — see below. |
+| Boundary | `polytope-bridge` | All, for now. The sole permitted sim↔presentation crossing. |
+| Presentation | `polytope-mesh`, `polytope-ui`, `polytope-client` | None. Never authoritative. |
+| Tooling | `xtask`, `polytope-benches` | None. The §9 budget is stated relative to `f64` and libm, so measuring it means calling both. Still may not cross sim↔presentation. |
 
 ### Open deferral: netsim and the dependency audit
 
