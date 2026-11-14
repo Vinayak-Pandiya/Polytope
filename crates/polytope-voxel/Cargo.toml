@@ -10,6 +10,8 @@ publish.workspace = true
 # bridge all sit above it. It depends on no workspace crate, so nothing it does
 # can be shaped by anything above it.
 #
-# BLAKE3 for section leaf hashes (SPEC.md 6.4) arrives with that code in phase
-# B, through ALLOWED_EXTERNAL_DEPS in xtask/src/lint.rs, not before.
+# BLAKE3 for section leaf and voxel-branch node hashes (SPEC.md 6.4, PLAN B3),
+# configured exactly as sim-core's (workspace entry, no default features). Its
+# one external dependency, fixed by ALLOWED_EXTERNAL_DEPS in xtask/src/lint.rs.
 [dependencies]
+blake3.workspace = true
