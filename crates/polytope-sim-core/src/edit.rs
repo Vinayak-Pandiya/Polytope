@@ -27,7 +27,9 @@
 //! A rejected command changes nothing, materializes nothing, and leaves a
 //! [`Rejection`] in [`World::rejections`]. Rejections are tick *output*
 //! (`SPEC.md` 8.3, 11.2), not state: they are not hashed, and a rejected edit
-//! leaves the world root exactly as it was.
+//! leaves the world root exactly as it was. So replay verification (the
+//! edit-replay gate, `PLAN.md` F6) compares the per-tick rejection stream as
+//! well as the per-tick roots; see [`Rejection`].
 //!
 //! # Reach
 //!
@@ -183,6 +185,12 @@ impl RejectReason {
 ///
 /// For a decode failure, `index` is the record that failed (0 for a bad
 /// header) and no command of that tick was applied.
+///
+/// Rejections are tick output, not hashed state: a rejected command leaves
+/// the world root exactly as it was, so the roots alone cannot tell "rejected
+/// as `OutOfReach`" from "rejected as `Occupied`", or a rejection from an
+/// accepted no-op. The edit-replay gate (`PLAN.md` F6) must therefore compare
+/// the per-tick rejection stream as well as the per-tick roots.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rejection {
     pub tick: u64,
@@ -200,6 +208,13 @@ pub struct Rejection {
 //   0x03 Place       actor u64, at i32 x3, material u16
 //   0x04 FillBox     actor u64, min i32 x3, max i32 x3, material u16, density u8
 // ```
+//
+// A header must be followed by at least one record: `0xC0, 0x01` alone is
+// `Malformed`, because "no commands" already has one encoding (the empty
+// input) and a second would let two distinct byte streams mean the same tick.
+// With that rule every accepted stream is the unique encoding of its
+// commands: `encode_commands(&decode_commands(b)?) == b` for every `b` that
+// decodes.
 //
 // Little-endian, fixed widths, coordinates x, y, z. 0xC0 is not one of
 // testsim's M0 event tags (0x01..=0x03), so an M1 input handed to the M0
@@ -271,6 +286,10 @@ pub fn encode_commands(commands: &[InputCommand]) -> TickInput {
 
 /// Reads a tick's commands back. Total: every byte sequence decodes or fails
 /// with a [`Rejection`]-ready `(index, reason)`, and nothing panics.
+///
+/// Canonical: a stream is accepted only if it is exactly what
+/// [`encode_commands`] produces for the decoded commands, so a header with no
+/// records is `(0, Malformed)` (see the wire-format notes above).
 pub fn decode_commands(input: &TickInput) -> Result<Vec<InputCommand>, (u32, RejectReason)> {
     let bytes = input.bytes();
     if bytes.is_empty() {
@@ -280,6 +299,10 @@ pub fn decode_commands(input: &TickInput) -> Result<Vec<InputCommand>, (u32, Rej
         [MAGIC, INPUT_VERSION, ..] => {}
         [MAGIC, _, ..] => return Err((0, RejectReason::UnsupportedVersion)),
         _ => return Err((0, RejectReason::Malformed)),
+    }
+    if bytes.len() == 2 {
+        // Header, no records: a second encoding of "no commands".
+        return Err((0, RejectReason::Malformed));
     }
     let mut r = Reader { bytes, at: 2 };
     let mut commands = Vec::new();

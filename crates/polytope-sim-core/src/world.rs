@@ -119,6 +119,10 @@ impl<C> World<C> {
 
     /// Commands rejected by the most recently stepped tick, in log order.
     /// Cleared when the next tick starts.
+    ///
+    /// Not part of the hashed state, so not covered by the tick's root: the
+    /// edit-replay gate (`PLAN.md` F6) must compare this stream per tick as
+    /// well as the roots (see [`Rejection`](crate::Rejection)).
     pub fn rejections(&self) -> &[Rejection] {
         &self.rejections
     }
