@@ -30,7 +30,9 @@
 //! This subtree is under the lint's strict-`f64` policy. Per the permitted list
 //! in `polytope-f64`'s crate docs (`SPEC.md` M0 section 4.5), it uses only:
 //!
-//! - `+`, `-`, `*` (no `/` outside `const` evaluation of the gradient tables);
+//! - `+`, `-`, `*` (this module divides only in `const` evaluation of the
+//!   gradient tables; `periodic` divides at run time for its in-cell offset,
+//!   which the M0 permitted list allows -- IEEE `/` is correctly rounded);
 //! - comparison (`<`, `>`);
 //! - `as` casts `f64 -> i64` and `i64 -> f64` ([`floor`]), which Rust defines
 //!   exactly (truncation toward zero, saturating; exact for `|n| < 2^53`).

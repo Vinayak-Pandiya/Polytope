@@ -149,6 +149,34 @@ fn golden_root_for_a_small_scenario() {
 // Coverage and sensitivity
 // ---------------------------------------------------------------------------
 
+/// Golden deposit branch: three counters inserted out of id order, derived
+/// here with raw BLAKE3 from the definition in `hash.rs` -- leaves in
+/// ascending id, paired left to right, the odd third carried up:
+///
+/// `L(id, n) = H(0x12 || id || n_le)`, ids `[2;32]`, `[5;32]`, `[9;32]` with
+/// 20, 50, 90 remaining; `inner = H(0x01 || H(0x01 || L2 || L5) || L9)`;
+/// `branch = H(0x13 || 3u32 || inner)`. Three leaves so that reversed order
+/// gives a different tree, not a mirrored pair.
+#[test]
+fn golden_deposit_branch_with_unsorted_inserts() {
+    let mut world = terrain_world();
+    set_deposit(&mut world, 9, 90);
+    set_deposit(&mut world, 2, 20);
+    set_deposit(&mut world, 5, 50);
+
+    let leaf = |id: u8, n: u32| blake(&[&[0x12], &[id; 32], &n.to_le_bytes()]);
+    let pair = blake(&[&[0x01], &leaf(2, 20), &leaf(5, 50)]);
+    let inner = blake(&[&[0x01], &pair, &leaf(9, 90)]);
+    let expected = blake(&[&[0x13], &3u32.to_le_bytes(), &inner]);
+
+    let root = world.terrain().unwrap().deposit_root();
+    assert_eq!(root, expected);
+    assert_eq!(hex(&root), GOLDEN_DEPOSIT_BRANCH);
+}
+
+const GOLDEN_DEPOSIT_BRANCH: &str =
+    "a9fc1f85cb99ec4d0a8b16cd1b9bf8225b37edd4b8b79ba63f113dad5aaea0ef";
+
 /// The root moves when an entity, a voxel or a deposit counter changes -- and
 /// not when an operation leaves the state as it was.
 #[test]
