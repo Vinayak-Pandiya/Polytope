@@ -131,6 +131,7 @@ pub enum ReplayError {
 /// The state root is taken by the caller *before* advancing, so that the root for
 /// tick `n` describes the state at the end of tick `n`.
 pub fn step<C: CanonicalHash>(world: &mut World<C>, schedule: Schedule<C>, input: &TickInput) {
+    world.clear_rejections();
     for system in schedule.systems() {
         system(world, input);
     }

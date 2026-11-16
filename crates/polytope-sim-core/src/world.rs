@@ -37,6 +37,7 @@ use alloc::vec::Vec;
 use polytope_fixed::Fx;
 use polytope_rng::{Purpose, SimRng};
 
+use crate::edit::Rejection;
 use crate::entity::{Allocator, EntityId};
 use crate::terrain::{SectionSource, Terrain};
 
@@ -79,6 +80,9 @@ pub struct World<C> {
     components: Vec<C>,
     /// The chunk's voxel and deposit branches; `None` for an M0-shape world.
     terrain: Option<Terrain>,
+    /// Commands rejected during the most recently stepped tick. Tick output,
+    /// not state: never hashed (see `edit.rs`).
+    rejections: Vec<Rejection>,
 }
 
 impl<C> World<C> {
@@ -92,6 +96,7 @@ impl<C> World<C> {
             ids: Vec::new(),
             components: Vec::new(),
             terrain: None,
+            rejections: Vec::new(),
         }
     }
 
@@ -110,6 +115,20 @@ impl<C> World<C> {
 
     pub fn terrain_mut(&mut self) -> Option<&mut Terrain> {
         self.terrain.as_mut()
+    }
+
+    /// Commands rejected by the most recently stepped tick, in log order.
+    /// Cleared when the next tick starts.
+    pub fn rejections(&self) -> &[Rejection] {
+        &self.rejections
+    }
+
+    pub(crate) fn reject(&mut self, rejection: Rejection) {
+        self.rejections.push(rejection);
+    }
+
+    pub(crate) fn clear_rejections(&mut self) {
+        self.rejections.clear();
     }
 
     pub fn seed(&self) -> u64 {

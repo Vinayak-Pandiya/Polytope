@@ -37,3 +37,7 @@ harness = false
 [[bench]]
 name = "noise"
 harness = false
+
+[[bench]]
+name = "edits"
+harness = false

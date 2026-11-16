@@ -26,7 +26,9 @@ use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use core::fmt;
 
-use polytope_voxel::{HashCounts, Section, SectionIndex, Voxel, VoxelBranch, section_leaf_hash};
+use polytope_voxel::{
+    HashCounts, LocalPos, Section, SectionIndex, Voxel, VoxelBranch, section_leaf_hash,
+};
 
 use crate::hash::{Hash, deposit_branch_root};
 
@@ -109,6 +111,18 @@ impl Terrain {
         self.voxels
             .get_mut()
             .section_mut(index, || source.generate(index))
+    }
+
+    /// The current voxel at `local` in section `index`, without materializing
+    /// it.
+    // ponytail: generates the whole section to read one voxel of an unedited
+    // one, and an accepted edit then generates it again in `section_mut`.
+    // Free for EmptySections; one cached generation if worldgen makes it hot.
+    pub fn voxel(&self, index: SectionIndex, local: LocalPos) -> Voxel {
+        match self.voxels.borrow().get(index) {
+            Some(section) => section.get(local),
+            None => self.source.generate(index).get(local),
+        }
     }
 
     /// Section `index`'s current canonical encoding: its materialized content
