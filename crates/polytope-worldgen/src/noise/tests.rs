@@ -153,8 +153,9 @@ fn range_is_bounded_and_centred() {
             (v2, &mut lo2, &mut hi2, &mut sum2),
             (v3, &mut lo3, &mut hi3, &mut sum3),
         ] {
+            // A few ulp past 1 is real (see `range_overshoots_by_ulps`).
             assert!(
-                (-1.0..=1.0).contains(&v),
+                (-1.0 - 1e-12..=1.0 + 1e-12).contains(&v),
                 "out of range: {v} at {x}, {y}, {z}"
             );
             if v < *lo {
@@ -237,6 +238,64 @@ fn candidate_vertices_are_all_vertices_in_range() {
         }
         let d3 = noise3_unrotated(SEED, r) - brute3;
         assert!(-1e-12 < d3 && d3 < 1e-12, "3D missed a vertex at {r:?}");
+    }
+}
+
+/// The normalisers are empirical and nearly tight: these two points, found by
+/// the C1 tester, land a few ulp past 1. Documented, not fixed -- changing the
+/// normalisers would change every output. C4's quantization clamps.
+#[test]
+fn range_overshoots_by_ulps() {
+    let v2 = noise2(7, 61.312_306_424_130_79, 977.292_529_065_132_8);
+    let v3 = noise3(
+        7,
+        1_215.755_334_255_095_2,
+        1_363.819_510_629_158_2,
+        835.255_334_267_822_6,
+    );
+    assert_eq!(v2, 1.000_000_000_000_000_7);
+    assert_eq!(v3, 1.000_000_000_000_000_4);
+}
+
+/// `floor` at the ties the golden grid only covers incidentally: exact
+/// integers map to themselves, `-0.0` to 0, and just below an integer steps
+/// down.
+#[test]
+fn floor_ties() {
+    use super::floor;
+    for n in [-3i64, -1, 0, 1, 2, 1 << 40, -(1 << 40)] {
+        assert_eq!(floor(n as f64), n);
+    }
+    assert_eq!(floor(-0.0), 0);
+    assert_eq!(floor(-0.5), -1);
+    assert_eq!(floor(0.999_999_999_999_999_9), 0);
+    assert_eq!(floor(-1.000_000_000_000_000_2), -2);
+    assert_eq!(floor(f64::NAN), 0);
+}
+
+/// The 2D diagonal tie `dy0 == dx0` takes the `(i + 1, j)` vertex (the
+/// `else` branch). Pinned bitwise against that branch recomputed by hand.
+#[test]
+fn diagonal_tie_2d() {
+    use super::{RSQUARED_2D, SKEW_2D, UNSKEW_2D, floor, grad2, pow4};
+    // x == y gives identical skewed coordinates, so dx0 == dy0 exactly.
+    for &t in &[0.0, 0.25, -0.75, 3.125, -100.375] {
+        let xs = t + SKEW_2D * (t + t);
+        let i = floor(xs);
+        let xi = xs - i as f64;
+        let d0 = xi + (xi + xi) * UNSKEW_2D;
+        let mut taken = 0.0;
+        let mut add = |i: i64, j: i64, dx: f64, dy: f64| {
+            let a = RSQUARED_2D - dx * dx - dy * dy;
+            if a > 0.0 {
+                taken += pow4(a) * grad2(SEED, i, j, dx, dy);
+            }
+        };
+        let far = 1.0 + 2.0 * UNSKEW_2D;
+        add(i, i, d0, d0);
+        add(i + 1, i + 1, d0 - far, d0 - far);
+        add(i + 1, i, d0 - (UNSKEW_2D + 1.0), d0 - UNSKEW_2D);
+        assert_eq!(noise2(SEED, t, t).to_bits(), taken.to_bits(), "tie at {t}");
     }
 }
 

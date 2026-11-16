@@ -54,11 +54,18 @@
 //!
 //! # Output range
 //!
-//! `[-1, 1]` with the reference normalisers; `range_is_bounded_and_centred` checks it over
-//! a large sample. The bound is empirical, as in the reference.
+//! `[-1, 1]` with the reference normalisers, **up to a few ulp of overshoot**:
+//! the normalisers are the reference's empirical ones and are nearly tight, so
+//! the extremes land just past 1 (`range_overshoots_by_ulps` pins two such
+//! points, `1 + 7 * 2^-53` and `1 + 4 * 2^-53`). The bound is empirical, as in
+//! the reference; `range_is_bounded_and_centred` checks `|v| <= 1 + 1e-12` over
+//! a large sample. The quantization boundary (C4) must clamp, not assume.
 
 use polytope_rng::{Purpose, SimRng};
 
+pub use periodic::{Period, PeriodError, periodic2, periodic3};
+
+mod periodic;
 #[cfg(test)]
 mod tests;
 
@@ -73,8 +80,11 @@ const GRAD_3D_A: Purpose = Purpose::bulk(0x4F53_3246_4733_4441); // "OS2FG3DA"
 const GRAD_3D_B: Purpose = Purpose::bulk(0x4F53_3246_4733_4442); // "OS2FG3DB"
 
 /// `(sqrt(3) - 1) / 2`: skews `R^2` onto the `A2*` lattice's integer grid.
+/// The reference's literal, not the correctly rounded closed form; the
+/// literals below are the definition.
 const SKEW_2D: f64 = 0.366_025_403_784_438_6;
-/// `-(3 - sqrt(3)) / 6`: the inverse skew, written as an addend.
+/// `-(3 - sqrt(3)) / 6`: the inverse skew, written as an addend. The
+/// reference's literal.
 const UNSKEW_2D: f64 = -0.211_324_865_405_187_13;
 /// `sqrt(3) / 3`, for the 3D `ImproveXZ` rotation.
 const ROOT3_OVER_3: f64 = 0.577_350_269_189_625_7;
@@ -89,7 +99,9 @@ const RSQUARED_3D: f64 = 0.6;
 const NORMALIZER_2D: f64 = 0.010_016_341_213_657_12;
 const NORMALIZER_3D: f64 = 0.079_698_376_689_353_31;
 
-/// sin/cos of 22.5 deg, 7.5 deg and 37.5 deg (correctly rounded to `f64`).
+/// sin/cos of 22.5 deg, 7.5 deg and 37.5 deg. These literals are the
+/// definition; they are within an ulp of the true values but not all
+/// correctly rounded (`S7` is 0.65 ulp off).
 const S22: f64 = 0.382_683_432_365_089_8;
 const C22: f64 = 0.923_879_532_511_286_7;
 const S7: f64 = 0.130_526_192_220_051_57;
@@ -99,8 +111,8 @@ const C37: f64 = 0.793_353_340_291_235_2;
 
 /// The reference's 24 unit gradients: 8 at 22.5 + 45k degrees, then 16 at the
 /// remaining multiples of 15 degrees offset by 7.5. Same order as published,
-/// with the reference's last-digit asymmetries replaced by correctly rounded
-/// values.
+/// with the reference's last-digit asymmetries replaced by the shared literals
+/// above, so symmetric entries are exactly symmetric.
 const GRADIENTS_2D: [[f64; 2]; 24] = normalize2([
     [S22, C22],
     [C22, S22],
@@ -256,7 +268,8 @@ fn pow4(a: f64) -> f64 {
     a2 * a2
 }
 
-/// 2D OpenSimplex2 (fast). Output in `[-1, 1]`; see the module docs for the
+/// 2D OpenSimplex2 (fast). Output in `[-1, 1]` up to a few ulp (clamp before
+/// quantizing); see the module docs for the
 /// input domain.
 pub fn noise2(seed: u64, x: f64, y: f64) -> f64 {
     // Skew onto the A2* lattice's integer grid.
@@ -302,7 +315,8 @@ pub fn noise2(seed: u64, x: f64, y: f64) -> f64 {
 }
 
 /// 3D OpenSimplex2 (fast), `ImproveXZ` orientation: `Y` is vertical, and
-/// horizontal `XZ` slices look best. Output in `[-1, 1]`; see the module docs
+/// horizontal `XZ` slices look best. Output in `[-1, 1]` up to a few ulp
+/// (clamp before quantizing); see the module docs
 /// for the input domain.
 pub fn noise3(seed: u64, x: f64, y: f64, z: f64) -> f64 {
     let xz = x + z;
@@ -337,7 +351,18 @@ fn lattice3(seed: u64, lattice: Purpose, p: [f64; 3]) -> f64 {
     // Cell origin and in-cell offset in [0, 1). Exact subtractions.
     let b = p.map(floor);
     let f = [0, 1, 2].map(|a| p[a] - b[a] as f64);
+    lattice3_cell(seed, lattice, b, f, [0; 3])
+}
 
+/// [`lattice3`] from an already split position: cell `b`, in-cell offset `f`
+/// in `[0, 1]` (1 is allowed and correct: the 8 corners still cover every
+/// vertex in range).
+///
+/// `period[a]` wraps axis `a`: a corner index equal to `period[a]` becomes 0.
+/// With `b[a]` in `0..period[a]` the corners are in `0..=period[a]`, so that is
+/// exactly the reduction mod `period[a]` ([`periodic3`]). A period of 0 is "no
+/// wrap": it maps index 0 to 0, which changes nothing.
+fn lattice3_cell(seed: u64, lattice: Purpose, b: [i64; 3], f: [f64; 3], period: [i64; 3]) -> f64 {
     let mut value = 0.0;
     // Fixed order: corner bits (x, y, z) = (c & 1, c & 2, c & 4).
     for corner in 0..8 {
@@ -345,7 +370,10 @@ fn lattice3(seed: u64, lattice: Purpose, p: [f64; 3]) -> f64 {
         let d = [0, 1, 2].map(|a| f[a] - step[a] as f64);
         let a = RSQUARED_3D - d[0] * d[0] - d[1] * d[1] - d[2] * d[2];
         if a > 0.0 {
-            let c = [0, 1, 2].map(|a| b[a].wrapping_add(step[a]));
+            let c = [0, 1, 2].map(|a| {
+                let c = b[a].wrapping_add(step[a]);
+                if c == period[a] { 0 } else { c }
+            });
             value += pow4(a) * grad3(seed, lattice, c[0], c[1], c[2], d);
         }
     }
