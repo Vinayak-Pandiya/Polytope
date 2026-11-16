@@ -351,6 +351,43 @@ fn proofs_verify_for_edited_and_default_sections() {
     assert!(verify(&leaf_of(&b, varied, 2000), idx(2000), &path, &root));
 }
 
+/// `prove` must bring the tree up to date itself: after a sibling (level 0) or
+/// cousin (level 1) edit, the proven section's own path changes even though
+/// its content does not. Checked against the brute-force root, not `root()`.
+#[test]
+fn proof_after_editing_a_sibling_or_cousin_verifies_against_the_new_root() {
+    for other in [2001u16, 2002] {
+        let mut b = built(varied);
+        edit(&mut b, varied, other, 7, vox(9, 9));
+        let path = b.prove(idx(2000), defaults(varied));
+        let root = brute_root(&b, varied);
+        assert!(
+            verify(&leaf_of(&b, varied, 2000), idx(2000), &path, &root),
+            "{other}"
+        );
+    }
+}
+
+#[test]
+fn prove_on_a_fresh_branch_before_any_root() {
+    let mut b = VoxelBranch::new();
+    edit(&mut b, varied, 5, 1, vox(9, 9));
+    let path = b.prove(idx(4), defaults(varied));
+    let root = brute_root(&b, varied);
+    assert!(verify(&leaf_of(&b, varied, 4), idx(4), &path, &root));
+}
+
+/// Edits made before the first root are covered by it, so the dirty set must
+/// be empty afterwards.
+#[test]
+fn edits_before_the_first_root_are_not_rehashed_again() {
+    let mut b = VoxelBranch::new();
+    edit(&mut b, varied, 12345, 678, vox(9, 9));
+    edit(&mut b, varied, 3, 1, vox(9, 9));
+    b.root(defaults(varied));
+    assert_eq!(rehash(&mut b, varied), counts(0, 0));
+}
+
 #[test]
 fn tampered_proofs_fail() {
     let mut b = built(varied);

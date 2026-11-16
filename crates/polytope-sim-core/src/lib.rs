@@ -48,18 +48,26 @@ extern crate self as polytope_sim_core;
 #[cfg(test)]
 extern crate std;
 
+mod edit;
 mod entity;
 mod hash;
 mod terrain;
 mod tick;
 mod world;
 
+pub use edit::{
+    Actor, CHUNK_EDGE, INPUT_VERSION, InputCommand, MAX_FILL_VOLUME, PLACE_DENSITY, REACH,
+    RejectReason, Rejection, VoxelCoord, Y_MIN, apply_command, apply_edits, decode_commands,
+    encode_commands, within_reach,
+};
 pub use entity::EntityId;
 pub use hash::{
     CHUNK_INDEX, CanonicalHash, FieldSink, Hash, InclusionProof, SectionProof, chunk_node,
     chunk_root, deposit_branch_root, deposit_leaf_hash, leaf_hash, world_root,
 };
 pub use polytope_hash_derive::CanonicalHash;
+// The voxel vocabulary an `InputCommand` is written in.
+pub use polytope_voxel::{MaterialId, Voxel};
 pub use terrain::{DepositId, EmptySections, SectionSource, Terrain};
 // Re-exported rather than making consumers depend on `polytope-rng` directly.
 // `SPEC.md` section 2 gives `polytope-testsim` exactly two edges, `-fixed` and

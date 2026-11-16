@@ -37,17 +37,22 @@
 //! thing. Per horizontal axis, with `P` the period and `W` the wavelength in
 //! whole metres ([`Period`]):
 //!
-//! 1. `n = floor(x)` (an `i64`) and `phi = x - n`. Both exact for
-//!    `|x| < 2^52`: `n` is an integer `f64`, and `x - n` keeps a subset of
-//!    `x`'s own fraction bits, so it is representable and the subtraction does
-//!    not round.
+//! 1. `n = floor(x)` (an `i64`) and `phi = x - n`. `n` is exact for
+//!    `|x| < 2^52`. `phi` is exact for `x >= 0` (it keeps a subset of `x`'s
+//!    own fraction bits) but **not** for every negative `x`: for `x = -0.1`,
+//!    `n = -1` and the true `0.9 - ...` needs fraction bits below `x`'s ulp
+//!    that `phi`'s own exponent cannot hold, so the subtraction rounds (and
+//!    for a tiny negative `x` it can round all the way to `1.0`). That is
+//!    harmless for the wrap, see below; `phi` is in `[0, 1]`.
 //! 2. `n = n mod P` in integers (`rem_euclid`): exact.
 //! 3. Cell `n div W`, in-cell offset `((n mod W) + phi) / W`.
 //!
 //! Everything after step 1 is a function of `(n mod P, phi)` alone. If `x` and
-//! `x + kP` are both exactly representable, they have the same `phi` and
-//! `floor` values `kP` apart, so steps 2 and 3 see identical inputs and the
-//! result is identical to the bit. (When `x + kP` is *not* representable the
+//! `x + kP` are both exactly representable, their `floor` values are exact
+//! integers exactly `kP` apart, so the two subtractions have the *same exact
+//! real difference* `x - n`; IEEE subtraction is correctly rounded, so both
+//! yield the same `phi` bits whether or not that difference rounds. Steps 2
+//! and 3 then see identical inputs and the result is identical to the bit. (When `x + kP` is *not* representable the
 //! caller has asked for a different point; at `|x| < 2^32` the fraction keeps
 //! `2^-20` m or better.) `-0.0` gives the same bits as `0.0`.
 //!
