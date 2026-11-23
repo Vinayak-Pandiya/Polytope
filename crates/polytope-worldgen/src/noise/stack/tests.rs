@@ -1,6 +1,7 @@
 //! Fractal stack tests. Under the same strict-`f64` policy as the code.
 
 use super::{Fractal, MAX_OCTAVES, Stack, StackError, StackSpec, Warp};
+use crate::noise::tests::{abs, max, min};
 use crate::noise::{Period, PeriodError, periodic2, periodic3};
 use core::cell::Cell;
 use polytope_rng::{Purpose, SimRng};
@@ -108,7 +109,7 @@ fn roll(n: u64, axis: u64) -> u64 {
 /// multiple of the period up to `2^42` m is exact.
 fn coord(n: u64, axis: u64, scale: i64) -> f64 {
     let span = 2 * scale as u64 * 1024;
-    let r = (roll(n, axis) % span) as i64 - scale * 1024;
+    let r = roll(n, axis).rem_euclid(span) as i64 - scale * 1024;
     r as f64 * (1.0 / 1024.0)
 }
 
@@ -201,8 +202,8 @@ fn seam_is_continuous() {
                     }
                 };
                 let (a, b, c, d) = (g(p - 2.0 * H), g(p - H), g(p), g(p + H));
-                let across = (c - b).abs();
-                let around = (b - a).abs().max((d - c).abs());
+                let across = abs(c - b);
+                let around = max(abs(b - a), abs(d - c));
                 assert!(
                     across <= 2.0 * around + 1e-12,
                     "{name}: seam step {across} vs neighbours {around} (axis {axis}, n {n})"
@@ -374,6 +375,30 @@ fn construction_refuses_what_cannot_wrap_or_would_drop_an_octave() {
         }),
         GainOutOfRange
     );
+    // Every amplitude normal, but the sum too close to overflow: a_1 n_1
+    // would overflow where n_1 overshoots 1 (C3 tester finding).
+    for (gain, octaves) in [(f64::MAX, 2), (f64::MAX / 1.5, 2), (1e154, 3)] {
+        assert_eq!(
+            err(StackSpec {
+                gain,
+                octaves,
+                ..base
+            }),
+            GainOutOfRange,
+            "{gain} x {octaves}"
+        );
+    }
+    // Just inside: a sum of f64::MAX / 4 with two octaves.
+    let s = Stack::new(&StackSpec {
+        gain: f64::MAX / 4.0,
+        octaves: 2,
+        ..base
+    })
+    .unwrap();
+    let over = 1.0 + 8.0 * f64::EPSILON;
+    for n in [over, -over] {
+        assert!(s.combine(|_| n).is_finite());
+    }
     assert!(Stack::new(&StackSpec { gain: 1.0, ..base }).is_ok());
     assert!(
         Stack::new(&StackSpec {
@@ -402,12 +427,24 @@ fn construction_refuses_what_cannot_wrap_or_would_drop_an_octave() {
         Warp::new(s.clone(), [s.clone(), other, s.clone()], 1.0),
         Err(PeriodMismatch)
     );
-    for m in [-1.0, f64::NAN, f64::INFINITY] {
+    // Negative, NaN, infinite, and finite but large enough to displace a
+    // position past 2^52 (C3 tester findings: 1e17 and f64::MAX were accepted).
+    let room = 4_503_599_627_370_496.0 - PX as f64;
+    for m in [
+        -1.0,
+        f64::NAN,
+        f64::INFINITY,
+        1e17,
+        f64::MAX,
+        room / 2.0 + 1.0,
+    ] {
         assert_eq!(
             Warp::new(s.clone(), [s.clone(), s.clone(), s.clone()], m),
-            Err(AmplitudeOutOfRange)
+            Err(AmplitudeOutOfRange),
+            "{m}"
         );
     }
+    assert!(Warp::new(s.clone(), [s.clone(), s.clone(), s.clone()], room / 2.0).is_ok());
     assert!(Warp::new(s.clone(), [s.clone(), s.clone(), s], 0.0).is_ok());
 }
 
@@ -424,8 +461,8 @@ fn range_bounds() {
         let (mut lo, mut hi, mut sum) = (f64::MAX, f64::MIN, 0.0);
         for n in 0..N {
             let v = f(n);
-            lo = lo.min(v);
-            hi = hi.max(v);
+            lo = min(lo, v);
+            hi = max(hi, v);
             sum += v;
         }
         (lo, hi, sum / N as f64)
@@ -444,7 +481,7 @@ fn range_bounds() {
         std::println!("fbm 3D {three}: [{lo}, {hi}] mean {mean}");
         assert!(-FBM_BOUND <= lo && hi <= FBM_BOUND, "fbm [{lo}, {hi}]");
         assert!(lo < -0.4 && hi > 0.4, "fbm range barely used: [{lo}, {hi}]");
-        assert!(mean.abs() < 0.03, "fbm mean {mean}");
+        assert!(abs(mean) < 0.03, "fbm mean {mean}");
 
         let (lo, hi, mean) = stats(&|n| {
             let (x, y, z) = pos(n);
@@ -577,12 +614,12 @@ fn seeds_decorrelate_and_octave_seeds_are_distinct() {
         let rho3 = correlation(|x, y, z| a.sample3(x, y, z), |x, y, z| b.sample3(x, y, z));
         std::println!("{fractal:?} seeds 1, 2: rho 2D {rho2}, 3D {rho3}");
         for rho in [rho2, rho3] {
-            assert!(rho.abs() < bound, "{fractal:?} seeds 1, 2 correlate: {rho}");
+            assert!(abs(rho) < bound, "{fractal:?} seeds 1, 2 correlate: {rho}");
         }
         let same = correlation(|x, _, z| a.sample2(x, z), |x, _, z| a.sample2(x, z));
         assert!(same > 0.999);
     }
-    let s = stack(Fractal::Fbm, SEED, MAX_OCTAVES.min(10));
+    let s = stack(Fractal::Fbm, SEED, core::cmp::min(MAX_OCTAVES, 10));
     let seeds = &s.seeds[..s.octaves];
     for (i, a) in seeds.iter().enumerate() {
         assert_ne!(*a, SEED);
@@ -654,4 +691,51 @@ const GOLDEN: [u64; 6] = [
 fn golden_grid() {
     let got = digests();
     assert_eq!(got, GOLDEN, "stack output changed: got {:#018X?}", got);
+}
+
+/// Out-of-domain horizontal input (module docs, "Inputs at or beyond 2^63"):
+/// deterministic, finite and in range, for every field.
+#[test]
+fn out_of_domain_input_is_finite_and_in_range() {
+    let far = [1e19, -1e19, 9.3e18, f64::MAX, -f64::MAX, 4.6e15, -4.6e15];
+    for (name, f) in fields() {
+        for &x in &far {
+            for &z in &[0.5, x] {
+                let v = f(x, 17.125, z);
+                assert!(
+                    v.is_finite() && (-FBM_BOUND..=FBM_BOUND).contains(&v),
+                    "{name} at {x}, {z}: {v}"
+                );
+                assert_same(v, f(x, 17.125, z), name);
+            }
+        }
+    }
+}
+
+/// The 3D vertical offsets (module docs) keep a stack off its octave-0
+/// lattice: without them every point of the regular `W_0` grid would be
+/// exactly 0 (fBm) or 1 (ridged), since every octave's lattice contains
+/// octave 0's. So that a lost or broken offset fails more than the golden
+/// digest, nearly all grid points must differ from those values.
+#[test]
+fn stacks_are_not_degenerate_on_the_base_lattice() {
+    for (fractal, degenerate) in [(Fractal::Fbm, 0.0), (Fractal::Ridged, 1.0)] {
+        for octaves in [2, 5] {
+            let s = stack(fractal, SEED, octaves);
+            let w = 1024.0;
+            let mut off = 0;
+            for i in 0..6 {
+                for j in -3..3 {
+                    for k in 0..6 {
+                        let v = s.sample3(i as f64 * w, j as f64 * w, k as f64 * w);
+                        off += usize::from(v != degenerate);
+                    }
+                }
+            }
+            assert!(
+                off >= 6 * 6 * 6 - 2,
+                "{fractal:?} {octaves} octaves: only {off} of 216 lattice points off {degenerate}"
+            );
+        }
+    }
 }

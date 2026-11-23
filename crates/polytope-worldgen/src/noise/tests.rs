@@ -4,6 +4,25 @@
 use super::{INPUT_LIMIT, noise2, noise3};
 use polytope_rng::{Purpose, SimRng};
 
+// The `f64` methods `abs`, `min` and `max` are off the permitted-operation
+// list, and the strict-`f64` lint scans test code too. These are the
+// permitted forms, for this module and the C2/C3 test modules.
+
+/// Absolute value by comparison and negation.
+pub(super) fn abs(x: f64) -> f64 {
+    if x < 0.0 { -x } else { x }
+}
+
+/// The smaller of two values, by comparison.
+pub(super) fn min(a: f64, b: f64) -> f64 {
+    if a < b { a } else { b }
+}
+
+/// The larger of two values, by comparison.
+pub(super) fn max(a: f64, b: f64) -> f64 {
+    if a > b { a } else { b }
+}
+
 const SEED: u64 = 0x504F_4C59_544F_5045;
 
 /// Sample coordinates for the golden grid: lattice-ish integers, halves,
