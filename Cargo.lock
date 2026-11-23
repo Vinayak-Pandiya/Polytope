@@ -4547,6 +4547,7 @@ dependencies = [
  "polytope-rng",
  "polytope-sim-core",
  "polytope-testsim",
+ "polytope-voxel",
  "polytope-worldgen",
 ]
 

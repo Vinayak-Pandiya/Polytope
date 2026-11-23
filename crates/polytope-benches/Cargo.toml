@@ -22,6 +22,8 @@ polytope-testsim.workspace = true
 polytope-sim-core.workspace = true
 # PLAN.md C1: noise ns/sample.
 polytope-worldgen.workspace = true
+# M1 SPEC.md 15: rehash after a single-voxel edit.
+polytope-voxel.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
@@ -40,4 +42,8 @@ harness = false
 
 [[bench]]
 name = "edits"
+harness = false
+
+[[bench]]
+name = "rehash"
 harness = false

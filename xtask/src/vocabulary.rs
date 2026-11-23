@@ -17,7 +17,9 @@ const CRATES: [&str; 2] = ["crates/polytope-mesh/src", "crates/polytope-voxel/sr
 const MARKER: &str = "// vocabulary: chunk";
 
 /// Slice and iterator APIs from std and rayon; not our vocabulary.
-const STD_NAMES: [&str; 10] = [
+const STD_NAMES: [&str; 12] = [
+    "as_chunks",
+    "as_chunks_mut",
     "chunks",
     "chunks_mut",
     "chunks_exact",

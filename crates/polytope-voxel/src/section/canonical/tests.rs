@@ -2,7 +2,11 @@
 //! one-entry palettes collapse, unused entries vanish, widths are minimal, the
 //! decoder accepts exactly the canonical outputs, and the dirty cache works.
 
-use std::{collections::BTreeSet, vec, vec::Vec};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    vec,
+    vec::Vec,
+};
 
 use crate::{
     CANONICAL_VERSION, DecodeError, LocalPos, MAX_PALETTE_LEN, MaterialId, SECTION_VOLUME, Section,
@@ -154,14 +158,14 @@ fn corners(range: core::ops::Range<u8>) -> Vec<(&'static str, Vec<Voxel>)> {
 
 /// One write history ending in `model`. Each history calls `canonical()` at
 /// random points along the way, so the cache is exercised mid-history too.
-fn history(h: usize, model: &[Voxel], rng: &mut Lcg) -> Vec<u8> {
+fn history_section(h: usize, model: &[Voxel], rng: &mut Lcg) -> Section {
     let maybe_canon = |s: &mut Section, rng: &mut Lcg| {
         if rng.below(3) == 0 {
             s.canonical();
         }
     };
     let mut order: Vec<usize> = (0..SECTION_VOLUME).collect();
-    let mut s = match h {
+    match h {
         // Scan order from empty.
         0 => build(model, Voxel::EMPTY),
         // Reverse order from a fill that is probably not in the target.
@@ -242,8 +246,12 @@ fn history(h: usize, model: &[Voxel], rng: &mut Lcg) -> Vec<u8> {
             }
             s
         }
-    };
-    s.canonical().to_vec()
+    }
+}
+
+/// [`history_section`]'s canonical bytes.
+fn history(h: usize, model: &[Voxel], rng: &mut Lcg) -> Vec<u8> {
+    history_section(h, model, rng).canonical().to_vec()
 }
 
 const HISTORIES: usize = 7;
@@ -702,4 +710,229 @@ fn rejects_dense_body_that_fits_a_palette() {
     let last_unique = 2 + 3 * (MAX_PALETTE_LEN - 1);
     b[last_unique..last_unique + 3].copy_from_slice(&[0, 0, 0]); // last unique -> EMPTY
     assert_eq!(reject(&b), DecodeError::DenseFitsPalette);
+}
+
+// --- incremental path ------------------------------------------------------------
+
+/// The original B2 canonicalizer, kept as the reference the incremental path
+/// must match byte for byte: first-occurrence palette through a `BTreeMap`
+/// over the voxels in scan order, then a per-voxel encode. Works from the
+/// voxels alone, so it shares nothing with `Section`'s working encoding.
+fn reference_canonical(voxels: &[Voxel]) -> Vec<u8> {
+    let key = |v: &Voxel| (v.material().0, v.density());
+    let push = |out: &mut Vec<u8>, v: &Voxel| {
+        out.extend_from_slice(&v.material().0.to_le_bytes());
+        out.push(v.density());
+    };
+    let mut palette = Vec::new();
+    let mut lookup = BTreeMap::new();
+    let indices: Vec<usize> = voxels
+        .iter()
+        .map(|v| {
+            *lookup.entry(key(v)).or_insert_with(|| {
+                palette.push(*v);
+                palette.len() - 1
+            })
+        })
+        .collect();
+    let mut out = vec![CANONICAL_VERSION];
+    match palette.len() {
+        1 => {
+            out.push(0);
+            push(&mut out, &palette[0]);
+        }
+        len if len <= MAX_PALETTE_LEN => {
+            out.push(1);
+            out.extend_from_slice(&(len as u16).to_le_bytes());
+            for v in &palette {
+                push(&mut out, v);
+            }
+            let bits = (0..).find(|b| 1usize << b >= len).unwrap().max(1);
+            let (mut acc, mut n) = (0u32, 0);
+            for &idx in &indices {
+                acc |= (idx as u32) << n;
+                n += bits;
+                while n >= 8 {
+                    out.push(acc as u8);
+                    acc >>= 8;
+                    n -= 8;
+                }
+            }
+        }
+        _ => {
+            out.push(2);
+            for v in voxels {
+                push(&mut out, v);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn reference_matches_golden_and_history_bytes() {
+    let mut rng = Lcg(77);
+    for d in [1, 2, 5, 300] {
+        for (_, model) in targets(d, &mut rng) {
+            assert_eq!(
+                build(&model, Voxel::EMPTY).canonical(),
+                reference_canonical(&model)
+            );
+        }
+    }
+}
+
+/// One random edit of `model`, chosen to hit the incremental path's edge
+/// cases: index-only writes, writes before another entry's first occurrence,
+/// removal of an entry's first or last occurrence, brand-new values. Returns
+/// the position and value written.
+fn random_edit(model: &[Voxel], rng: &mut Lcg, salt: usize) -> (usize, Voxel) {
+    let key = |v: &Voxel| (v.material().0, v.density());
+    let first = |v: Voxel| model.iter().position(|m| *m == v).unwrap();
+    let existing = |rng: &mut Lcg| model[rng.below(SECTION_VOLUME)];
+    match rng.below(10) {
+        // Index-only (most of the time): an existing value somewhere.
+        0..=2 => (rng.below(SECTION_VOLUME), existing(rng)),
+        // Before an existing value's first occurrence: moves it earlier,
+        // reordering the palette whenever it passes another entry's first.
+        3 | 4 => {
+            let v = existing(rng);
+            (rng.below(first(v) + 1), v)
+        }
+        // At an existing value's first occurrence: moves it later, or removes
+        // it if it was the only one.
+        5 => {
+            let p = first(existing(rng));
+            (p, existing(rng))
+        }
+        // The last occurrence of some value, if any value occurs once.
+        6 | 7 => {
+            let mut counts = BTreeMap::new();
+            for m in model {
+                *counts.entry(key(m)).or_insert(0usize) += 1;
+            }
+            let lone: Vec<usize> = (0..SECTION_VOLUME)
+                .filter(|&i| counts[&key(&model[i])] == 1)
+                .collect();
+            if lone.is_empty() {
+                (rng.below(SECTION_VOLUME), existing(rng))
+            } else {
+                (lone[rng.below(lone.len())], existing(rng))
+            }
+        }
+        // A value probably not in the section.
+        _ => (rng.below(SECTION_VOLUME), value(rng.below(60_000), salt)),
+    }
+}
+
+/// Starts from one B2 history of `model`, then applies `edits` random edits
+/// (a fifth of them bursts of three), checking the incremental bytes against
+/// the reference after every edit or burst.
+/// Ends by restoring every voxel to `model[0]` one write at a time if few
+/// enough differ, checking each step, so the run passes through uniform.
+fn assert_incremental_matches_reference(model: Vec<Voxel>, edits: usize, rng: &mut Lcg) {
+    let mut model = model;
+    let mut s = history_section(rng.below(HISTORIES), &model, rng);
+    assert_eq!(s.canonical(), reference_canonical(&model), "start");
+    let salt = rng.below(1000);
+    for e in 0..edits {
+        // Usually one edit per check; sometimes a burst of three, so that the
+        // second and third writes since `canonical()` take the full-rebuild
+        // fallback rather than the incremental paths.
+        let burst = if rng.below(5) == 0 { 3 } else { 1 };
+        for _ in 0..burst {
+            let (p, v) = random_edit(&model, rng, salt);
+            model[p] = v;
+            s.set(pos(p), v);
+        }
+        assert!(
+            s.canonical() == reference_canonical(&model),
+            "edit {e} (burst {burst})"
+        );
+    }
+    let bg = model[0];
+    let odd: Vec<usize> = (0..SECTION_VOLUME).filter(|&i| model[i] != bg).collect();
+    if odd.len() <= 64 {
+        for i in odd {
+            model[i] = bg;
+            s.set(pos(i), bg);
+            assert!(s.canonical() == reference_canonical(&model), "restore {i}");
+        }
+        assert_eq!(s.canonical(), Section::uniform(bg).canonical());
+    }
+}
+
+/// Edits per starting section: the reference re-derives the whole section
+/// after every edit, which is slow unoptimized.
+const EDITS: usize = if cfg!(debug_assertions) { 25 } else { 300 };
+
+// One test per distinct count. Every pattern of `targets` is a starting
+// section; near the 4096 limit only `sparse` (see `targets`), which also puts
+// the run within a few new values of going dense and a few removals of coming
+// back.
+macro_rules! incremental_tests {
+    ($($name:ident: $d:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            let mut rng = Lcg(0x1AC_0000 + $d);
+            for (_, model) in targets($d, &mut rng) {
+                assert_incremental_matches_reference(model, EDITS, &mut rng);
+            }
+        }
+    )*};
+}
+
+incremental_tests! {
+    incremental_matches_reference_1_distinct: 1;
+    incremental_matches_reference_2_distinct: 2;
+    incremental_matches_reference_3_distinct: 3;
+    incremental_matches_reference_17_distinct: 17;
+    incremental_matches_reference_256_distinct: 256;
+    incremental_matches_reference_4094_distinct: 4094;
+    incremental_matches_reference_4096_distinct: 4096;
+    incremental_matches_reference_4097_distinct: 4097;
+    incremental_matches_reference_20000_distinct: 20_000;
+}
+
+#[test]
+fn incremental_matches_reference_from_corners() {
+    let mut rng = Lcg(0x0001_ACC0);
+    for (_, model) in corners(0..8) {
+        assert_incremental_matches_reference(model, EDITS, &mut rng);
+    }
+}
+
+/// Deterministic cases the random walk could miss, each checked against the
+/// reference. Palette states are given as `[entry(first occurrence), ..]`.
+#[test]
+fn incremental_edge_cases() {
+    let (a, b, c, e) = (vox(1, 1), vox(2, 2), vox(3, 3), Voxel::EMPTY);
+    let mut model = vec![e; SECTION_VOLUME];
+    let mut s = Section::uniform(e);
+    let steps = [
+        // -> [e(0), a(10), b(20)], two of each
+        (10, a),
+        (11, a),
+        (20, b),
+        (21, b),
+        (15, b), // b's first moves earlier, still after a's: patched
+        (5, b),  // b's first passes a's: reorder to [e, b(5), a(10)]
+        (5, e),  // back to [e, a(10), b(15)]
+        (10, e), // a's first moves later, still before b's: patched
+        (11, c), // a's last occurrence goes, c arrives: [e, c(11), b(15)]
+        (0, c),  // c becomes entry 0
+        (0, e),  // and back
+        (30, c), // c at 11 and 30
+        (11, e), // c's first moves later, past b's: [e, b(15), c(30)]
+        (15, c), // b's first goes to c, the next entry: [e, c(15), b(20)]
+        (17, b), // b's first moves earlier, still after c's: patched
+    ];
+    for (i, v) in steps {
+        model[i] = v;
+        s.set(pos(i), v);
+        assert!(
+            s.canonical() == reference_canonical(&model),
+            "voxel {i} := {v:?}"
+        );
+    }
 }
