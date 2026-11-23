@@ -29,6 +29,12 @@
 //! - `gain` finite and `> 0`, and every amplitude `gain^i` (computed by
 //!   repeated multiplication) a normal `f64`: no octave may underflow to a
 //!   zero or subnormal weight and silently stop contributing.
+//! - `2 A` finite (`A` the amplitude sum, below), i.e. `A <= f64::MAX / 2`.
+//!   Every `|a_i n_i|` and every partial fBm sum is at most
+//!   `A (1 + 41 * 2^-53) < 2 A` (see "Output range"), so no product or sum can
+//!   overflow to an infinity even where `n_i` overshoots 1 by a few ulp.
+//!   Without it, gain `f64::MAX` with two octaves was accepted and
+//!   `a_1 n_1` overflowed. Any gain of practical use is far inside.
 //!
 //! # No adaptive octave logic
 //!
@@ -94,6 +100,21 @@
 //!
 //! `F_y` is unused in 2D. The target `T` reduces the displaced position again
 //! inside [`periodic2`] / [`periodic3`].
+//!
+//! **Warp domain.** `u` and `v` are in `[0, P]` and `|M F| <= 2 M` (the
+//! offset stacks' range is `1 + 41 * 2^-53` at most), so [`Warp::new`]
+//! requires `2 M <= 2^52 - max(P_x, P_z)`: every displaced horizontal position
+//! the target sees then stays inside the periodic functions' `|x| < 2^52`
+//! domain, whatever the input. The vertical `y + M F_y` is not reduced, so
+//! keeping `|y| + 2 M` inside the vertical domain is the caller's part.
+//!
+//! **Inputs at or beyond `2^63`.** Horizontal input is reduced first, but
+//! `floor` saturates to the `i64` range for `|x| >= 2^63`, so every such `x`
+//! (and every `|x|` in `[2^52, 2^63)`, where `floor` is exact but the fraction
+//! is gone) is outside the domain: the result is a fixed function of the input
+//! bits -- deterministic, finite, in the target's range -- but no longer
+//! periodic or continuous there. The same holds for fBm and ridged.
+//! `out_of_domain_input_is_finite_and_in_range` pins it.
 //!
 //! # Why the warp wraps, to the bit
 //!
@@ -181,6 +202,9 @@ pub const MAX_OCTAVES: usize = 16;
 /// Bulk purpose for per-octave seeds: `roll(stack seed, octave, 0, ..)`.
 const OCTAVE_SEED: Purpose = Purpose::bulk(0x4F43_5441_5645_5344); // "OCTAVESD"
 
+/// `2^52`: the periodic functions' horizontal domain bound, `|x| < 2^52`.
+const WARP_DOMAIN_M: f64 = 4_503_599_627_370_496.0;
+
 /// Musgrave's ridged weight gain: `w_{i+1} = min(2 t_i, 1)`.
 const RIDGE_WEIGHT: f64 = 2.0;
 
@@ -226,9 +250,11 @@ pub enum StackError {
     WavelengthNotWhole { octave: usize },
     /// Octave `octave`'s wavelength does not fit the period (C2's rules).
     Period { octave: usize, error: PeriodError },
-    /// Gain not finite and positive, or an amplitude not a normal `f64`.
+    /// Gain not finite and positive, an amplitude not a normal `f64`, or
+    /// twice the amplitude sum not finite.
     GainOutOfRange,
-    /// Warp amplitude not finite and `>= 0`.
+    /// Warp amplitude negative, not finite, or large enough to displace a
+    /// position out of the periodic functions' `|x| < 2^52` domain.
     AmplitudeOutOfRange,
     /// A warp's stacks do not share one world period.
     PeriodMismatch,
@@ -273,7 +299,7 @@ impl Stack {
         let (mut w, mut a) = (spec.wavelength_m, 1.0);
         for i in 0..spec.octaves {
             if i > 0 {
-                if w % spec.lacunarity != 0 {
+                if w.rem_euclid(spec.lacunarity) != 0 {
                     return Err(StackError::WavelengthNotWhole { octave: i });
                 }
                 w /= spec.lacunarity;
@@ -287,6 +313,9 @@ impl Stack {
             stack.seeds[i] = SimRng::roll(spec.seed, i as u64, 0, OCTAVE_SEED);
             stack.amplitudes[i] = a;
             stack.amplitude_sum = if i == 0 { a } else { stack.amplitude_sum + a };
+        }
+        if !(2.0 * stack.amplitude_sum).is_finite() {
+            return Err(StackError::GainOutOfRange);
         }
         Ok(stack)
     }
@@ -352,13 +381,18 @@ pub struct Warp {
 
 impl Warp {
     /// All four stacks must share one world period; `amplitude_m` must be
-    /// finite and `>= 0`. Give the offset stacks distinct seeds, or the
-    /// displacement degenerates to a diagonal.
+    /// `>= 0` with `2 * amplitude_m <= 2^52 - max(period)` (module docs, "Warp
+    /// domain"). Give the offset stacks distinct seeds, or the displacement
+    /// degenerates to a diagonal.
     pub fn new(target: Stack, offsets: [Stack; 3], amplitude_m: f64) -> Result<Warp, StackError> {
         if offsets.iter().any(|o| o.period_m() != target.period_m()) {
             return Err(StackError::PeriodMismatch);
         }
-        if !(amplitude_m >= 0.0 && amplitude_m.is_finite()) {
+        let [px, pz] = target.period_m();
+        // Periods are at most 2^52, so the cast and the subtraction are exact.
+        let room = WARP_DOMAIN_M - (if px > pz { px } else { pz }) as f64;
+        // Also refuses NaN (every comparison false) and infinity.
+        if !(amplitude_m >= 0.0 && 2.0 * amplitude_m <= room) {
             return Err(StackError::AmplitudeOutOfRange);
         }
         Ok(Warp {

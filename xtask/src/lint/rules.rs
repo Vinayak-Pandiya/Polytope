@@ -36,10 +36,11 @@ pub enum Rule {
     GlobalRng,
     NondeterministicApi,
     SerdeDerive,
+    F64Op,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 9] = [
+    pub const ALL: [Rule; 10] = [
         Rule::Float,
         Rule::Fma,
         Rule::Libm,
@@ -49,6 +50,7 @@ impl Rule {
         Rule::GlobalRng,
         Rule::NondeterministicApi,
         Rule::SerdeDerive,
+        Rule::F64Op,
     ];
 
     /// Also the fixture directory name under `xtask/fixtures/`.
@@ -63,6 +65,7 @@ impl Rule {
             Rule::GlobalRng => "no-global-rng",
             Rule::NondeterministicApi => "no-nondeterministic-api",
             Rule::SerdeDerive => "no-serde-derive",
+            Rule::F64Op => "no-unpermitted-f64-op",
         }
     }
 
@@ -107,6 +110,13 @@ impl Rule {
                  hashed and persisted sim state is hand-encoded in canonical form with a \
                  format version (CLAUDE.md invariant 16)"
             }
+            Rule::F64Op => {
+                "not on polytope-f64's permitted-operation list (M0 SPEC.md 4.5): \
+                 + - * /, sqrt, comparison, negation, to_bits/from_bits, the \
+                 classification predicates and `as` casts only. Matched by method \
+                 name, so the same method on an integer is flagged too; write it \
+                 from permitted operations (STRICT_F64_BANNED_METHODS)"
+            }
         }
     }
 }
@@ -132,11 +142,17 @@ pub enum Policy {
     /// float to call it on, so transcendental method names are matched directly.
     /// `sqrt` is deliberately excluded from that set: IEEE-754 specifies it
     /// exactly, so it is the one intrinsic permitted by `SPEC.md` section 4.5.
+    ///
+    /// Only this policy also gets [`Rule::F64Op`]: the rest of the
+    /// non-permitted float operations (rounding, `abs`, `min`/`max`, `%`,
+    /// `f32`, ...), see [`STRICT_F64_BANNED_METHODS`].
     StrictF64,
     /// Determinism-relevant, but not a sim crate: `polytope-netsim`.
     ///
-    /// The same source rules as [`Policy::StrictF64`]. What differs is what the
-    /// class implies elsewhere: these crates are excluded from the transitive
+    /// The same source rules as [`Policy::StrictF64`] except [`Rule::F64Op`]:
+    /// the permitted-operation list governs `f64` *sim* code, and netsim is
+    /// not sim code (it uses `%`, `min` and `max` on integers and durations
+    /// throughout). What differs otherwise is what the class implies elsewhere: these crates are excluded from the transitive
     /// dependency audit as a *named deferral* (`VERIFICATION.md` section 2.1),
     /// because their reproducibility is established empirically by the
     /// cross-platform per-seed scenario tests at `PLAN.md` G2 -- strictly
@@ -149,6 +165,7 @@ impl Policy {
         Rule::ALL
             .into_iter()
             .filter(|rule| !(self.floats_permitted() && *rule == Rule::Float))
+            .filter(|rule| *rule != Rule::F64Op || self == Policy::StrictF64)
             .collect()
     }
 
@@ -217,6 +234,43 @@ const LIBM_METHODS: &[&str] = &[
     "to_degrees",
     "to_radians",
 ];
+
+/// Float methods off `polytope-f64`'s permitted-operation list (M0 `SPEC.md`
+/// 4.5), with the argument count of the `f64` method, matched under
+/// [`Policy::StrictF64`] only ([`Rule::F64Op`]).
+///
+/// The receiver type is unknown to a syntax lint, so a same-named method on an
+/// integer with the same argument count is flagged too; strict-`f64` code
+/// writes those from permitted operations instead. The argument count keeps
+/// `Iterator::max()` / `min()` (no arguments) legal.
+///
+/// Absent on purpose:
+/// - `sqrt`, `to_bits`, `from_bits`, `is_nan`, `is_finite`, `is_normal` and
+///   the other classification predicates: on the permitted list.
+/// - `rem_euclid` / `div_euclid`: not permitted on floats, but
+///   `polytope-f64`'s own `sin_cos` uses `i32::rem_euclid` for its quadrant
+///   and worldgen's periodic reduction uses the `i64` forms; with no receiver
+///   type there is no way to ban the float form without banning those.
+///   Float `%` is banned (as an operator, below) and is the usual spelling.
+const STRICT_F64_BANNED_METHODS: &[(&str, usize)] = &[
+    ("abs", 0),
+    ("max", 1),
+    ("min", 1),
+    ("clamp", 2),
+    ("floor", 0),
+    ("ceil", 0),
+    ("round", 0),
+    ("round_ties_even", 0),
+    ("trunc", 0),
+    ("fract", 0),
+    ("signum", 0),
+    ("copysign", 1),
+    ("recip", 0),
+    ("total_cmp", 1),
+];
+
+/// FMA intrinsics, by name wherever they appear (`core::intrinsics::fmaf64`).
+const FMA_INTRINSICS: &[&str] = &["fmaf32", "fmaf64", "fmuladdf32", "fmuladdf64"];
 
 /// Turmoil entry points that hand the fault schedule to turmoil's own RNG.
 ///
@@ -326,8 +380,13 @@ impl Scan<'_> {
         if name == "libm" {
             self.flag(Rule::Libm, span, name.clone());
         }
-        if name == "mul_add" {
+        if name == "mul_add" || FMA_INTRINSICS.contains(&name.as_str()) {
             self.flag(Rule::Fma, span, name.clone());
+        }
+        // Under Fixed the Float rule above already has it; this is the
+        // strict-f64 policy, where f64 is legal and f32 is not.
+        if name == "f32" {
+            self.flag(Rule::F64Op, span, name.clone());
         }
         if HASH_TYPES.contains(&name.as_str()) {
             self.flag(Rule::HashIteration, span, name.clone());
@@ -340,6 +399,21 @@ impl Scan<'_> {
         }
         if RNG_PATHS.contains(&name.as_str()) {
             self.flag(Rule::GlobalRng, span, name);
+        }
+    }
+
+    /// A path known to name a float type (`f64::max`, `<f64>::cos`): libm
+    /// functions and the non-permitted float methods.
+    fn check_float_path(&mut self, segments: &[String], span: proc_macro2::Span) {
+        let joined = segments.join("::");
+        if segments.iter().any(|s| LIBM_METHODS.contains(&s.as_str())) {
+            self.flag(Rule::Libm, span, joined.clone());
+        }
+        if segments
+            .iter()
+            .any(|s| STRICT_F64_BANNED_METHODS.iter().any(|(m, _)| m == s))
+        {
+            self.flag(Rule::F64Op, span, joined);
         }
     }
 
@@ -392,12 +466,43 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         // segment already trips `Float`, but where floats are legal that rule is
         // off and this is the form that has to be caught.
         let touches_float = segments.iter().any(|s| FLOAT_TYPES.contains(&s.as_str()));
-        let touches_libm = segments.iter().any(|s| LIBM_METHODS.contains(&s.as_str()));
-        if touches_float && touches_libm {
-            self.flag(Rule::Libm, node.span(), segments.join("::"));
+        if touches_float {
+            self.check_float_path(&segments, node.span());
         }
 
         visit::visit_path(self, node);
+    }
+
+    /// `<f64>::cos(x)` and `<f64 as Trait>::max(a, b)`: the float is the
+    /// qualified self type, not a path segment, so `visit_path` alone sees
+    /// only `cos`.
+    fn visit_expr_path(&mut self, node: &'ast syn::ExprPath) {
+        if let Some(qself) = &node.qself
+            && let syn::Type::Path(ty) = &*qself.ty
+            && ty
+                .path
+                .segments
+                .iter()
+                .any(|s| FLOAT_TYPES.contains(&s.ident.to_string().as_str()))
+        {
+            let segments: Vec<String> = node
+                .path
+                .segments
+                .iter()
+                .map(|segment| segment.ident.to_string())
+                .collect();
+            self.check_float_path(&segments, node.span());
+        }
+        visit::visit_expr_path(self, node);
+    }
+
+    /// `%` and `%=`: float remainder is off the permitted list, and an
+    /// operator has no receiver type to tell it from the integer one.
+    fn visit_expr_binary(&mut self, node: &'ast syn::ExprBinary) {
+        if matches!(node.op, syn::BinOp::Rem(_) | syn::BinOp::RemAssign(_)) {
+            self.flag(Rule::F64Op, node.op.span(), "% (remainder)");
+        }
+        visit::visit_expr_binary(self, node);
     }
 
     fn visit_use_path(&mut self, node: &'ast syn::UsePath) {
@@ -418,7 +523,18 @@ impl<'ast> Visit<'ast> for Scan<'_> {
 
     fn visit_lit_float(&mut self, node: &'ast syn::LitFloat) {
         self.flag(Rule::Float, node.span(), node.to_string());
+        if node.suffix() == "f32" {
+            self.flag(Rule::F64Op, node.span(), node.to_string());
+        }
         visit::visit_lit_float(self, node);
+    }
+
+    fn visit_lit_int(&mut self, node: &'ast syn::LitInt) {
+        // `1f32` should lex as a float literal; cover it here if it ever does not.
+        if node.suffix() == "f32" {
+            self.flag(Rule::F64Op, node.span(), node.to_string());
+        }
+        visit::visit_lit_int(self, node);
     }
 
     fn visit_expr_method_call(&mut self, node: &'ast syn::ExprMethodCall) {
@@ -439,6 +555,9 @@ impl<'ast> Visit<'ast> for Scan<'_> {
         // would flag the crate's own correct implementation.
         if self.policy.floats_permitted() && LIBM_METHODS.contains(&method.as_str()) {
             self.flag(Rule::Libm, span, format!(".{method}()"));
+        }
+        if STRICT_F64_BANNED_METHODS.contains(&(method.as_str(), node.args.len())) {
+            self.flag(Rule::F64Op, span, format!(".{method}()"));
         }
         self.check_forbidden_api(&method, span);
 

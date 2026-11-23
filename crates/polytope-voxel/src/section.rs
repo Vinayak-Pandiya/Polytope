@@ -104,8 +104,56 @@ pub enum Representation {
 #[derive(Clone, Debug)]
 pub struct Section {
     repr: Repr,
-    /// Cached canonical encoding; `None` means dirty. See `canonical.rs`.
-    canonical: Option<Vec<u8>>,
+    /// Cached canonical encoding. Exact when `!dirty`, and also whenever
+    /// `track` is `Some`. See `canonical.rs`.
+    canonical: Vec<u8>,
+    /// Changed since the last [`Section::canonical`].
+    dirty: bool,
+    /// Incremental-path bookkeeping; see [`Track`].
+    track: Option<Track>,
+}
+
+/// Bookkeeping that lets [`Section::set`] keep the canonical bytes exact by
+/// patching one index in place (`SPEC.md` section 15: rehash after a
+/// single-voxel edit).
+///
+/// Present only while the section is `Paletted` *in canonical shape* -- the
+/// working palette is the canonical palette (every entry used, in
+/// first-occurrence scan order, so the width is minimal too) -- and the cached
+/// bytes are exactly its encoding. A write that keeps that shape patches the
+/// index in the working words and in the cached bytes
+/// ([`Section::patch`]). A write that changes palette membership or order is
+/// applied as one renumbering if it is the first write since the last
+/// [`Section::canonical`] ([`Section::renumber`]); otherwise it drops the
+/// track, and the next [`Section::canonical`] rebuilds from scratch (and
+/// computes a new track). Dense and uniform sections have no track.
+#[derive(Clone, Debug)]
+pub(crate) struct Track {
+    /// Voxels using each palette entry. Up to 32,768, which fits a `u16`.
+    count: Vec<u16>,
+    /// Scan index of each palette entry's first occurrence; strictly
+    /// increasing, since the palette is in first-occurrence order.
+    first: Vec<u16>,
+}
+
+impl Track {
+    /// An empty track for a palette of `len` entries, filled by [`Track::see`]
+    /// in scan order.
+    pub(crate) fn new(len: usize) -> Self {
+        Self {
+            count: vec![0; len],
+            first: Vec::with_capacity(len),
+        }
+    }
+
+    /// Records voxel `i` (scan order) as using canonical entry `n`.
+    pub(crate) fn see(&mut self, i: usize, n: usize) {
+        if n == self.first.len() {
+            // Voxel indices are below 32,768.
+            self.first.push(i as u16);
+        }
+        self.count[n] += 1;
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -124,7 +172,9 @@ impl Section {
     pub const fn uniform(voxel: Voxel) -> Self {
         Self {
             repr: Repr::Uniform(voxel),
-            canonical: None,
+            canonical: Vec::new(),
+            dirty: true,
+            track: None,
         }
     }
 
@@ -147,7 +197,12 @@ impl Section {
         if self.get_index(i) == voxel {
             return;
         }
-        self.canonical = None;
+        let first_since_canonical = !self.dirty;
+        self.dirty = true;
+        if self.patch(i, voxel) || (first_since_canonical && self.renumber(i, voxel)) {
+            return;
+        }
+        self.track = None;
         if let Repr::Paletted { palette, .. } = &self.repr
             && palette.len() == MAX_PALETTE_LEN
             && !palette.contains(&voxel)
@@ -187,43 +242,166 @@ impl Section {
         }
     }
 
+    /// The incremental path of [`Section::set`]: if the section has a
+    /// [`Track`] and writing `voxel` at `i` keeps it in canonical shape, writes
+    /// the index into the working words and the cached canonical bytes and
+    /// returns `true`. Otherwise changes nothing and returns `false`.
+    fn patch(&mut self, i: usize, voxel: Voxel) -> bool {
+        let (Some(t), Repr::Paletted { palette, words }) = (&mut self.track, &mut self.repr) else {
+            return false;
+        };
+        let bits = bits_for(palette.len());
+        let a = read(words, bits, i);
+        // A value not in the palette, or the last voxel of `a`: membership
+        // changes. (The scan below would also catch the second, but only after
+        // walking to the next entry's first occurrence -- possibly the end of
+        // the section; the count makes it free.)
+        let Some(b) = palette.iter().position(|p| *p == voxel) else {
+            return false;
+        };
+        if t.count[a] == 1 {
+            return false;
+        }
+        // Only `a`'s and `b`'s first occurrences can move: `b`'s to `i` if `i`
+        // is earlier, `a`'s to its next voxel if `i` was its first. The order
+        // stays canonical iff `first` stays strictly increasing around them.
+        let first_b = usize::from(t.first[b]).min(i);
+        let first_of = |k: usize| {
+            if k == b {
+                first_b
+            } else {
+                t.first.get(k).map_or(SECTION_VOLUME, |&f| usize::from(f))
+            }
+        };
+        let first_a = if usize::from(t.first[a]) == i {
+            // `a` must reappear before the next entry's first occurrence.
+            match (i + 1..first_of(a + 1)).find(|&j| read(words, bits, j) == a) {
+                Some(j) => j,
+                None => return false,
+            }
+        } else {
+            usize::from(t.first[a])
+        };
+        if b > 0 {
+            let before = if b - 1 == a { first_a } else { first_of(b - 1) };
+            if before >= first_b {
+                return false;
+            }
+        }
+        write(words, bits, i, b);
+        canonical::patch_index(&mut self.canonical, palette.len(), i, b);
+        t.count[a] -= 1;
+        t.count[b] += 1;
+        // Voxel indices, below 32,768.
+        t.first[a] = first_a as u16;
+        t.first[b] = first_b as u16;
+        true
+    }
+
+    /// The second incremental path: a write that changes palette membership
+    /// or order, applied as one known renumbering instead of leaving it to a
+    /// full rebuild. [`Section::set`] takes it only for the first write since
+    /// the last [`Section::canonical`] -- it costs one unpack and one pack, so
+    /// a bulk edit takes it once and then falls back to a single rebuild.
+    ///
+    /// With the track, the new canonical order needs no search: only `a`'s and
+    /// `b`'s first occurrences move (or `a` dies, or `b` is new), so the other
+    /// entries keep their relative order and the moved ones are re-inserted at
+    /// their place by first occurrence. Returns `false`, changing nothing,
+    /// without a track or when the write needs a 4097th entry (dense).
+    fn renumber(&mut self, i: usize, voxel: Voxel) -> bool {
+        let (Some(t), Repr::Paletted { palette, words }) = (&self.track, &self.repr) else {
+            return false;
+        };
+        let (len, bits) = (palette.len(), bits_for(palette.len()));
+        let a = read(words, bits, i);
+        let b = palette.iter().position(|p| *p == voxel);
+        if b.is_none() && len == MAX_PALETTE_LEN {
+            return false;
+        }
+        // Keys: old entries 0..len, and `len` for a new value.
+        let b = b.unwrap_or(len);
+        let mut count: Vec<u16> = t.count.clone();
+        count.push(0);
+        count[a] -= 1;
+        count[b] += 1;
+        let mut first: Vec<usize> = t.first.iter().map(|&f| usize::from(f)).collect();
+        first.push(i);
+        first[b] = first[b].min(i);
+        let a_dies = count[a] == 0;
+        if !a_dies && first[a] == i {
+            first[a] = (i + 1..SECTION_VOLUME)
+                .find(|&j| read(words, bits, j) == a)
+                .unwrap_or(SECTION_VOLUME);
+        }
+        let mut order: Vec<usize> = (0..len)
+            .filter(|&k| k != b && (k != a || first[a] == usize::from(t.first[a])))
+            .collect();
+        if a_dies {
+            order.retain(|&k| k != a);
+        }
+        let mut moved = vec![b];
+        if !a_dies && first[a] != usize::from(t.first[a]) {
+            moved.push(a);
+        }
+        for k in moved {
+            let at = order.partition_point(|&o| first[o] < first[k]);
+            order.insert(at, k);
+        }
+        let new_len = order.len();
+        if new_len == 1 {
+            self.repr = Repr::Uniform(voxel);
+            self.track = None;
+            self.canonical = self.encode();
+            return true;
+        }
+        // Old key -> new index.
+        let mut perm = vec![0u16; len + 1];
+        for (n, &k) in order.iter().enumerate() {
+            // At most 4096 entries.
+            perm[k] = n as u16;
+        }
+        let new_bits = bits_for(new_len);
+        let identity = order.iter().enumerate().all(|(n, &k)| n == k);
+        let mut words = if identity && new_bits == bits {
+            words.clone()
+        } else {
+            let mut indices = unpack(words, bits);
+            for n in &mut indices {
+                *n = perm[usize::from(*n)];
+            }
+            pack(&indices, new_bits)
+        };
+        write(&mut words, new_bits, i, usize::from(perm[b]));
+        let palette = order
+            .iter()
+            .map(|&k| if k == len { voxel } else { palette[k] })
+            .collect();
+        self.track = Some(Track {
+            count: order.iter().map(|&k| count[k]).collect(),
+            // Voxel indices, below 32,768.
+            first: order.iter().map(|&k| first[k] as u16).collect(),
+        });
+        self.repr = Repr::Paletted { palette, words };
+        self.canonical = self.encode();
+        true
+    }
+
     /// The downward transitions: drops unused palette entries and moves to the
     /// smallest representation that holds the voxels -- uniform for one
     /// distinct value, paletted for up to 4096, otherwise dense.
     ///
     /// The rebuilt palette is in first-occurrence scan order at minimum width,
-    /// which `canonical.rs` relies on. Voxels are unchanged, so the canonical
-    /// cache stays valid.
-    pub(crate) fn compact(&mut self) {
-        if let Repr::Uniform(_) = self.repr {
-            return;
-        }
-        let mut palette = Vec::new();
-        // Lookup only, never iterated, so its order cannot leak.
-        let mut lookup = BTreeMap::new();
-        let mut indices = Vec::with_capacity(SECTION_VOLUME);
-        for i in 0..SECTION_VOLUME {
-            let v = self.get_index(i);
-            let n = *lookup
-                .entry((v.material().0, v.density()))
-                .or_insert_with(|| {
-                    palette.push(v);
-                    palette.len() - 1
-                });
-            indices.push(n);
-        }
-        self.repr = match palette.len() {
-            1 => Repr::Uniform(palette[0]),
-            len if len <= MAX_PALETTE_LEN => {
-                let bits = bits_for(len);
-                let mut words = vec![0; words_len(bits)];
-                for (i, &n) in indices.iter().enumerate() {
-                    write(&mut words, bits, i, n);
-                }
-                Repr::Paletted { palette, words }
-            }
-            _ => return, // more than 4096 distinct: already dense, stays dense
+    /// which `canonical.rs` relies on, and a paletted result comes with its
+    /// [`Track`]. Voxels are unchanged, so the canonical cache stays valid.
+    pub(crate) fn compact(&mut self) -> Option<Track> {
+        let (repr, track) = match &self.repr {
+            Repr::Uniform(_) => return None,
+            Repr::Paletted { palette, words } => compact_paletted(palette, words),
+            Repr::Dense(voxels) => compact_dense(voxels)?,
         };
+        self.repr = repr;
+        track
     }
 
     fn get_index(&self, i: usize) -> Voxel {
@@ -235,7 +413,100 @@ impl Section {
     }
 
     fn to_dense(&self) -> Box<[Voxel]> {
-        (0..SECTION_VOLUME).map(|i| self.get_index(i)).collect()
+        match &self.repr {
+            Repr::Paletted { palette, words } => unpack(words, bits_for(palette.len()))
+                .iter()
+                .map(|&n| palette[usize::from(n)])
+                .collect(),
+            _ => (0..SECTION_VOLUME).map(|i| self.get_index(i)).collect(),
+        }
+    }
+}
+
+/// [`Section::compact`] of a paletted section: unpack, one pass that finds
+/// the canonical order (and the track) and renumbers, and a repack -- skipped
+/// when the canonical palette is a prefix of the working one at the same
+/// width (an entry appended, or the last one dropped), because then every
+/// index is already right.
+fn compact_paletted(old: &[Voxel], words: &[u64]) -> (Repr, Option<Track>) {
+    let bits = bits_for(old.len());
+    let mut indices = unpack(words, bits);
+    // Working index -> canonical index; u16::MAX is unseen.
+    let mut remap = vec![u16::MAX; old.len()];
+    let mut palette = Vec::new();
+    let mut track = Track::new(old.len());
+    // Runs of one index are the common case (terrain is layered), so the
+    // lookup and the count happen once per run, not once per voxel.
+    let (mut prev, mut m, mut run) = (u16::MAX, 0, 0);
+    for (i, &n) in indices.iter().enumerate() {
+        if n != prev {
+            if run > 0 {
+                track.count[usize::from(m)] += run;
+            }
+            prev = n;
+            let r = &mut remap[usize::from(prev)];
+            if *r == u16::MAX {
+                // At most 4096 entries; voxel indices below 32,768.
+                *r = palette.len() as u16;
+                palette.push(old[usize::from(prev)]);
+                track.first.push(i as u16);
+            }
+            (m, run) = (*r, 0);
+        }
+        run += 1;
+    }
+    track.count[usize::from(m)] += run;
+    let len = palette.len();
+    if len == 1 {
+        return (Repr::Uniform(palette[0]), None);
+    }
+    track.count.truncate(len);
+    let new_bits = bits_for(len);
+    let prefix = remap
+        .iter()
+        .take(len)
+        .enumerate()
+        .all(|(k, &m)| usize::from(m) == k);
+    let words = if prefix && new_bits == bits {
+        words.to_vec()
+    } else {
+        for n in &mut indices {
+            *n = remap[usize::from(*n)];
+        }
+        pack(&indices, new_bits)
+    };
+    (Repr::Paletted { palette, words }, Some(track))
+}
+
+/// [`Section::compact`] of a dense section, or `None` if it stays dense.
+fn compact_dense(voxels: &[Voxel]) -> Option<(Repr, Option<Track>)> {
+    let mut palette = Vec::new();
+    // Lookup only, never iterated, so its order cannot leak.
+    let mut lookup = BTreeMap::new();
+    let indices: Vec<u16> = voxels
+        .iter()
+        .map(|&v| {
+            *lookup
+                .entry((v.material().0, v.density()))
+                .or_insert_with(|| {
+                    palette.push(v);
+                    // At most 32,768 entries.
+                    palette.len() as u16 - 1
+                })
+        })
+        .collect();
+    let len = palette.len();
+    match len {
+        1 => Some((Repr::Uniform(palette[0]), None)),
+        len if len <= MAX_PALETTE_LEN => {
+            let mut track = Track::new(len);
+            for (i, &n) in indices.iter().enumerate() {
+                track.see(i, usize::from(n));
+            }
+            let words = pack(&indices, bits_for(len));
+            Some((Repr::Paletted { palette, words }, Some(track)))
+        }
+        _ => None, // more than 4096 distinct: stays dense
     }
 }
 
@@ -244,34 +515,136 @@ fn bits_for(len: usize) -> u32 {
     (usize::BITS - (len - 1).leading_zeros()).max(1)
 }
 
-// SPEC 6.2 says "bit-packed" and is silent on the word layout. Indices never
-// straddle a u64: each word holds floor(64 / bits) of them, low bits first.
-// Working encoding only; B2 defines what is hashed.
+// SPEC 6.2 says "bit-packed" and is silent on the layout. The working words
+// hold the indices as one continuous LSB-first bitstream in scan order --
+// index `i` at stream bits `i*bits .. i*bits+bits`, stream bit `k` being bit
+// `k % 64` of word `k / 64`, so an index may straddle two words. That is the
+// canonical index stream's layout too (`canonical.rs`), so a section in
+// canonical shape encodes its stream as its words' little-endian bytes. Still
+// working encoding: only `canonical.rs` decides what is hashed.
 
-fn per_word(bits: u32) -> usize {
-    (64 / bits) as usize
-}
-
+/// `32,768 * bits / 64`: the stream fills its words exactly.
 fn words_len(bits: u32) -> usize {
-    SECTION_VOLUME.div_ceil(per_word(bits))
+    SECTION_VOLUME / 64 * bits as usize
 }
 
 fn read(words: &[u64], bits: u32, i: usize) -> usize {
-    let shift = (i % per_word(bits)) as u32 * bits;
-    ((words[i / per_word(bits)] >> shift) & ((1 << bits) - 1)) as usize
+    let bit = i * bits as usize;
+    let (w, shift) = (bit / 64, (bit % 64) as u32);
+    let mut v = words[w] >> shift;
+    if shift + bits > 64 {
+        v |= words[w + 1] << (64 - shift);
+    }
+    (v & ((1 << bits) - 1)) as usize
 }
 
 fn write(words: &mut [u64], bits: u32, i: usize, n: usize) {
-    let shift = (i % per_word(bits)) as u32 * bits;
-    let mask = ((1u64 << bits) - 1) << shift;
-    let word = &mut words[i / per_word(bits)];
-    *word = (*word & !mask) | ((n as u64) << shift);
+    let bit = i * bits as usize;
+    let (w, shift) = (bit / 64, (bit % 64) as u32);
+    let mask = (1u64 << bits) - 1;
+    words[w] = (words[w] & !(mask << shift)) | ((n as u64) << shift);
+    if shift + bits > 64 {
+        let high = 64 - shift;
+        words[w + 1] = (words[w + 1] & !(mask >> high)) | ((n as u64) >> high);
+    }
 }
 
 fn repack(words: &[u64], old_bits: u32, new_bits: u32) -> Vec<u64> {
-    let mut out = vec![0; words_len(new_bits)];
-    for i in 0..SECTION_VOLUME {
-        write(&mut out, new_bits, i, read(words, old_bits, i));
+    pack(&unpack(words, old_bits), new_bits)
+}
+
+// `unpack` and `pack` are where a full canonicalization spends its time, so
+// each dispatches to a copy compiled for its width. 64 consecutive indices
+// take exactly `B` words, at the same bit offsets in every such group, so a
+// copy walks group by group over fixed-size arrays and its 64-step inner loop
+// unrolls into constant shifts with no bounds checks. Palettes hold at most
+// 4096 entries, so widths are 1..=12; the per-index fallback arm is there
+// because `bits` is a `u32`, and computes the same function.
+
+/// All [`SECTION_VOLUME`] indices, in scan order.
+fn unpack(words: &[u64], bits: u32) -> Vec<u16> {
+    match bits {
+        1 => unpack_at::<1>(words),
+        2 => unpack_at::<2>(words),
+        3 => unpack_at::<3>(words),
+        4 => unpack_at::<4>(words),
+        5 => unpack_at::<5>(words),
+        6 => unpack_at::<6>(words),
+        7 => unpack_at::<7>(words),
+        8 => unpack_at::<8>(words),
+        9 => unpack_at::<9>(words),
+        10 => unpack_at::<10>(words),
+        11 => unpack_at::<11>(words),
+        12 => unpack_at::<12>(words),
+        _ => (0..SECTION_VOLUME)
+            .map(|i| read(words, bits, i) as u16)
+            .collect(),
+    }
+}
+
+/// Inverse of [`unpack`].
+fn pack(indices: &[u16], bits: u32) -> Vec<u64> {
+    match bits {
+        1 => pack_at::<1>(indices),
+        2 => pack_at::<2>(indices),
+        3 => pack_at::<3>(indices),
+        4 => pack_at::<4>(indices),
+        5 => pack_at::<5>(indices),
+        6 => pack_at::<6>(indices),
+        7 => pack_at::<7>(indices),
+        8 => pack_at::<8>(indices),
+        9 => pack_at::<9>(indices),
+        10 => pack_at::<10>(indices),
+        11 => pack_at::<11>(indices),
+        12 => pack_at::<12>(indices),
+        _ => {
+            let mut words = vec![0; words_len(bits)];
+            for (i, &n) in indices.iter().enumerate() {
+                write(&mut words, bits, i, usize::from(n));
+            }
+            words
+        }
+    }
+}
+
+fn unpack_at<const B: usize>(words: &[u64]) -> Vec<u16> {
+    let mut out = vec![0u16; SECTION_VOLUME];
+    let mask = (1u64 << B) - 1;
+    for (group, block) in words
+        .as_chunks::<B>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<64>().0)
+    {
+        for (k, n) in block.iter_mut().enumerate() {
+            let bit = k * B;
+            let (w, shift) = (bit / 64, (bit % 64) as u32);
+            let mut v = group[w] >> shift;
+            if shift as usize + B > 64 {
+                v |= group[w + 1] << (64 - shift);
+            }
+            *n = (v & mask) as u16;
+        }
     }
     out
+}
+
+fn pack_at<const B: usize>(indices: &[u16]) -> Vec<u64> {
+    let mut words = vec![0u64; words_len(B as u32)];
+    for (group, block) in words
+        .as_chunks_mut::<B>()
+        .0
+        .iter_mut()
+        .zip(indices.as_chunks::<64>().0)
+    {
+        for (k, &n) in block.iter().enumerate() {
+            let bit = k * B;
+            let (w, shift) = (bit / 64, (bit % 64) as u32);
+            group[w] |= u64::from(n) << shift;
+            if shift as usize + B > 64 {
+                group[w + 1] |= u64::from(n) >> (64 - shift);
+            }
+        }
+    }
+    words
 }

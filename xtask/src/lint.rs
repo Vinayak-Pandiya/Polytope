@@ -936,7 +936,7 @@ mod tests {
     /// are written against the variant where floats are legal.
     fn fixture_policy(rule: Rule) -> Policy {
         match rule {
-            Rule::Libm => Policy::StrictF64,
+            Rule::Libm | Rule::F64Op => Policy::StrictF64,
             Rule::NondeterministicApi => Policy::DeterminismRelevant,
             _ => Policy::Fixed,
         }
@@ -983,6 +983,52 @@ mod tests {
         assert!(hits.iter().any(|f| f.rule == Rule::Libm));
     }
 
+    /// Each function of the F64Op positive fixture is one banned construct;
+    /// each must fire on its own, so no ban hides behind another.
+    #[test]
+    fn strict_f64_bans_each_unpermitted_op() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures")
+            .join(Rule::F64Op.name())
+            .join("positive.rs");
+        let source = std::fs::read_to_string(path).unwrap();
+        let functions: Vec<&str> = source
+            .split(
+                "
+pub fn ",
+            )
+            .skip(1)
+            .collect();
+        assert_eq!(functions.len(), 24);
+        for f in functions {
+            let item = format!("pub fn {f}");
+            let hits = rules::scan(Path::new("t.rs"), &item, Policy::StrictF64).unwrap();
+            let rule = if f.starts_with("qualified_self(") {
+                Rule::Libm
+            } else if f.starts_with("fma_intrinsic") {
+                Rule::Fma
+            } else {
+                Rule::F64Op
+            };
+            assert!(
+                hits.iter().any(|h| h.rule == rule),
+                "{rule:?} did not fire on {item}"
+            );
+        }
+        // Under Fixed, integer `%`, `max(_)` and friends are ordinary.
+        let fixed = "pub fn f(a: i64, b: i64) -> i64 { (a % b).max(b).abs() }";
+        assert!(
+            rules::scan(Path::new("t.rs"), fixed, Policy::Fixed)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            rules::scan(Path::new("t.rs"), fixed, Policy::DeterminismRelevant)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
     /// The same `sin` under Fixed must not fire: polytope-fixed defines
     /// `Fx::sin` and flagging its own correct implementation would make the lint
     /// unusable in the crate it exists to protect.
@@ -994,14 +1040,14 @@ mod tests {
     }
 
     /// The determinism-relevant class exists to be different from the other two
-    /// in audit scope while sharing StrictF64's source rules. If it ever drifts
+    /// in audit scope while sharing StrictF64's source rules (all but F64Op,
+    /// the permitted-list rule for f64 sim code). If it ever drifts
     /// into being a plain sim crate, netsim starts failing on tokio.
     #[test]
     fn determinism_relevant_shares_strict_f64_rules_but_permits_floats() {
-        assert_eq!(
-            Policy::DeterminismRelevant.rules(),
-            Policy::StrictF64.rules()
-        );
+        let mut strict = Policy::StrictF64.rules();
+        assert!(strict.remove(&Rule::F64Op));
+        assert_eq!(Policy::DeterminismRelevant.rules(), strict);
         assert!(!Policy::DeterminismRelevant.rules().contains(&Rule::Float));
         assert!(
             Policy::DeterminismRelevant

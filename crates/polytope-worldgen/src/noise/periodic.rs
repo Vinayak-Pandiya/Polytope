@@ -137,7 +137,7 @@ impl Period {
             if p < 1 || p > MAX_PERIOD {
                 return Err(PeriodError::PeriodOutOfRange);
             }
-            if p % wavelength_m != 0 {
+            if p.rem_euclid(wavelength_m) != 0 {
                 return Err(PeriodError::NotWholeCells);
             }
             cells[a] = p / wavelength_m;

@@ -1,6 +1,7 @@
 //! Periodic noise tests. Under the same strict-`f64` policy as the code.
 
 use super::{Period, PeriodError, periodic2, periodic3};
+use crate::noise::tests::{abs, max, min};
 use crate::noise::{noise2, noise3};
 use core::f64::consts::FRAC_1_SQRT_2;
 use polytope_rng::{Purpose, SimRng};
@@ -27,7 +28,7 @@ fn roll(n: u64, axis: u64) -> u64 {
 /// multiple of the period up to `2^42` m is exact.
 fn coord(n: u64, axis: u64, scale: i64) -> f64 {
     let span = 2 * scale as u64 * 1024;
-    let r = (roll(n, axis) % span) as i64 - scale * 1024;
+    let r = roll(n, axis).rem_euclid(span) as i64 - scale * 1024;
     r as f64 * (1.0 / 1024.0)
 }
 
@@ -128,8 +129,8 @@ fn seam_is_continuous_in_value_and_gradient() {
                 let f = |t: f64| line(axis, other, y, t);
                 // Seam at t = p (equivalently t = 0).
                 let (a, b, c, d) = (f(p - 2.0 * H), f(p - H), f(p), f(p + H));
-                let across = (c - b).abs();
-                let around = (b - a).abs().max((d - c).abs());
+                let across = abs(c - b);
+                let around = max(abs(b - a), abs(d - c));
                 assert!(
                     across <= 2.0 * around + 1e-12,
                     "seam step {across} vs neighbours {around} (axis {axis}, n {n})"
@@ -138,7 +139,7 @@ fn seam_is_continuous_in_value_and_gradient() {
                 // Left and right difference quotients are 2H apart, so agree
                 // to O(H f''); the field varies on the scale of W metres.
                 assert!(
-                    (left - right).abs() < 1e-3,
+                    abs(left - right) < 1e-3,
                     "gradient jump {left} vs {right} (axis {axis}, n {n})"
                 );
             }
@@ -156,7 +157,7 @@ fn small_step_small_change() {
         let d2 = periodic2(SEED, x + H, z, &per) - periodic2(SEED, x, z, &per);
         let d3 = periodic3(SEED, x, y, z + H, &per) - periodic3(SEED, x, y, z, &per);
         for d in [d2, d3] {
-            assert!(d.abs() < 1e-3, "jump {d} at {x}, {y}, {z}");
+            assert!(abs(d) < 1e-3, "jump {d} at {x}, {y}, {z}");
         }
     }
 }
@@ -190,14 +191,14 @@ fn range_is_bounded_and_centred() {
             } else {
                 periodic2(SEED, x, z, &per)
             };
-            assert!(v.abs() <= 1.0 + 1e-12, "out of range: {v}");
-            lo = lo.min(v);
-            hi = hi.max(v);
+            assert!(abs(v) <= 1.0 + 1e-12, "out of range: {v}");
+            lo = min(lo, v);
+            hi = max(hi, v);
             sum += v;
         }
         let mean = sum / N as f64;
         assert!(lo < -0.6 && hi > 0.6, "range barely used: [{lo}, {hi}]");
-        assert!(mean.abs() < 0.01, "mean {mean}");
+        assert!(abs(mean) < 0.01, "mean {mean}");
     }
 }
 
@@ -309,7 +310,7 @@ fn anisotropy(f: &dyn Fn(f64, f64) -> f64, h: f64, samples: u64) -> [f64; 3] {
         let c = f(x, z);
         for (d, &(u, w)) in DIR_TABLE.iter().enumerate() {
             let (p, m) = (f(x + h * u, z + h * w), f(x - h * u, z - h * w));
-            let r = p.abs() - c.abs();
+            let r = abs(p) - abs(c);
             v[0][d] += (p - c) * (p - c);
             v[1][d] += (p - 2.0 * c + m) * (p - 2.0 * c + m);
             v[2][d] += r * r;
@@ -318,7 +319,7 @@ fn anisotropy(f: &dyn Fn(f64, f64) -> f64, h: f64, samples: u64) -> [f64; 3] {
     v.map(|v| {
         let (lo, hi) = v
             .iter()
-            .fold((f64::MAX, 0.0f64), |(lo, hi), &a| (lo.min(a), hi.max(a)));
+            .fold((f64::MAX, 0.0f64), |(lo, hi), &a| (min(lo, a), max(hi, a)));
         hi / lo
     })
 }
