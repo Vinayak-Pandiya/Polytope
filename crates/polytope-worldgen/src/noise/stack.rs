@@ -1,0 +1,394 @@
+//! Fractal stacks: fBm, ridged multifractal and domain warp, in 2D `(x, z)`
+//! and 3D `(x, y, z)` -- `PLAN.md` C3, `SPEC.md` section 7.2.
+//!
+//! Every stack is built on the periodic functions ([`periodic2`],
+//! [`periodic3`]), so it wraps with the world: periodic in `x` and `z`, not in
+//! `y`. Positions are world metres as `f64`, exactly as for C2.
+//!
+//! # A stack is declared, then sampled
+//!
+//! [`StackSpec`] is the declaration: fractal kind, seed, octave count, base
+//! wavelength, lacunarity, gain and the world period. [`Stack::new`] checks it
+//! once and precomputes everything per octave -- the seed, the [`Period`], the
+//! amplitude, the vertical offset, the amplitude sum -- so sampling does no
+//! validation and builds nothing.
+//!
+//! Construction rules (each a [`StackError`], never an approximation):
+//!
+//! - `octaves` in `1..=MAX_OCTAVES`.
+//! - `lacunarity` an integer `>= 2`. Octave `i`'s wavelength is
+//!   `wavelength_m / lacunarity^i` and must be a whole number of metres at
+//!   every octave, computed by exact integer division; a remainder is
+//!   [`StackError::WavelengthNotWhole`]. (A wavelength that would fall below
+//!   1 m always leaves a remainder first, so it is the same error.) In
+//!   practice: lacunarity 2 and a power-of-two base wavelength.
+//! - Every octave's wavelength must divide both periods with at most `2^30`
+//!   cells: C2's [`Period::new`] rules, reported with the octave that failed.
+//!   Since each wavelength divides the one before, the base wavelength
+//!   dividing the period is enough, but every octave is checked anyway.
+//! - `gain` finite and `> 0`, and every amplitude `gain^i` (computed by
+//!   repeated multiplication) a normal `f64`: no octave may underflow to a
+//!   zero or subnormal weight and silently stop contributing.
+//!
+//! # No adaptive octave logic
+//!
+//! The number of octaves evaluated per sample is the declared count, always:
+//! it never depends on the position, a distance, a level of detail, an
+//! amplitude, an intermediate value or any other float. Every loop here runs
+//! over `0..octaves`; there is no early-out when a ridged weight reaches zero
+//! or an amplitude becomes negligible. A test-only counter
+//! (`fixed_octave_count` in the tests) asserts exactly `octaves` noise
+//! evaluations per sample over a varied set of positions, non-finite ones
+//! included.
+//!
+//! # Formulas
+//!
+//! For octave `i` in `0..N`: seed `s_i`, period `P_i` (wavelength
+//! `W_i = W_0 / L^i`), amplitude `a_i` (`a_0 = 1`, `a_i = a_{i-1} * gain`),
+//! `A = ((a_0 + a_1) + a_2) + ...` (summed once, at construction, in octave
+//! order), and noise
+//!
+//! - 2D: `n_i = periodic2(s_i, x, z, P_i)`;
+//! - 3D: `n_i = periodic3(s_i, x, y + o_i, z, P_i)` with vertical offset
+//!   `o_i = (i * Y_SHIFT) * W_i` (`o_0 = 0`, `Y_SHIFT = 2 - golden ratio`).
+//!
+//! The offset exists because gradient noise is exactly zero at its own lattice
+//! vertices and, with an integer lacunarity, every octave's lattice contains
+//! octave 0's. Without it a 3D stack would be exactly 0 (and ridged exactly 1)
+//! at every point of a regular `W_0` grid, which caves would visibly follow.
+//! The offset is vertical only, so it cannot affect horizontal periodicity.
+//! (2D needs none: [`periodic2`] is already a slice between lattice planes.)
+//!
+//! **fBm** (sum in octave order, starting from octave 0's term):
+//!
+//! ```text
+//! fbm = (a_0 n_0 + a_1 n_1 + ... + a_{N-1} n_{N-1}) / A
+//! ```
+//!
+//! **Ridged multifractal** (Musgrave's weighting, offset 1, weight gain 2):
+//!
+//! ```text
+//! w_0 = 1
+//! r_i = 1 - |n_i|                     |n| by comparison and negation
+//! t_i = (r_i * r_i) * w_i
+//! w_{i+1} = min(2 * t_i, 1)           min by comparison
+//! ridged = 2 * ((((0 + a_0 t_0) + a_1 t_1) + ...) / A) - 1
+//! ```
+//!
+//! Each octave's ridges are sharpened by squaring and weighted by the previous
+//! octave's ridge value, so detail concentrates on ridges. The weight only
+//! scales a term; it never skips an evaluation.
+//!
+//! **Domain warp** ([`Warp`]): with `R(x) = reduce(x, period)` (C2's exact
+//! reduction to the representative in `[0, period]`), warp amplitude `M`
+//! metres and three offset stacks `F_x, F_y, F_z`:
+//!
+//! ```text
+//! 2D: u = R(x), v = R(z)
+//!     warp2 = T.sample2(u + M * F_x.sample2(u, v), v + M * F_z.sample2(u, v))
+//! 3D: u = R(x), v = R(z)
+//!     warp3 = T.sample3(u + M * F_x.sample3(u, y, v),
+//!                       y + M * F_y.sample3(u, y, v),
+//!                       v + M * F_z.sample3(u, y, v))
+//! ```
+//!
+//! `F_y` is unused in 2D. The target `T` reduces the displaced position again
+//! inside [`periodic2`] / [`periodic3`].
+//!
+//! # Why the warp wraps, to the bit
+//!
+//! Claim: for `x` and `x + kP` both exactly representable (`P` the period in
+//! `x`), `warp(x + kP, ..) == warp(x, ..)` bit for bit; likewise in `z`.
+//!
+//! The naive form `T(x + M F(x))` does *not* give this. `F(x + kP)` and `F(x)`
+//! are the same bits (C2), but `fl(x + d)` and `fl((x + kP) + d)` are two
+//! roundings of reals `kP` apart at different exponents, and need not differ
+//! by exactly `kP`; their phases after reduction can then differ in the last
+//! bits. So the warp reduces *first*:
+//!
+//! 1. `u = R(x)` is a function of `(floor(x) mod P, x - floor(x))` alone, and
+//!    C2 proves that pair identical for `x` and `x + kP` (the floors are exact
+//!    integers `kP` apart, so both subtractions round the same real
+//!    difference). Hence `u` is identical. Same for `v` and `z`; `y` is not
+//!    shifted at all.
+//! 2. Every offset stack is evaluated at `(u, y, v)`: identical inputs, so
+//!    identical outputs (this does not even need the offset stacks to be
+//!    periodic -- they are, which is what makes the field *continuous* at the
+//!    seam, not what makes it bit-identical).
+//! 3. `M * F`, `u + M * F` and `y + M * F` are single correctly rounded IEEE
+//!    operations on identical operands, so identical.
+//! 4. `T` is a fixed function of its (identical) inputs.
+//!
+//! Every step is "same operation, same operand bits", so the result is the
+//! same bits. `u` need not be exact (step 1 may round, and a tiny negative `x`
+//! gives `u = P`); only identity matters. Continuity across the seam comes
+//! from the maths: `T` and the `F` are periodic fields, so as `u` jumps from
+//! `P` to `0` the displaced point jumps by exactly one period of `T`.
+//!
+//! fBm and ridged need no such step: they pass `x` straight to the periodic
+//! functions, which reduce exactly (C2), and add nothing to `x` first.
+//!
+//! # Output range
+//!
+//! Let `u = 2^-53` and `B` bound `|n_i|`: C1/C2's "`[-1, 1]` up to a few ulp"
+//! (C1 pins overshoots of 7 and 4 ulp; the bound is empirical, as in the
+//! reference). Standard rounding analysis (each product, each of the `N - 1`
+//! additions in both sums, and the division round once):
+//!
+//! - **fBm**: `|fbm| <= B (1 + u)^(N+1) / (1 - u)^(N-1) < B (1 + (2N + 1) u)`.
+//!   For `N <= 16` and `B <= 1 + 8u` that is `< 1 + 41u`, about
+//!   `1 + 4.6e-15`. Not exactly `[-1, 1]`.
+//! - **Ridged**: exactly `[-1, 1]`, no overshoot. `|n_i| >= 0` makes
+//!   `r_i <= 1`, so `|r_i| <= 1` (`r_i` dips a few ulp below 0 only when
+//!   `|n_i|` overshoots 1), so `t_i` and `w_i` stay in `[0, 1]`. Rounding is
+//!   monotone, so `fl(a_i t_i) <= a_i` and the running sum never exceeds the
+//!   same-order sum of the `a_i`, which is `A`; hence the quotient is in
+//!   `[0, 1]` exactly, `2q` is exact, and `fl(2q - 1)` is in `[-1, 1]`.
+//! - **Warp**: the target's range.
+//!
+//! These hold for any gain the constructor accepts; gain 0.5 additionally
+//! makes every amplitude, every `a_i n_i` and `A` exact. `range_bounds` checks
+//! them over a large sample.
+//!
+//! Non-finite input: every octave is `0.0` (C2), so fBm gives `0.0`, ridged
+//! `1.0` (its value on a zero field), warp its target's value at a non-finite
+//! point.
+//!
+//! # The quantization seam (C4)
+//!
+//! Stacks return `f64` and stop there. C4's single declared quantization
+//! boundary must **clamp** to its range before round-half-to-even: fBm can
+//! exceed 1 by a few ulp, and nothing upstream promises otherwise.
+//!
+//! # Strict `f64`: every operation used here
+//!
+//! `+`, `-`, `*`, `/` (IEEE correctly rounded); comparison (`<`, `>`, `>=`);
+//! unary `-` (absolute value as `if n < 0.0 { -n } else { n }`, the
+//! negation-based form on the permitted list, and `min(., 1)` as a comparison
+//! and select); `is_finite`/`is_normal` (classification predicates); and
+//! `usize as f64` / `i64 as f64` casts of small integers (exact). Plus C2's
+//! functions, which use the same set. No `abs`/`min`/`max`/`clamp`/`powi`
+//! methods, no `sqrt`, no `mul_add`, no `f32`, no float-dependent loop bound.
+
+use super::periodic::{Period, PeriodError, periodic2, periodic3, reduce};
+use polytope_rng::{Purpose, SimRng};
+
+/// The hard maximum octave count. At lacunarity 2 sixteen octaves span a
+/// factor of 32768 in wavelength, more than a chunk (1024 m) down to 1 m
+/// voxels needs.
+pub const MAX_OCTAVES: usize = 16;
+
+/// Bulk purpose for per-octave seeds: `roll(stack seed, octave, 0, ..)`.
+const OCTAVE_SEED: Purpose = Purpose::bulk(0x4F43_5441_5645_5344); // "OCTAVESD"
+
+/// Musgrave's ridged weight gain: `w_{i+1} = min(2 t_i, 1)`.
+const RIDGE_WEIGHT: f64 = 2.0;
+
+/// `2 - phi`: the vertical offset per octave, in octave wavelengths. Its
+/// multiples are never a multiple of one half for `i <= 15`, so no octave
+/// `i >= 1` puts octave 0's lattice points back on its own lattice.
+const Y_SHIFT: f64 = 0.381_966_011_250_105_1;
+
+/// Which fractal sum a [`Stack`] computes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fractal {
+    Fbm,
+    Ridged,
+}
+
+/// A stack's declaration. See the module docs for the rules [`Stack::new`]
+/// enforces.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackSpec {
+    pub fractal: Fractal,
+    /// The stack's seed; per-octave seeds are derived from it.
+    pub seed: u64,
+    /// Octaves evaluated per sample, always exactly this many.
+    pub octaves: usize,
+    /// Octave 0's wavelength in whole metres.
+    pub wavelength_m: i64,
+    /// Wavelength ratio between consecutive octaves.
+    pub lacunarity: i64,
+    /// Amplitude ratio between consecutive octaves.
+    pub gain: f64,
+    /// The world's horizontal period `[x, z]` in whole metres.
+    pub period_m: [i64; 2],
+}
+
+/// Why a [`StackSpec`] or [`Warp`] was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackError {
+    /// `octaves` outside `1..=MAX_OCTAVES`.
+    OctavesOutOfRange,
+    /// `lacunarity < 2`.
+    LacunarityOutOfRange,
+    /// Octave `octave`'s wavelength is not a whole number of metres.
+    WavelengthNotWhole { octave: usize },
+    /// Octave `octave`'s wavelength does not fit the period (C2's rules).
+    Period { octave: usize, error: PeriodError },
+    /// Gain not finite and positive, or an amplitude not a normal `f64`.
+    GainOutOfRange,
+    /// Warp amplitude not finite and `>= 0`.
+    AmplitudeOutOfRange,
+    /// A warp's stacks do not share one world period.
+    PeriodMismatch,
+}
+
+/// A checked fBm or ridged stack, ready to sample.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stack {
+    fractal: Fractal,
+    octaves: usize,
+    seeds: [u64; MAX_OCTAVES],
+    periods: [Period; MAX_OCTAVES],
+    amplitudes: [f64; MAX_OCTAVES],
+    y_offsets: [f64; MAX_OCTAVES],
+    amplitude_sum: f64,
+}
+
+impl Stack {
+    /// Checks `spec` and precomputes every octave; see the module docs.
+    pub fn new(spec: &StackSpec) -> Result<Stack, StackError> {
+        if spec.octaves == 0 || spec.octaves > MAX_OCTAVES {
+            return Err(StackError::OctavesOutOfRange);
+        }
+        if spec.lacunarity < 2 {
+            return Err(StackError::LacunarityOutOfRange);
+        }
+        if !(spec.gain > 0.0 && spec.gain.is_finite()) {
+            return Err(StackError::GainOutOfRange);
+        }
+        let period = |octave: usize, w: i64| {
+            Period::new(spec.period_m, w).map_err(|error| StackError::Period { octave, error })
+        };
+        let mut stack = Stack {
+            fractal: spec.fractal,
+            octaves: spec.octaves,
+            seeds: [0; MAX_OCTAVES],
+            periods: [period(0, spec.wavelength_m)?; MAX_OCTAVES],
+            amplitudes: [0.0; MAX_OCTAVES],
+            y_offsets: [0.0; MAX_OCTAVES],
+            amplitude_sum: 0.0,
+        };
+        let (mut w, mut a) = (spec.wavelength_m, 1.0);
+        for i in 0..spec.octaves {
+            if i > 0 {
+                if w % spec.lacunarity != 0 {
+                    return Err(StackError::WavelengthNotWhole { octave: i });
+                }
+                w /= spec.lacunarity;
+                a *= spec.gain;
+                stack.periods[i] = period(i, w)?;
+                stack.y_offsets[i] = (i as f64 * Y_SHIFT) * w as f64;
+            }
+            if !a.is_normal() {
+                return Err(StackError::GainOutOfRange);
+            }
+            stack.seeds[i] = SimRng::roll(spec.seed, i as u64, 0, OCTAVE_SEED);
+            stack.amplitudes[i] = a;
+            stack.amplitude_sum = if i == 0 { a } else { stack.amplitude_sum + a };
+        }
+        Ok(stack)
+    }
+
+    /// The world period this stack wraps with, `[x, z]` metres.
+    pub fn period_m(&self) -> [i64; 2] {
+        self.periods[0].period_m
+    }
+
+    /// The stack over world `(x, z)` metres. See the module docs for formula
+    /// and range; clamp before quantizing.
+    pub fn sample2(&self, x: f64, z: f64) -> f64 {
+        self.combine(|i| periodic2(self.seeds[i], x, z, &self.periods[i]))
+    }
+
+    /// The stack over world `(x, y, z)` metres, periodic in `x` and `z` only.
+    /// See the module docs for formula and range; clamp before quantizing.
+    pub fn sample3(&self, x: f64, y: f64, z: f64) -> f64 {
+        self.combine(|i| periodic3(self.seeds[i], x, y + self.y_offsets[i], z, &self.periods[i]))
+    }
+
+    /// The fractal sum over `octave(0..self.octaves)`, each evaluated exactly
+    /// once, in order.
+    fn combine(&self, mut octave: impl FnMut(usize) -> f64) -> f64 {
+        let mut octave = |i| {
+            #[cfg(test)]
+            tests::count_evaluation();
+            octave(i)
+        };
+        match self.fractal {
+            Fractal::Fbm => {
+                let mut sum = self.amplitudes[0] * octave(0);
+                for i in 1..self.octaves {
+                    sum += self.amplitudes[i] * octave(i);
+                }
+                sum / self.amplitude_sum
+            }
+            Fractal::Ridged => {
+                let (mut sum, mut weight) = (0.0, 1.0);
+                for i in 0..self.octaves {
+                    let n = octave(i);
+                    let r = 1.0 - if n < 0.0 { -n } else { n };
+                    let t = (r * r) * weight;
+                    let next = RIDGE_WEIGHT * t;
+                    weight = if next > 1.0 { 1.0 } else { next };
+                    sum += self.amplitudes[i] * t;
+                }
+                2.0 * (sum / self.amplitude_sum) - 1.0
+            }
+        }
+    }
+}
+
+/// A domain-warped stack: the target sampled at a position displaced by
+/// `amplitude_m` metres times three offset stacks (`x`, `y`, `z`; 2D uses `x`
+/// and `z`). See the module docs for the formula and the wrap proof.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Warp {
+    target: Stack,
+    offsets: [Stack; 3],
+    amplitude_m: f64,
+}
+
+impl Warp {
+    /// All four stacks must share one world period; `amplitude_m` must be
+    /// finite and `>= 0`. Give the offset stacks distinct seeds, or the
+    /// displacement degenerates to a diagonal.
+    pub fn new(target: Stack, offsets: [Stack; 3], amplitude_m: f64) -> Result<Warp, StackError> {
+        if offsets.iter().any(|o| o.period_m() != target.period_m()) {
+            return Err(StackError::PeriodMismatch);
+        }
+        if !(amplitude_m >= 0.0 && amplitude_m.is_finite()) {
+            return Err(StackError::AmplitudeOutOfRange);
+        }
+        Ok(Warp {
+            target,
+            offsets,
+            amplitude_m,
+        })
+    }
+
+    /// The warped stack over world `(x, z)` metres. The target's range.
+    pub fn sample2(&self, x: f64, z: f64) -> f64 {
+        let p = self.target.period_m();
+        let (u, v) = (reduce(x, p[0]), reduce(z, p[1]));
+        let dx = self.amplitude_m * self.offsets[0].sample2(u, v);
+        let dz = self.amplitude_m * self.offsets[2].sample2(u, v);
+        self.target.sample2(u + dx, v + dz)
+    }
+
+    /// The warped stack over world `(x, y, z)` metres, periodic in `x` and
+    /// `z`. The target's range.
+    pub fn sample3(&self, x: f64, y: f64, z: f64) -> f64 {
+        let p = self.target.period_m();
+        let (u, v) = (reduce(x, p[0]), reduce(z, p[1]));
+        let d = self
+            .offsets
+            .each_ref()
+            .map(|o| self.amplitude_m * o.sample3(u, y, v));
+        self.target.sample3(u + d[0], y + d[1], v + d[2])
+    }
+}
+
+#[cfg(test)]
+mod tests;

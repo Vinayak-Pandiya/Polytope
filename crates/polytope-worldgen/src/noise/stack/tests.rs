@@ -1,0 +1,657 @@
+//! Fractal stack tests. Under the same strict-`f64` policy as the code.
+
+use super::{Fractal, MAX_OCTAVES, Stack, StackError, StackSpec, Warp};
+use crate::noise::{Period, PeriodError, periodic2, periodic3};
+use core::cell::Cell;
+use polytope_rng::{Purpose, SimRng};
+use std::vec::Vec;
+
+std::thread_local! {
+    static EVALUATIONS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Called once per octave evaluation by `Stack::combine` (test builds only).
+pub(super) fn count_evaluation() {
+    EVALUATIONS.with(|c| c.set(c.get() + 1));
+}
+
+/// Noise evaluations `f` performs on this thread.
+fn evaluations(f: impl FnOnce() -> f64) -> u64 {
+    let before = EVALUATIONS.with(Cell::get);
+    f();
+    EVALUATIONS.with(Cell::get) - before
+}
+
+const SEED: u64 = 0x504F_4C59_544F_5045;
+/// A rectangular world, 16 x 12 chunks, so the two axes cannot be confused.
+const PX: i64 = 16 * 1024;
+const PZ: i64 = 12 * 1024;
+
+fn spec(fractal: Fractal, seed: u64, octaves: usize) -> StackSpec {
+    StackSpec {
+        fractal,
+        seed,
+        octaves,
+        wavelength_m: 1024,
+        lacunarity: 2,
+        gain: 0.5,
+        period_m: [PX, PZ],
+    }
+}
+
+fn stack(fractal: Fractal, seed: u64, octaves: usize) -> Stack {
+    Stack::new(&spec(fractal, seed, octaves)).unwrap()
+}
+
+fn fbm() -> Stack {
+    stack(Fractal::Fbm, SEED, 6)
+}
+
+fn ridged() -> Stack {
+    stack(Fractal::Ridged, SEED ^ 1, 5)
+}
+
+/// A 4-octave fBm warped by 3-octave offsets of 256 m wavelength, 64 m deep.
+fn warp() -> Warp {
+    let offset = |seed| {
+        Stack::new(&StackSpec {
+            wavelength_m: 256,
+            ..spec(Fractal::Fbm, seed, 3)
+        })
+        .unwrap()
+    };
+    Warp::new(
+        stack(Fractal::Fbm, SEED ^ 2, 4),
+        [offset(SEED ^ 3), offset(SEED ^ 4), offset(SEED ^ 5)],
+        64.0,
+    )
+    .unwrap()
+}
+
+/// The six fields under test, as `(name, 2D?, f(x, y, z))` (2D ignores `y`).
+type Field = (&'static str, std::boxed::Box<dyn Fn(f64, f64, f64) -> f64>);
+
+fn fields() -> [Field; 6] {
+    let (f, r, w) = (fbm(), ridged(), warp());
+    let (f3, r3, w3) = (f.clone(), r.clone(), w.clone());
+    [
+        ("fbm2", std::boxed::Box::new(move |x, _, z| f.sample2(x, z))),
+        (
+            "ridged2",
+            std::boxed::Box::new(move |x, _, z| r.sample2(x, z)),
+        ),
+        (
+            "warp2",
+            std::boxed::Box::new(move |x, _, z| w.sample2(x, z)),
+        ),
+        (
+            "fbm3",
+            std::boxed::Box::new(move |x, y, z| f3.sample3(x, y, z)),
+        ),
+        (
+            "ridged3",
+            std::boxed::Box::new(move |x, y, z| r3.sample3(x, y, z)),
+        ),
+        (
+            "warp3",
+            std::boxed::Box::new(move |x, y, z| w3.sample3(x, y, z)),
+        ),
+    ]
+}
+
+fn roll(n: u64, axis: u64) -> u64 {
+    const SAMPLES: Purpose = Purpose::bulk(0x5354_4143_4B53); // "STACKS"
+    SimRng::roll(SEED, n, axis, SAMPLES)
+}
+
+/// A coordinate in `[-scale, scale)` metres on a `2^-10` m grid, so adding any
+/// multiple of the period up to `2^42` m is exact.
+fn coord(n: u64, axis: u64, scale: i64) -> f64 {
+    let span = 2 * scale as u64 * 1024;
+    let r = (roll(n, axis) % span) as i64 - scale * 1024;
+    r as f64 * (1.0 / 1024.0)
+}
+
+/// Interesting single-axis positions: octave lattice points, the seam from
+/// both sides, signed zero, negatives.
+fn special(p: i64) -> [f64; 14] {
+    let p = p as f64;
+    [
+        0.0,
+        -0.0,
+        1024.0,
+        512.5,
+        -32.0,
+        0.5,
+        p,
+        p - 1.0,
+        p - 1.0 / 1024.0,
+        p + 1.0 / 1024.0,
+        -1.0 / 1024.0,
+        -p,
+        p * 0.5 + 0.25,
+        -3.75,
+    ]
+}
+
+const SHIFTS: [i64; 6] = [1, -1, 2, -2, 1000, -1000];
+const YS: [f64; 4] = [0.0, -300.5, 17.125, 511.0];
+
+fn assert_same(a: f64, b: f64, what: &str) {
+    assert_eq!(a.to_bits(), b.to_bits(), "{what}: {a} vs {b}");
+}
+
+#[test]
+fn wrap_is_bit_identical() {
+    let mut xs: Vec<f64> = special(PX).to_vec();
+    let mut zs: Vec<f64> = special(PZ).to_vec();
+    for n in 0..60 {
+        xs.push(coord(n, 0, 3 * PX));
+        zs.push(coord(n, 1, 3 * PZ));
+    }
+    for (name, f) in fields() {
+        let ys: &[f64] = if name.ends_with('2') { &[0.0] } else { &YS };
+        for (&x, &z) in xs.iter().zip(zs.iter().cycle()) {
+            for &y in ys {
+                let base = f(x, y, z);
+                for &k in &SHIFTS {
+                    let (x2, z2) = (x + (k * PX) as f64, z + (k * PZ) as f64);
+                    assert_same(base, f(x2, y, z), name);
+                    assert_same(base, f(x, y, z2), name);
+                    assert_same(base, f(x2, y, z2), name);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn y_is_not_periodic() {
+    for (name, f) in fields().into_iter().skip(3) {
+        let mut same = 0;
+        for n in 0..300 {
+            let (x, y, z) = (coord(n, 0, PX), coord(n, 1, 500), coord(n, 2, PZ));
+            let v = f(x, y, z);
+            for dy in [PX, PZ, 1024] {
+                same += usize::from(v == f(x, y + dy as f64, z));
+            }
+        }
+        assert!(
+            same < 5,
+            "{name}: {same} of 900 samples repeated vertically"
+        );
+    }
+}
+
+/// Walking a line across the seam in tiny steps, the step that crosses it
+/// changes the value no more than its neighbours do (C2's test, per stack).
+#[test]
+fn seam_is_continuous() {
+    const H: f64 = 1.0 / 4096.0;
+    for (name, f) in fields() {
+        for n in 0..32 {
+            let y = coord(n, 2, 500);
+            for (axis, p, other) in [(0, PX, coord(n, 1, PZ)), (1, PZ, coord(n, 0, PX))] {
+                let p = p as f64;
+                let g = |t: f64| {
+                    if axis == 0 {
+                        f(t, y, other)
+                    } else {
+                        f(other, y, t)
+                    }
+                };
+                let (a, b, c, d) = (g(p - 2.0 * H), g(p - H), g(p), g(p + H));
+                let across = (c - b).abs();
+                let around = (b - a).abs().max((d - c).abs());
+                assert!(
+                    across <= 2.0 * around + 1e-12,
+                    "{name}: seam step {across} vs neighbours {around} (axis {axis}, n {n})"
+                );
+            }
+        }
+    }
+}
+
+/// No adaptive octave logic: exactly the declared octaves per sample, for
+/// every sample, whatever the position.
+#[test]
+fn fixed_octave_count() {
+    let mut positions: Vec<[f64; 3]> = Vec::new();
+    for n in 0..200 {
+        positions.push([coord(n, 0, 3 * PX), coord(n, 1, 600), coord(n, 2, 3 * PZ)]);
+    }
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        positions.push([bad, 0.5, 0.5]);
+        positions.push([0.5, bad, 0.5]);
+    }
+    positions.extend([
+        [0.0, 0.0, 0.0],
+        [PX as f64, 0.0, PZ as f64],
+        [1.0e15, -1.0e9, -1.0e15],
+        [-0.0, -0.0, -0.0],
+    ]);
+    for octaves in [1, 2, 7, MAX_OCTAVES] {
+        let spec = StackSpec {
+            wavelength_m: 1 << 15,
+            period_m: [1 << 16, 1 << 16],
+            ..spec(Fractal::Fbm, SEED, octaves)
+        };
+        for fractal in [Fractal::Fbm, Fractal::Ridged] {
+            let s = Stack::new(&StackSpec { fractal, ..spec }).unwrap();
+            for &[x, y, z] in &positions {
+                assert_eq!(evaluations(|| s.sample2(x, z)), octaves as u64);
+                assert_eq!(evaluations(|| s.sample3(x, y, z)), octaves as u64);
+            }
+        }
+    }
+    let w = warp();
+    for &[x, y, z] in &positions {
+        assert_eq!(evaluations(|| w.sample2(x, z)), 4 + 3 + 3);
+        assert_eq!(evaluations(|| w.sample3(x, y, z)), 4 + 3 + 3 + 3);
+    }
+}
+
+#[test]
+fn construction_refuses_what_cannot_wrap_or_would_drop_an_octave() {
+    use StackError::*;
+    let base = spec(Fractal::Fbm, SEED, 4);
+    let err = |s: StackSpec| Stack::new(&s).unwrap_err();
+    assert_eq!(err(StackSpec { octaves: 0, ..base }), OctavesOutOfRange);
+    assert_eq!(
+        err(StackSpec {
+            octaves: MAX_OCTAVES + 1,
+            ..base
+        }),
+        OctavesOutOfRange
+    );
+    assert_eq!(
+        err(StackSpec {
+            lacunarity: 1,
+            ..base
+        }),
+        LacunarityOutOfRange
+    );
+    assert_eq!(
+        err(StackSpec {
+            lacunarity: 0,
+            ..base
+        }),
+        LacunarityOutOfRange
+    );
+    assert_eq!(
+        err(StackSpec {
+            lacunarity: -2,
+            ..base
+        }),
+        LacunarityOutOfRange
+    );
+    // 1024 / 3 is not whole: the second octave fails.
+    assert_eq!(
+        err(StackSpec {
+            lacunarity: 3,
+            ..base
+        }),
+        WavelengthNotWhole { octave: 1 }
+    );
+    // 96 -> 48 -> 24 -> 12 -> 6 -> 3 -> 1.5: the sixth octave fails.
+    assert_eq!(
+        err(StackSpec {
+            wavelength_m: 96,
+            octaves: 7,
+            period_m: [96 * 64, 96 * 32],
+            ..base
+        }),
+        WavelengthNotWhole { octave: 6 }
+    );
+    // Halving below 1 m: 4 -> 2 -> 1 -> 0.5.
+    assert_eq!(
+        err(StackSpec {
+            wavelength_m: 4,
+            ..base
+        }),
+        WavelengthNotWhole { octave: 3 }
+    );
+    // The base wavelength does not divide the period (12 * 1024 / 5 * 1024).
+    assert_eq!(
+        err(StackSpec {
+            wavelength_m: 5 * 1024,
+            octaves: 1,
+            ..base
+        }),
+        Period {
+            octave: 0,
+            error: PeriodError::NotWholeCells
+        }
+    );
+    assert_eq!(
+        err(StackSpec {
+            wavelength_m: 0,
+            ..base
+        }),
+        Period {
+            octave: 0,
+            error: PeriodError::WavelengthOutOfRange
+        }
+    );
+    assert_eq!(
+        err(StackSpec {
+            period_m: [0, 1024],
+            ..base
+        }),
+        Period {
+            octave: 0,
+            error: PeriodError::PeriodOutOfRange
+        }
+    );
+    // Too many cells at the finest octave only.
+    assert_eq!(
+        err(StackSpec {
+            period_m: [1 << 31, 1 << 31],
+            wavelength_m: 4,
+            octaves: 3,
+            ..base
+        }),
+        Period {
+            octave: 2,
+            error: PeriodError::TooManyCells
+        }
+    );
+    for gain in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+        assert_eq!(err(StackSpec { gain, ..base }), GainOutOfRange, "{gain}");
+    }
+    // An amplitude that underflows (1e-200^2) or overflows (1e200^2).
+    assert_eq!(
+        err(StackSpec {
+            gain: 1e-200,
+            ..base
+        }),
+        GainOutOfRange
+    );
+    assert_eq!(
+        err(StackSpec {
+            gain: 1e200,
+            ..base
+        }),
+        GainOutOfRange
+    );
+    assert!(Stack::new(&StackSpec { gain: 1.0, ..base }).is_ok());
+    assert!(
+        Stack::new(&StackSpec {
+            lacunarity: 4,
+            ..base
+        })
+        .is_ok()
+    );
+    assert!(
+        Stack::new(&StackSpec {
+            octaves: MAX_OCTAVES,
+            wavelength_m: 1 << 15,
+            period_m: [1 << 15, 3 << 15],
+            ..base
+        })
+        .is_ok()
+    );
+
+    let s = fbm();
+    let other = Stack::new(&StackSpec {
+        period_m: [PX, PX],
+        ..spec(Fractal::Fbm, SEED, 2)
+    })
+    .unwrap();
+    assert_eq!(
+        Warp::new(s.clone(), [s.clone(), other, s.clone()], 1.0),
+        Err(PeriodMismatch)
+    );
+    for m in [-1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            Warp::new(s.clone(), [s.clone(), s.clone(), s.clone()], m),
+            Err(AmplitudeOutOfRange)
+        );
+    }
+    assert!(Warp::new(s.clone(), [s.clone(), s.clone(), s], 0.0).is_ok());
+}
+
+/// `1 + 41 * 2^-53`: the documented fBm bound for `N <= 16` and C1/C2
+/// overshoot `<= 8` ulp (module docs).
+const FBM_BOUND: f64 = 1.0 + 41.0 / 9_007_199_254_740_992.0;
+
+#[test]
+fn range_bounds() {
+    // A one-off 2M-sample release run is quoted in the commit message; 40k
+    // keeps the debug run quick.
+    const N: u64 = 40_000;
+    let stats = |f: &dyn Fn(u64) -> f64| {
+        let (mut lo, mut hi, mut sum) = (f64::MAX, f64::MIN, 0.0);
+        for n in 0..N {
+            let v = f(n);
+            lo = lo.min(v);
+            hi = hi.max(v);
+            sum += v;
+        }
+        (lo, hi, sum / N as f64)
+    };
+    let pos = |n| (coord(n, 0, PX), coord(n, 1, 500), coord(n, 2, PZ));
+    let (f, r) = (fbm(), ridged());
+    for three in [false, true] {
+        let (lo, hi, mean) = stats(&|n| {
+            let (x, y, z) = pos(n);
+            if three {
+                f.sample3(x, y, z)
+            } else {
+                f.sample2(x, z)
+            }
+        });
+        std::println!("fbm 3D {three}: [{lo}, {hi}] mean {mean}");
+        assert!(-FBM_BOUND <= lo && hi <= FBM_BOUND, "fbm [{lo}, {hi}]");
+        assert!(lo < -0.4 && hi > 0.4, "fbm range barely used: [{lo}, {hi}]");
+        assert!(mean.abs() < 0.03, "fbm mean {mean}");
+
+        let (lo, hi, mean) = stats(&|n| {
+            let (x, y, z) = pos(n);
+            if three {
+                r.sample3(x, y, z)
+            } else {
+                r.sample2(x, z)
+            }
+        });
+        std::println!("ridged 3D {three}: [{lo}, {hi}] mean {mean}");
+        assert!((-1.0..=1.0).contains(&lo) && (-1.0..=1.0).contains(&hi));
+        assert!(
+            lo < -0.6 && hi > 0.3,
+            "ridged range barely used: [{lo}, {hi}]"
+        );
+        // Ridged is skewed low (most of the field is between ridges).
+        assert!(-0.7 < mean && mean < 0.0, "ridged mean {mean}");
+    }
+}
+
+/// Ridged is exactly in `[-1, 1]` even where an octave overshoots 1: the C1
+/// overshoot point as a one-octave stack's only octave would be ideal, but
+/// stacks derive their own seeds, so check the extreme inputs directly.
+#[test]
+fn ridged_is_exactly_bounded_on_overshooting_noise() {
+    let s = stack(Fractal::Ridged, SEED, 3);
+    for n in [
+        1.0 + 8.0 * f64::EPSILON,
+        -1.0 - 8.0 * f64::EPSILON,
+        1.0,
+        -1.0,
+        0.0,
+        -0.0,
+    ] {
+        let v = s.combine(|_| n);
+        assert!((-1.0..=1.0).contains(&v), "{n} -> {v}");
+    }
+    assert_eq!(s.combine(|_| 0.0), 1.0);
+    let f = stack(Fractal::Fbm, SEED, 3);
+    assert_eq!(f.combine(|_| 1.0), 1.0);
+    assert_eq!(f.combine(|_| -1.0), -1.0);
+}
+
+#[test]
+fn every_octave_contributes() {
+    for fractal in [Fractal::Fbm, Fractal::Ridged] {
+        for octaves in 2..=6 {
+            let (a, b) = (
+                stack(fractal, SEED, octaves),
+                stack(fractal, SEED, octaves - 1),
+            );
+            let mut differ = 0;
+            for n in 0..500 {
+                let (x, y, z) = (coord(n, 0, PX), coord(n, 1, 500), coord(n, 2, PZ));
+                differ += usize::from(a.sample2(x, z) != b.sample2(x, z));
+                differ += usize::from(a.sample3(x, y, z) != b.sample3(x, y, z));
+            }
+            assert!(differ > 990, "{fractal:?} {octaves}: only {differ} of 1000");
+        }
+    }
+    // The warp really displaces.
+    let w = warp();
+    let t = stack(Fractal::Fbm, SEED ^ 2, 4);
+    let mut differ = 0;
+    for n in 0..500 {
+        let (x, z) = (coord(n, 0, PX), coord(n, 2, PZ));
+        differ += usize::from(w.sample2(x, z) != t.sample2(x, z));
+    }
+    assert!(differ > 495, "warp displaced only {differ} of 500");
+}
+
+/// One octave adds nothing hidden: a one-octave fBm is its periodic function,
+/// bit for bit, at any gain.
+#[test]
+fn one_octave_fbm_is_the_periodic_function() {
+    for gain in [1.0, 0.5, 0.3] {
+        let s = Stack::new(&StackSpec {
+            gain,
+            ..spec(Fractal::Fbm, SEED, 1)
+        })
+        .unwrap();
+        let per = Period::new([PX, PZ], 1024).unwrap();
+        for n in 0..2000 {
+            let (x, y, z) = (coord(n, 0, 3 * PX), coord(n, 1, 500), coord(n, 2, 3 * PZ));
+            assert_same(s.sample2(x, z), periodic2(s.seeds[0], x, z, &per), "2D");
+            assert_same(
+                s.sample3(x, y, z),
+                periodic3(s.seeds[0], x, y, z, &per),
+                "3D",
+            );
+        }
+        for (x, z) in [(0.0, 0.0), (-0.0, -0.0), (f64::NAN, 1.0)] {
+            assert_same(s.sample2(x, z), periodic2(s.seeds[0], x, z, &per), "2D");
+        }
+    }
+}
+
+/// Pearson correlation of two fields over a sample.
+/// Random `y` too, so a 3D comparison averages over lattice phase.
+fn correlation(f: impl Fn(f64, f64, f64) -> f64, g: impl Fn(f64, f64, f64) -> f64) -> f64 {
+    let (mut sf, mut sg, mut sff, mut sgg, mut sfg) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    const N: u64 = 4000;
+    for n in 0..N {
+        let (x, y, z) = (coord(n, 0, PX), coord(n, 1, 500), coord(n, 2, PZ));
+        let (a, b) = (f(x, y, z), g(x, y, z));
+        sf += a;
+        sg += b;
+        sff += a * a;
+        sgg += b * b;
+        sfg += a * b;
+    }
+    let n = N as f64;
+    (sfg / n - sf / n * sg / n) / ((sff / n - sf * sf / n / n) * (sgg / n - sg * sg / n / n)).sqrt()
+}
+
+/// Different seeds give uncorrelated fBm. Ridged is built from `|n|`, and
+/// `|n|` is *not* seed-independent on a shared lattice: gradient noise is 0 at
+/// its lattice vertices for every seed, so its variance is lattice-locked.
+/// Measured on the bare C2 field (4000 samples): `|periodic3|` for seeds 1 and
+/// 2 correlates at 0.14, `|periodic2|` at 0.11, and shifting one field's
+/// lattice by a non-lattice offset removes it (-0.01). Two ridged stacks that
+/// share wavelengths inherit that, so their bound here is looser. See the C3
+/// commit message for the fix C5 can choose if two ridged stacks must be
+/// independent (seed-derived lattice phase offsets).
+#[test]
+fn seeds_decorrelate_and_octave_seeds_are_distinct() {
+    for (fractal, bound) in [(Fractal::Fbm, 0.06), (Fractal::Ridged, 0.2)] {
+        let (a, b) = (stack(fractal, 1, 4), stack(fractal, 2, 4));
+        let rho2 = correlation(|x, _, z| a.sample2(x, z), |x, _, z| b.sample2(x, z));
+        let rho3 = correlation(|x, y, z| a.sample3(x, y, z), |x, y, z| b.sample3(x, y, z));
+        std::println!("{fractal:?} seeds 1, 2: rho 2D {rho2}, 3D {rho3}");
+        for rho in [rho2, rho3] {
+            assert!(rho.abs() < bound, "{fractal:?} seeds 1, 2 correlate: {rho}");
+        }
+        let same = correlation(|x, _, z| a.sample2(x, z), |x, _, z| a.sample2(x, z));
+        assert!(same > 0.999);
+    }
+    let s = stack(Fractal::Fbm, SEED, MAX_OCTAVES.min(10));
+    let seeds = &s.seeds[..s.octaves];
+    for (i, a) in seeds.iter().enumerate() {
+        assert_ne!(*a, SEED);
+        for b in &seeds[i + 1..] {
+            assert_ne!(a, b);
+        }
+    }
+    // Not `seed + i`: neighbouring stack seeds share no octave seed.
+    let t = stack(Fractal::Fbm, SEED + 1, 10);
+    for a in seeds {
+        assert!(!t.seeds[..10].contains(a));
+    }
+}
+
+/// Golden digests: FNV-1a over output bits on a grid of `special` positions
+/// plus far-away and awkward ones, per field.
+fn digests() -> [u64; 6] {
+    const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
+    let fnv = |acc: u64, v: f64| {
+        v.to_bits().to_le_bytes().iter().fold(acc, |h, b| {
+            (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01B3)
+        })
+    };
+    let extra = [
+        2.593_741_852_963_111,
+        -13.37,
+        123_456.789,
+        -987_654.321,
+        1_099_511_627_776.5,
+    ];
+    let xs: Vec<f64> = special(PX).iter().chain(&extra).copied().collect();
+    let zs: Vec<f64> = special(PZ).iter().chain(&extra).copied().collect();
+    fields().map(|(name, f)| {
+        let ys: &[f64] = if name.ends_with('2') {
+            &[0.0]
+        } else {
+            &[0.0, -0.0, 31.5, -511.75, 512.0]
+        };
+        let mut h = FNV_OFFSET;
+        for &x in &xs {
+            for &z in &zs {
+                for &y in ys {
+                    h = fnv(h, f(x, y, z));
+                }
+            }
+        }
+        h
+    })
+}
+
+/// Golden digests over [`digests`]' grid, in `fields()` order: fBm, ridged,
+/// warp 2D, then 3D.
+///
+/// Same procedure as `noise::tests::GOLDEN_2D`: produced on the reference
+/// platform (x86_64 Windows, Rust 1.95.0) from the failure message, identical
+/// in debug and release; three-platform agreement is CI's job (C8). Regenerate
+/// only for a deliberate output change, said so in the commit message, with
+/// all three platforms agreeing before merge.
+const GOLDEN: [u64; 6] = [
+    0x61C9_9B01_4009_0E7F,
+    0x172A_B2A3_56F8_FFB9,
+    0xBE42_859C_4BF5_89CC,
+    0xF771_D535_5560_A237,
+    0x2A30_C518_C7B6_4C24,
+    0xD6DE_1309_61DB_FD6C,
+];
+
+#[test]
+fn golden_grid() {
+    let got = digests();
+    assert_eq!(got, GOLDEN, "stack output changed: got {:#018X?}", got);
+}

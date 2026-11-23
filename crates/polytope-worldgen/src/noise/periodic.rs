@@ -106,7 +106,7 @@ const MAX_CELLS: i64 = 1 << 30;
 /// is not a whole number of cells cannot wrap without a seam.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Period {
-    period_m: [i64; 2],
+    pub(super) period_m: [i64; 2],
     cells: [i64; 2],
     wavelength_m: i64,
 }
@@ -154,9 +154,10 @@ impl Period {
     }
 }
 
-/// World metres to `(cell, in-cell offset in [0, 1])`, the cell reduced modulo
-/// `period_m / w` unless `period_m` is 0. Steps 1-3 of the module docs.
-fn split(x: f64, w: i64, period_m: i64) -> (i64, f64) {
+/// Steps 1-2 of the module docs: world metres to `(n mod period_m, phi)`,
+/// unreduced if `period_m` is 0. For `x` and `x + k * period_m` both exactly
+/// representable the two results are identical to the bit.
+fn wrap(x: f64, period_m: i64) -> (i64, f64) {
     let n = floor(x);
     let phi = x - n as f64;
     let n = if period_m == 0 {
@@ -164,7 +165,27 @@ fn split(x: f64, w: i64, period_m: i64) -> (i64, f64) {
     } else {
         n.rem_euclid(period_m)
     };
+    (n, phi)
+}
+
+/// World metres to `(cell, in-cell offset in [0, 1])`, the cell reduced modulo
+/// `period_m / w` unless `period_m` is 0. Steps 1-3 of the module docs.
+fn split(x: f64, w: i64, period_m: i64) -> (i64, f64) {
+    let (n, phi) = wrap(x, period_m);
     (n.div_euclid(w), (n.rem_euclid(w) as f64 + phi) / w as f64)
+}
+
+/// `x` as its representative in `[0, period_m]`: `(n mod period_m) + phi`,
+/// rounded once. A function of [`wrap`]'s output alone, so `reduce(x)` and
+/// `reduce(x + k * period_m)` are the same bits whenever both inputs are
+/// exactly representable. It need not be exact (the `+` may round, and a tiny
+/// negative `x` can give `period_m` itself); it only has to be a fixed
+/// function of identical inputs. Domain warping relies on this
+/// (`stack.rs`, "Why the warp wraps"). Non-finite input gives a non-finite
+/// output, which every periodic function maps to `0.0`.
+pub(super) fn reduce(x: f64, period_m: i64) -> f64 {
+    let (n, phi) = wrap(x, period_m);
+    n as f64 + phi
 }
 
 /// Both cubic lattices of the BCC lattice at a split position: lattice B is

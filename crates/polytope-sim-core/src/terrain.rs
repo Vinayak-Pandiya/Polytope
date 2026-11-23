@@ -171,6 +171,15 @@ impl Terrain {
         self.voxels.borrow().counts()
     }
 
+    /// How many sections are materialized. Test-only: scans every index.
+    #[cfg(test)]
+    pub(crate) fn materialized_count(&self) -> usize {
+        let voxels = self.voxels.borrow();
+        (0..polytope_voxel::SECTION_COUNT as u16)
+            .filter(|&b| SectionIndex::from_bits(b).is_some_and(|i| voxels.get(i).is_some()))
+            .count()
+    }
+
     /// Times the deposit branch has been rehashed.
     pub fn deposit_rehashes(&self) -> u64 {
         self.deposit_rehashes.get()

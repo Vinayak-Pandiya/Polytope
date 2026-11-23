@@ -375,7 +375,211 @@ fn a_world_without_terrain_rejects_edits_and_keeps_its_m0_root() {
     assert_eq!(r, twin.state_root());
 }
 
+/// Two rules broken at once: the documented order decides the reason.
+#[test]
+fn validation_order_decides_which_reason_wins() {
+    // NoTerrain before UnknownActor.
+    let mut m0: World<Walker> = World::new(3);
+    let ghost = EntityId::from_bits(0xDEAD);
+    assert_eq!(
+        reasons(&mut m0, &[set(ghost, at(1, 2, 3), vox(2, 2))]),
+        vec![RejectReason::NoTerrain]
+    );
+
+    let (mut w, a) = world();
+    let bad = |actor, c| InputCommand::SetVoxel {
+        actor,
+        at: c,
+        material: MaterialId::EMPTY,
+        density: 5,
+    };
+    let bad_place = |c| InputCommand::Place {
+        actor: a,
+        at: c,
+        material: MaterialId::EMPTY,
+    };
+    let bad_fill = |lo, hi| InputCommand::FillBox {
+        actor: a,
+        min: lo,
+        max: hi,
+        material: MaterialId::EMPTY,
+        density: 5,
+    };
+    assert_eq!(
+        reasons(
+            &mut w,
+            &[
+                // UnknownActor before InvalidVoxel.
+                bad(ghost, at(500, 1, 500)),
+                // InvalidVoxel before OutOfBounds, for each payload-carrying kind.
+                bad(a, at(-1, 0, 0)),
+                bad_place(at(-1, 0, 0)),
+                bad_fill(at(-5, 0, 0), at(2, 0, 0)),
+                // OutOfBounds before OutOfReach (far outside the chunk).
+                set(a, at(5000, 0, 500), vox(2, 2)),
+                // OutOfBounds before VolumeTooLarge.
+                fill(a, at(-100, 0, 0), at(100, 100, 100), vox(2, 2)),
+                // VolumeTooLarge before OutOfReach.
+                fill(a, at(0, 0, 0), at(100, 100, 100), vox(2, 2)),
+                // OutOfReach before Occupied (generated stone, far away).
+                InputCommand::Place {
+                    actor: a,
+                    at: at(100, -100, 100),
+                    material: MaterialId(2),
+                },
+            ]
+        ),
+        vec![
+            RejectReason::UnknownActor,
+            RejectReason::InvalidVoxel,
+            RejectReason::InvalidVoxel,
+            RejectReason::InvalidVoxel,
+            RejectReason::OutOfBounds,
+            RejectReason::OutOfBounds,
+            RejectReason::VolumeTooLarge,
+            RejectReason::OutOfReach,
+        ]
+    );
+}
+
+/// "Empty" means material 0. A voxel with a real material and density 0 is
+/// still something: it can be mined and it blocks Place.
+#[test]
+fn mine_and_place_decide_on_material_not_density() {
+    let (mut w, a) = world();
+    let c = at(500, 2, 500);
+    let ghost_stone = vox(2, 0);
+    assert!(reasons(&mut w, &[set(a, c, ghost_stone)]).is_empty());
+    assert_eq!(
+        reasons(
+            &mut w,
+            &[InputCommand::Place {
+                actor: a,
+                at: c,
+                material: MaterialId(3),
+            }]
+        ),
+        vec![RejectReason::Occupied]
+    );
+    assert_eq!(voxel_at(&w, c), ghost_stone);
+    assert!(reasons(&mut w, &[InputCommand::Mine { actor: a, at: c }]).is_empty());
+    assert_eq!(voxel_at(&w, c), Voxel::EMPTY);
+}
+
+/// A rejected command, for every reason a terrain world can produce, leaves
+/// the voxel branch untouched: no section materialized, none dirtied (so the
+/// next root rehashes nothing), not just the same root.
+#[test]
+fn a_rejected_command_materializes_and_dirties_nothing() {
+    let (mut w, a) = world();
+    tick(&mut w, &[]); // first root taken: every default leaf is cached
+    let ghost = EntityId::from_bits(0xDEAD);
+    let raw = |b: &[u8]| TickInput::new(b.to_vec());
+    let one = |c: InputCommand| encode_commands(&[c]);
+    let cases = [
+        (raw(&[0xC0, 1, 0x02, 0]), RejectReason::Malformed),
+        (raw(&[0xC0, 2, 0x02]), RejectReason::UnsupportedVersion),
+        (
+            one(set(ghost, at(500, 1, 500), vox(2, 2))),
+            RejectReason::UnknownActor,
+        ),
+        (
+            one(InputCommand::SetVoxel {
+                actor: a,
+                at: at(500, 1, 500),
+                material: MaterialId::EMPTY,
+                density: 5,
+            }),
+            RejectReason::InvalidVoxel,
+        ),
+        (
+            one(InputCommand::FillBox {
+                actor: a,
+                min: at(500, 1, 500),
+                max: at(501, 1, 500),
+                material: MaterialId::EMPTY,
+                density: 5,
+            }),
+            RejectReason::InvalidVoxel,
+        ),
+        (
+            one(set(a, at(-1, 0, 500), vox(2, 2))),
+            RejectReason::OutOfBounds,
+        ),
+        (
+            one(fill(a, at(1020, 0, 500), at(1030, 0, 500), vox(2, 2))),
+            RejectReason::OutOfBounds,
+        ),
+        (
+            one(fill(a, at(492, -8, 492), at(507, 8, 507), vox(2, 2))),
+            RejectReason::VolumeTooLarge,
+        ),
+        (
+            one(set(a, at(526, 0, 500), vox(2, 2))),
+            RejectReason::OutOfReach,
+        ),
+        (
+            one(fill(a, at(495, 0, 500), at(526, 0, 500), vox(2, 2))),
+            RejectReason::OutOfReach,
+        ),
+        (
+            one(InputCommand::Mine {
+                actor: a,
+                at: at(500, 5, 500),
+            }),
+            RejectReason::NothingToMine,
+        ),
+        (
+            one(InputCommand::Place {
+                actor: a,
+                at: at(500, -5, 500),
+                material: MaterialId(2),
+            }),
+            RejectReason::Occupied,
+        ),
+    ];
+    for (input, reason) in cases {
+        let terrain = w.terrain().unwrap();
+        let (counts, sections, voxels) = (
+            terrain.voxel_counts(),
+            terrain.materialized_count(),
+            terrain.voxel_root(),
+        );
+        advance_tick(&mut w, EDITS, &input);
+        assert_eq!(
+            w.rejections().iter().map(|r| r.reason).collect::<Vec<_>>(),
+            vec![reason]
+        );
+        let terrain = w.terrain().unwrap();
+        assert_eq!(
+            terrain.materialized_count(),
+            sections,
+            "{reason:?} materialized"
+        );
+        assert_eq!(terrain.voxel_counts(), counts, "{reason:?} dirtied");
+        assert_eq!(terrain.voxel_root(), voxels, "{reason:?} changed voxels");
+    }
+    assert_eq!(w.terrain().unwrap().materialized_count(), 0);
+}
+
 // --- FillBox -----------------------------------------------------------------------
+
+/// The reach ball is convex but a box's two opposite corners do not bound it:
+/// here both `min` and `max` are 20 voxels away while corner `(480, 20, 500)`
+/// is `sqrt(800)` away.
+#[test]
+fn fill_box_reach_checks_every_corner() {
+    let (mut w, a) = world();
+    let (lo, hi) = (at(480, 0, 500), at(500, 20, 500));
+    assert!(within_reach(at(500, 0, 500), lo) && within_reach(at(500, 0, 500), hi));
+    assert!(!within_reach(at(500, 0, 500), at(480, 20, 500)));
+    let (_, rej) = tick(&mut w, &[fill(a, lo, hi, vox(2, 2))]);
+    assert_eq!(
+        rej.iter().map(|r| r.reason).collect::<Vec<_>>(),
+        vec![RejectReason::OutOfReach]
+    );
+    assert_eq!(voxel_at(&w, at(490, 10, 500)), Voxel::EMPTY);
+}
 
 #[test]
 fn fill_box_at_the_maximum_is_accepted_and_one_over_is_rejected_untouched() {
@@ -636,7 +840,8 @@ fn malformed_inputs_are_rejected_not_panicked_on() {
     }
     for cut in 1..good.len() {
         let result = decode(&good[..cut]);
-        if ends.contains(&cut) {
+        // Cut 2 is the bare header: no records, so Malformed (canonicity).
+        if ends.contains(&cut) && cut != 2 {
             assert!(result.is_ok(), "{cut}");
         } else {
             let index = ends.iter().filter(|&&e| e <= cut).count().saturating_sub(1) as u32;
@@ -657,6 +862,60 @@ fn malformed_inputs_are_rejected_not_panicked_on() {
     let mut bad_magic = good;
     bad_magic[0] = 0x01; // what an M0 testsim Impulse event starts with
     assert_eq!(decode(&bad_magic), Err((0, RejectReason::Malformed)));
+}
+
+/// "No commands" has exactly one encoding, the empty input: a bare header is
+/// refused, so every accepted stream re-encodes to its own bytes.
+#[test]
+fn a_bare_header_is_malformed_and_every_accepted_stream_is_canonical() {
+    let decode = |b: &[u8]| decode_commands(&TickInput::new(b.to_vec()));
+    assert_eq!(decode(&[0xC0, 0x01]), Err((0, RejectReason::Malformed)));
+    assert_eq!(
+        decode(&[0xC0, 0x02]),
+        Err((0, RejectReason::UnsupportedVersion))
+    );
+
+    // Fuzz-style corpus: every truncation, every single-byte mutation to a
+    // handful of interesting values, and random streams behind a valid header.
+    let good = encode_commands(&all_kinds()).bytes().to_vec();
+    let mut corpus: Vec<Vec<u8>> = (0..=good.len()).map(|n| good[..n].to_vec()).collect();
+    for i in 0..good.len() {
+        for v in [
+            0x00,
+            0x01,
+            0x02,
+            0x03,
+            0x04,
+            0x05,
+            0xC0,
+            0xFF,
+            good[i] ^ 0x80,
+        ] {
+            let mut m = good.clone();
+            m[i] = v;
+            corpus.push(m);
+        }
+    }
+    let mut g = Gen(0xC0FF_EE00_1234_5678);
+    for _ in 0..2000 {
+        let mut m = vec![0xC0, 0x01];
+        for _ in 0..g.range(0, 60) {
+            m.push(g.next() as u8);
+        }
+        corpus.push(m);
+    }
+    let mut accepted = 0;
+    for bytes in &corpus {
+        if let Ok(commands) = decode(bytes) {
+            accepted += 1;
+            assert_eq!(
+                encode_commands(&commands).bytes(),
+                &bytes[..],
+                "{bytes:02x?}"
+            );
+        }
+    }
+    assert!(accepted > 100, "only {accepted} accepted: corpus too weak");
 }
 
 #[test]

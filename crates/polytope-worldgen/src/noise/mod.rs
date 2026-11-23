@@ -1,5 +1,7 @@
 //! OpenSimplex2 noise, 2D and 3D, in strict `f64` -- `PLAN.md` C1, `SPEC.md`
-//! section 7.2.
+//! section 7.2. Horizontally periodic variants (C2) are in `periodic`, and
+//! the fractal stacks built on them (C3: fBm, ridged, domain warp) in
+//! `stack`; worldgen samples stacks, not these functions directly.
 //!
 //! The "fast" variant (OpenSimplex2F), written from K. Jordan's published
 //! algorithm (`KdotJPG/OpenSimplex2`, CC0): 2D sums three vertices of the
@@ -66,8 +68,10 @@
 use polytope_rng::{Purpose, SimRng};
 
 pub use periodic::{Period, PeriodError, periodic2, periodic3};
+pub use stack::{Fractal, MAX_OCTAVES, Stack, StackError, StackSpec, Warp};
 
 mod periodic;
+mod stack;
 #[cfg(test)]
 mod tests;
 
