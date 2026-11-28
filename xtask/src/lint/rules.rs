@@ -76,8 +76,9 @@ impl Rule {
                  different hardware (SPEC.md 4.1)"
             }
             Rule::Fma => {
-                "Rust does not contract multiply-add on its own, so `mul_add` is the \
-                 only way FMA enters -- and it changes results (SPEC.md 4.5)"
+                "Rust does not contract multiply-add on its own, so FMA enters only \
+                 through an explicit call -- `mul_add` or the `fmaf*`/`fmuladdf*` \
+                 intrinsics -- and it changes results (SPEC.md 4.5)"
             }
             Rule::Libm => {
                 "platform libm is not bit-reproducible across systems; transcendentals \

@@ -1,8 +1,8 @@
 //! Fractal stacks: fBm, ridged multifractal and domain warp, in 2D `(x, z)`
 //! and 3D `(x, y, z)` -- `PLAN.md` C3, `SPEC.md` section 7.2.
 //!
-//! Every stack is built on the periodic functions ([`periodic2`],
-//! [`periodic3`]), so it wraps with the world: periodic in `x` and `z`, not in
+//! Every stack is built on the periodic functions ([`periodic2`](super::periodic2),
+//! [`periodic3`](super::periodic3)), so it wraps with the world: periodic in `x` and `z`, not in
 //! `y`. Positions are world metres as `f64`, exactly as for C2.
 //!
 //! # A stack is declared, then sampled
@@ -54,16 +54,42 @@
 //! `A = ((a_0 + a_1) + a_2) + ...` (summed once, at construction, in octave
 //! order), and noise
 //!
-//! - 2D: `n_i = periodic2(s_i, x, z, P_i)`;
-//! - 3D: `n_i = periodic3(s_i, x, y + o_i, z, P_i)` with vertical offset
-//!   `o_i = (i * Y_SHIFT) * W_i` (`o_0 = 0`, `Y_SHIFT = 2 - golden ratio`).
+//! - 2D: `n_i = periodic2(s_i, x + h_i, z + k_i, P_i)`;
+//! - 3D: `n_i = periodic3(s_i, x + h_i, y + o_i, z + k_i, P_i)` with vertical
+//!   offset `o_i = (i * Y_SHIFT) * W_i + v_i` (`Y_SHIFT = 2 - golden ratio`).
 //!
-//! The offset exists because gradient noise is exactly zero at its own lattice
-//! vertices and, with an integer lacunarity, every octave's lattice contains
-//! octave 0's. Without it a 3D stack would be exactly 0 (and ridged exactly 1)
-//! at every point of a regular `W_0` grid, which caves would visibly follow.
-//! The offset is vertical only, so it cannot affect horizontal periodicity.
-//! (2D needs none: [`periodic2`] is already a slice between lattice planes.)
+//! The vertical `i * Y_SHIFT` term exists because gradient noise is exactly
+//! zero at its own lattice vertices and, with an integer lacunarity, every
+//! octave's lattice contains octave 0's. Without it a 3D stack would be
+//! exactly 0 (and ridged exactly 1) at every point of a regular `W_0` grid,
+//! which caves would visibly follow. (2D needs none: [`periodic2`](super::periodic2) is already
+//! a slice between lattice planes.)
+//!
+//! # Lattice phase
+//!
+//! `h_i`, `k_i`, `v_i` are a seed-derived phase per (stack seed, octave): whole
+//! metres, uniform in `0..W_i`, from the Bulk path
+//! (`roll(seed, octave, axis, LATTICE_PHASE)`). Without them two stacks of
+//! different seeds but equal wavelengths share every lattice, and `|n|` -- zero
+//! at every vertex for every seed -- is lattice-locked: two ridged stacks
+//! correlated at ~0.08 (2D) / ~0.14 (3D). With them the lattices of different
+//! seeds sit at independent phases (`seeds_decorrelate...` pins `|r| < 0.03`).
+//!
+//! **Periodicity is preserved exactly.** The horizontal phases are not added
+//! to the `f64` position (`x + h` could round). They are applied as an integer
+//! after C2's exact reduction: `(floor(x) mod P + h) mod P` (`periodic.rs`,
+//! `split`). That is a function of C2's reduced pair `(floor(x) mod P,
+//! x - floor(x))` alone, so `x` and `x + kP` still give the same bits; and a
+//! translation by a whole number of metres of a field whose period is a whole
+//! number of cells is still periodic with the same period, so the seam stays
+//! continuous. The vertical phase is added to `y` as an `f64` (a whole
+//! number below `W_i <= 2^52`, so exact); `y` is not periodic, so there is
+//! nothing to preserve.
+//! Being whole metres, `v_i` also keeps the `Y_SHIFT` argument intact: it
+//! cannot cancel the irrational-looking `i * Y_SHIFT * W_i` part.
+//!
+//! Limitation: an octave of wavelength 1 m has only one phase (0), and small
+//! wavelengths few; decorrelation is for wavelengths of several metres and up.
 //!
 //! **fBm** (sum in octave order, starting from octave 0's term):
 //!
@@ -99,7 +125,7 @@
 //! ```
 //!
 //! `F_y` is unused in 2D. The target `T` reduces the displaced position again
-//! inside [`periodic2`] / [`periodic3`].
+//! inside [`periodic2`](super::periodic2) / [`periodic3`](super::periodic3).
 //!
 //! **Warp domain.** `u` and `v` are in `[0, P]` and `|M F| <= 2 M` (the
 //! offset stacks' range is `1 + 41 * 2^-53` at most), so [`Warp::new`]
@@ -191,7 +217,7 @@
 //! functions, which use the same set. No `abs`/`min`/`max`/`clamp`/`powi`
 //! methods, no `sqrt`, no `mul_add`, no `f32`, no float-dependent loop bound.
 
-use super::periodic::{Period, PeriodError, periodic2, periodic3, reduce};
+use super::periodic::{Period, PeriodError, periodic2_shifted, periodic3_shifted, reduce};
 use polytope_rng::{Purpose, SimRng};
 
 /// The hard maximum octave count. At lacunarity 2 sixteen octaves span a
@@ -201,6 +227,10 @@ pub const MAX_OCTAVES: usize = 16;
 
 /// Bulk purpose for per-octave seeds: `roll(stack seed, octave, 0, ..)`.
 const OCTAVE_SEED: Purpose = Purpose::bulk(0x4F43_5441_5645_5344); // "OCTAVESD"
+
+/// Bulk purpose for per-octave lattice phases (module docs, "Lattice phase"):
+/// `roll(stack seed, octave, axis, ..)`, axis 0 = x, 1 = z, 2 = y.
+const LATTICE_PHASE: Purpose = Purpose::bulk(0x4C41_5450_4841_5345); // "LATPHASE"
 
 /// `2^52`: the periodic functions' horizontal domain bound, `|x| < 2^52`.
 const WARP_DOMAIN_M: f64 = 4_503_599_627_370_496.0;
@@ -212,6 +242,13 @@ const RIDGE_WEIGHT: f64 = 2.0;
 /// multiples are never a multiple of one half for `i <= 15`, so no octave
 /// `i >= 1` puts octave 0's lattice points back on its own lattice.
 const Y_SHIFT: f64 = 0.381_966_011_250_105_1;
+
+/// Octave `octave`'s lattice phase on `axis`: whole metres, uniform in `0..w`
+/// (Lemire's multiply-shift on a Bulk roll; bias at most `w / 2^64`).
+fn lattice_phase(seed: u64, octave: usize, axis: u64, w: i64) -> i64 {
+    let roll = SimRng::roll(seed, octave as u64, axis, LATTICE_PHASE);
+    ((u128::from(roll) * w as u128) >> 64) as i64
+}
 
 /// Which fractal sum a [`Stack`] computes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -269,6 +306,7 @@ pub struct Stack {
     periods: [Period; MAX_OCTAVES],
     amplitudes: [f64; MAX_OCTAVES],
     y_offsets: [f64; MAX_OCTAVES],
+    shifts: [[i64; 2]; MAX_OCTAVES],
     amplitude_sum: f64,
 }
 
@@ -294,6 +332,7 @@ impl Stack {
             periods: [period(0, spec.wavelength_m)?; MAX_OCTAVES],
             amplitudes: [0.0; MAX_OCTAVES],
             y_offsets: [0.0; MAX_OCTAVES],
+            shifts: [[0; 2]; MAX_OCTAVES],
             amplitude_sum: 0.0,
         };
         let (mut w, mut a) = (spec.wavelength_m, 1.0);
@@ -311,6 +350,10 @@ impl Stack {
                 return Err(StackError::GainOutOfRange);
             }
             stack.seeds[i] = SimRng::roll(spec.seed, i as u64, 0, OCTAVE_SEED);
+            let phase = |axis| lattice_phase(spec.seed, i, axis, w);
+            stack.shifts[i] = [phase(0), phase(1)];
+            // Whole metres below 2^52: exact as `f64`, and the sum rounds once.
+            stack.y_offsets[i] += phase(2) as f64;
             stack.amplitudes[i] = a;
             stack.amplitude_sum = if i == 0 { a } else { stack.amplitude_sum + a };
         }
@@ -328,13 +371,16 @@ impl Stack {
     /// The stack over world `(x, z)` metres. See the module docs for formula
     /// and range; clamp before quantizing.
     pub fn sample2(&self, x: f64, z: f64) -> f64 {
-        self.combine(|i| periodic2(self.seeds[i], x, z, &self.periods[i]))
+        self.combine(|i| periodic2_shifted(self.seeds[i], x, z, &self.periods[i], self.shifts[i]))
     }
 
     /// The stack over world `(x, y, z)` metres, periodic in `x` and `z` only.
     /// See the module docs for formula and range; clamp before quantizing.
     pub fn sample3(&self, x: f64, y: f64, z: f64) -> f64 {
-        self.combine(|i| periodic3(self.seeds[i], x, y + self.y_offsets[i], z, &self.periods[i]))
+        self.combine(|i| {
+            let y = y + self.y_offsets[i];
+            periodic3_shifted(self.seeds[i], x, y, z, &self.periods[i], self.shifts[i])
+        })
     }
 
     /// The fractal sum over `octave(0..self.octaves)`, each evaluated exactly
