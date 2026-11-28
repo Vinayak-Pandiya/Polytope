@@ -136,9 +136,14 @@ const POLICY_OVERRIDES: &[(&str, Policy)] = &[
     // point; every other rule applies, and the libm rule gets stricter.
     ("crates/polytope-f64", Policy::StrictF64),
     // Worldgen noise (SPEC.md 7.2: strict f64, PLAN.md C1). Only the noise
-    // subtree: the rest of worldgen keeps the float ban, so quantization to
-    // u8 density and MaterialId stays a declared boundary.
+    // subtree and the density subtree below: the rest of worldgen keeps the
+    // float ban, so quantization to u8 density stays a declared boundary.
     ("crates/polytope-worldgen/src/noise", Policy::StrictF64),
+    // The density pipeline (SPEC.md 7.5, PLAN.md C4): stages sample stacks and
+    // interpolate in f64, and its quantization boundary is where f64 becomes
+    // u8 density and MaterialId, so it has to see floats. Descriptors and
+    // everything else in worldgen keep the float ban.
+    ("crates/polytope-worldgen/src/density", Policy::StrictF64),
     // The network harness. Not a sim crate: it may use std and floats, because
     // turmoil and tokio require both, but its transcripts must still be
     // reproducible across all three platforms. See Policy::DeterminismRelevant
@@ -320,7 +325,8 @@ const ALLOWED_EXTERNAL_DEPS: &[(&str, &[&str])] = &[
     // Section leaf and voxel-branch hashing (SPEC.md 6.4, PLAN B3).
     ("polytope-voxel", &["blake3"]),
     // Worldgen is consensus: no third-party noise crate, ever (SPEC.md 7.1).
-    ("polytope-worldgen", &[]),
+    // BLAKE3 for descriptor hashes (SPEC.md 7.4, PLAN C4), as voxel.
+    ("polytope-worldgen", &["blake3"]),
     // The CLI front end and nothing else.
     ("polytope-testsim", &["clap", "anyhow"]),
     ("polytope-worldtool", &[]),
@@ -1148,6 +1154,14 @@ pub fn ",
         assert_eq!(
             policy_for("crates/polytope-worldgen/src/noise/mod.rs"),
             Policy::StrictF64
+        );
+        assert_eq!(
+            policy_for("crates/polytope-worldgen/src/density/mod.rs"),
+            Policy::StrictF64
+        );
+        assert_eq!(
+            policy_for("crates/polytope-worldgen/src/descriptor.rs"),
+            Policy::Fixed
         );
         assert_eq!(
             policy_for("crates/polytope-worldgen/src/lib.rs"),

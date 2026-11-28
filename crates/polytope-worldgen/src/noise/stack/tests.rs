@@ -553,10 +553,13 @@ fn every_octave_contributes() {
     assert!(differ > 495, "warp displaced only {differ} of 500");
 }
 
-/// One octave adds nothing hidden: a one-octave fBm is its periodic function,
-/// bit for bit, at any gain.
+/// One octave adds nothing hidden: a one-octave fBm is its periodic function
+/// at the octave's lattice phase (module docs, "Lattice phase"), bit for bit,
+/// at any gain. `coord` is on a `2^-10` m grid, so adding the whole-metre phase
+/// to the position is exact and this compares against the public C2 function,
+/// not the shifted variant the stack itself calls.
 #[test]
-fn one_octave_fbm_is_the_periodic_function() {
+fn one_octave_fbm_is_the_periodic_function_at_its_phase() {
     for gain in [1.0, 0.5, 0.3] {
         let s = Stack::new(&StackSpec {
             gain,
@@ -564,18 +567,23 @@ fn one_octave_fbm_is_the_periodic_function() {
         })
         .unwrap();
         let per = Period::new([PX, PZ], 1024).unwrap();
+        let [h, k] = s.shifts[0].map(|m| m as f64);
+        let v = s.y_offsets[0];
+        assert!(
+            h != 0.0 && k != 0.0 && v != 0.0,
+            "phase drawn as 0: {h} {k} {v}"
+        );
         for n in 0..2000 {
             let (x, y, z) = (coord(n, 0, 3 * PX), coord(n, 1, 500), coord(n, 2, 3 * PZ));
-            assert_same(s.sample2(x, z), periodic2(s.seeds[0], x, z, &per), "2D");
-            assert_same(
-                s.sample3(x, y, z),
-                periodic3(s.seeds[0], x, y, z, &per),
-                "3D",
-            );
+            let p2 = periodic2(s.seeds[0], x + h, z + k, &per);
+            assert_same(s.sample2(x, z), p2, "2D");
+            let p3 = periodic3(s.seeds[0], x + h, y + v, z + k, &per);
+            assert_same(s.sample3(x, y, z), p3, "3D");
         }
-        for (x, z) in [(0.0, 0.0), (-0.0, -0.0), (f64::NAN, 1.0)] {
-            assert_same(s.sample2(x, z), periodic2(s.seeds[0], x, z, &per), "2D");
+        for (x, z) in [(0.0, 0.0), (-0.0, -0.0)] {
+            assert_same(s.sample2(x, z), periodic2(s.seeds[0], h, k, &per), "2D");
         }
+        assert_same(s.sample2(f64::NAN, 1.0), 0.0, "2D NaN");
     }
 }
 
@@ -583,7 +591,7 @@ fn one_octave_fbm_is_the_periodic_function() {
 /// Random `y` too, so a 3D comparison averages over lattice phase.
 fn correlation(f: impl Fn(f64, f64, f64) -> f64, g: impl Fn(f64, f64, f64) -> f64) -> f64 {
     let (mut sf, mut sg, mut sff, mut sgg, mut sfg) = (0.0, 0.0, 0.0, 0.0, 0.0);
-    const N: u64 = 4000;
+    const N: u64 = 20_000;
     for n in 0..N {
         let (x, y, z) = (coord(n, 0, PX), coord(n, 1, 500), coord(n, 2, PZ));
         let (a, b) = (f(x, y, z), g(x, y, z));
@@ -597,25 +605,50 @@ fn correlation(f: impl Fn(f64, f64, f64) -> f64, g: impl Fn(f64, f64, f64) -> f6
     (sfg / n - sf / n * sg / n) / ((sff / n - sf * sf / n / n) * (sgg / n - sg * sg / n / n)).sqrt()
 }
 
-/// Different seeds give uncorrelated fBm. Ridged is built from `|n|`, and
-/// `|n|` is *not* seed-independent on a shared lattice: gradient noise is 0 at
-/// its lattice vertices for every seed, so its variance is lattice-locked.
-/// Measured on the bare C2 field (4000 samples): `|periodic3|` for seeds 1 and
-/// 2 correlates at 0.14, `|periodic2|` at 0.11, and shifting one field's
-/// lattice by a non-lattice offset removes it (-0.01). Two ridged stacks that
-/// share wavelengths inherit that, so their bound here is looser. See the C3
-/// commit message for the fix C5 can choose if two ridged stacks must be
-/// independent (seed-derived lattice phase offsets).
+/// Different seeds give uncorrelated stacks.
+///
+/// fBm: every pair `|r| < 0.03`. Ridged is built from `|n|`, and the mean of
+/// `|n|` over seeds is a fixed pattern within each lattice cell (zero at every
+/// vertex), so two ridged stacks correlate by that pattern's autocorrelation
+/// at their relative lattice phase. Before the seed-derived phase (module docs,
+/// "Lattice phase") every pair sat at lag 0, the maximum: seeds 1, 2
+/// correlated at ~0.08 (2D) / ~0.14 (3D) at 1024 m. Now the lag is random, so
+/// the correlation averages out over seed pairs (`|mean r| < 0.03`), but an
+/// individual pair still lands wherever the autocorrelation is at its lag:
+/// measured max `|r|` ~0.10 (2D) / ~0.09 (3D) over 24 pairs. Removing that
+/// per-pair residue needs a change to the ridged formula or noise basis, not a
+/// phase; the bound below pins the residue so it cannot grow back to lag 0.
 #[test]
 fn seeds_decorrelate_and_octave_seeds_are_distinct() {
-    for (fractal, bound) in [(Fractal::Fbm, 0.06), (Fractal::Ridged, 0.2)] {
-        let (a, b) = (stack(fractal, 1, 4), stack(fractal, 2, 4));
-        let rho2 = correlation(|x, _, z| a.sample2(x, z), |x, _, z| b.sample2(x, z));
-        let rho3 = correlation(|x, y, z| a.sample3(x, y, z), |x, y, z| b.sample3(x, y, z));
-        std::println!("{fractal:?} seeds 1, 2: rho 2D {rho2}, 3D {rho3}");
-        for rho in [rho2, rho3] {
-            assert!(abs(rho) < bound, "{fractal:?} seeds 1, 2 correlate: {rho}");
+    // 64 m base wavelength: tens of thousands of cells in the sample region,
+    // so sampling noise (~0.007) is well below the bounds; at 1024 m a few
+    // octave-0 cells dominate and sampling noise alone reaches ~0.05.
+    let short = |fractal, seed| {
+        Stack::new(&StackSpec {
+            wavelength_m: 64,
+            ..spec(fractal, seed, 4)
+        })
+        .unwrap()
+    };
+    const PAIRS: u64 = 16;
+    for (fractal, per_pair) in [(Fractal::Fbm, 0.03), (Fractal::Ridged, 0.15)] {
+        let (mut sum2, mut sum3) = (0.0, 0.0);
+        for p in 0..PAIRS {
+            let (a, b) = (short(fractal, 1000 + 2 * p), short(fractal, 1001 + 2 * p));
+            let rho2 = correlation(|x, _, z| a.sample2(x, z), |x, _, z| b.sample2(x, z));
+            let rho3 = correlation(|x, y, z| a.sample3(x, y, z), |x, y, z| b.sample3(x, y, z));
+            for rho in [rho2, rho3] {
+                assert!(
+                    abs(rho) < per_pair,
+                    "{fractal:?} pair {p} correlates: {rho}"
+                );
+            }
+            (sum2, sum3) = (sum2 + rho2, sum3 + rho3);
         }
+        let (mean2, mean3) = (sum2 / PAIRS as f64, sum3 / PAIRS as f64);
+        std::println!("{fractal:?}: mean rho 2D {mean2}, 3D {mean3}");
+        assert!(abs(mean2) < 0.03 && abs(mean3) < 0.03, "{fractal:?} biased");
+        let a = short(fractal, 1);
         let same = correlation(|x, _, z| a.sample2(x, z), |x, _, z| a.sample2(x, z));
         assert!(same > 0.999);
     }
@@ -677,14 +710,15 @@ fn digests() -> [u64; 6] {
 /// platform (x86_64 Windows, Rust 1.95.0) from the failure message, identical
 /// in debug and release; three-platform agreement is CI's job (C8). Regenerate
 /// only for a deliberate output change, said so in the commit message, with
-/// all three platforms agreeing before merge.
+/// all three platforms agreeing before merge. Last regenerated for the
+/// seed-derived lattice phase (C4 follow-up); C1/C2 goldens unchanged by it.
 const GOLDEN: [u64; 6] = [
-    0x61C9_9B01_4009_0E7F,
-    0x172A_B2A3_56F8_FFB9,
-    0xBE42_859C_4BF5_89CC,
-    0xF771_D535_5560_A237,
-    0x2A30_C518_C7B6_4C24,
-    0xD6DE_1309_61DB_FD6C,
+    0x1C72_D517_2CF8_7E2C,
+    0x98DA_5ABF_5D41_2157,
+    0x1349_463A_CB1F_297D,
+    0x9FE0_8861_CEAE_BF55,
+    0xA6C6_7671_835D_4997,
+    0x0D6A_B3CE_BC9E_55AD,
 ];
 
 #[test]

@@ -4662,6 +4662,7 @@ dependencies = [
 name = "polytope-worldgen"
 version = "0.0.0"
 dependencies = [
+ "blake3",
  "polytope-rng",
  "polytope-voxel",
 ]

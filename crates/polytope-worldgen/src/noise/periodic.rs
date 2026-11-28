@@ -170,8 +170,21 @@ fn wrap(x: f64, period_m: i64) -> (i64, f64) {
 
 /// World metres to `(cell, in-cell offset in [0, 1])`, the cell reduced modulo
 /// `period_m / w` unless `period_m` is 0. Steps 1-3 of the module docs.
-fn split(x: f64, w: i64, period_m: i64) -> (i64, f64) {
-    let (n, phi) = wrap(x, period_m);
+///
+/// `shift` (whole metres, `0 <= shift < period_m`) translates the field: the
+/// reduced integer part becomes `(n mod P + shift) mod P`. That is still a
+/// function of [`wrap`]'s output alone, so the wrap stays bit-identical (the
+/// module docs' argument applies unchanged), and an integer translation of a
+/// field with period `P` still has period `P` and the same whole number of
+/// cells per period, so the seam stays continuous. No overflow: both terms are
+/// below `2^52`. Unperiodic axes (`period_m` 0) are never shifted, and shift 0
+/// leaves `wrap`'s `n` untouched, so the bare C2 functions are bit-identical
+/// to before shifting existed.
+fn split(x: f64, w: i64, period_m: i64, shift: i64) -> (i64, f64) {
+    let (mut n, phi) = wrap(x, period_m);
+    if period_m != 0 && shift != 0 {
+        n = (n + shift).rem_euclid(period_m);
+    }
     (n.div_euclid(w), (n.rem_euclid(w) as f64 + phi) / w as f64)
 }
 
@@ -213,9 +226,24 @@ fn bcc(seed: u64, lattices: [Purpose; 2], b: [i64; 3], f: [f64; 3], period: [i64
 /// `period`. Output in `[-1, 1]` up to a few ulp; clamp before quantizing.
 /// See the module docs for the domain.
 pub fn periodic2(seed: u64, x: f64, z: f64, period: &Period) -> f64 {
+    periodic2_shifted(seed, x, z, period, [0, 0])
+}
+
+/// [`periodic2`] translated by `shift = [sx, sz]` whole metres, each in
+/// `0..period` ([`split`]): the value at `(x, z)` is [`periodic2`]'s at
+/// `(x + sx, z + sz)`. Periodic and bit-identical across the wrap exactly as
+/// [`periodic2`]. Fractal stacks use it for their seed-derived lattice phase
+/// (`stack.rs`, "Lattice phase").
+pub(super) fn periodic2_shifted(
+    seed: u64,
+    x: f64,
+    z: f64,
+    period: &Period,
+    shift: [i64; 2],
+) -> f64 {
     let w = period.wavelength_m;
-    let (bx, fx) = split(x, w, period.period_m[0]);
-    let (bz, fz) = split(z, w, period.period_m[1]);
+    let (bx, fx) = split(x, w, period.period_m[0], shift[0]);
+    let (bz, fz) = split(z, w, period.period_m[1], shift[1]);
     bcc(
         seed,
         [GRAD_P2_A, GRAD_P2_B],
@@ -230,10 +258,24 @@ pub fn periodic2(seed: u64, x: f64, z: f64, period: &Period) -> f64 {
 /// axes. Output in `[-1, 1]` up to a few ulp; clamp before quantizing. See
 /// the module docs for the domain.
 pub fn periodic3(seed: u64, x: f64, y: f64, z: f64, period: &Period) -> f64 {
+    periodic3_shifted(seed, x, y, z, period, [0, 0])
+}
+
+/// [`periodic3`] translated horizontally by `shift = [sx, sz]` whole metres;
+/// see [`periodic2_shifted`]. `y` is never shifted here (it is not periodic,
+/// so a caller can add any vertical offset to `y` itself).
+pub(super) fn periodic3_shifted(
+    seed: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    period: &Period,
+    shift: [i64; 2],
+) -> f64 {
     let w = period.wavelength_m;
-    let (bx, fx) = split(x, w, period.period_m[0]);
-    let (by, fy) = split(y, w, 0);
-    let (bz, fz) = split(z, w, period.period_m[1]);
+    let (bx, fx) = split(x, w, period.period_m[0], shift[0]);
+    let (by, fy) = split(y, w, 0, 0);
+    let (bz, fz) = split(z, w, period.period_m[1], shift[1]);
     bcc(
         seed,
         [GRAD_3D_A, GRAD_3D_B],

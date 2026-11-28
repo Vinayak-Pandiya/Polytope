@@ -9,8 +9,9 @@
 //! An unedited section hashes as its *generated* content (`SPEC.md` 6.5), so the
 //! voxel branch needs a source of generated sections. sim-core must not depend
 //! on worldgen yet, so the source is a [`SectionSource`] the world is built
-//! with. Until C4/C7 the only one is [`EmptySections`]: every section uniform
-//! empty.
+//! with. Two exist: [`EmptySections`] (every section uniform empty, the
+//! stand-in for tests) and `polytope-worldtool`'s `WorldgenSections` (C4: the
+//! real worldgen, behind this seam so no layering edge had to change).
 //!
 //! # Why the caches sit behind `Cell`/`RefCell`
 //!

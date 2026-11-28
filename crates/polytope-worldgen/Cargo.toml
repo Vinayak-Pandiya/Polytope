@@ -8,7 +8,7 @@ publish.workspace = true
 
 # A sim crate. Worldgen is consensus (SPEC.md 7.1), so no third-party noise
 # crate may ever appear here, and the lint holds this crate's external
-# dependency set at exactly empty.
+# dependency set at exactly {blake3}.
 [dependencies]
 # Worldgen's output is sections of voxels.
 polytope-voxel.workspace = true
@@ -17,3 +17,6 @@ polytope-voxel.workspace = true
 # and may come to sit above worldgen too; reaching down through it would be a
 # cycle waiting to happen.
 polytope-rng.workspace = true
+# Descriptor hashes (SPEC.md 7.4, PLAN C4), configured exactly as voxel's. The
+# crate's one external dependency, fixed by ALLOWED_EXTERNAL_DEPS.
+blake3.workspace = true
