@@ -8,6 +8,7 @@ use super::{
 };
 use crate::descriptor::{ChunkDescriptor, ChunkId};
 use crate::generate_section;
+use crate::noise::Fractal;
 
 use polytope_rng::{Purpose, SimRng};
 use polytope_voxel::{LocalPos, Representation, Section, SectionIndex, Voxel, section_leaf_hash};
@@ -192,49 +193,217 @@ fn params_round_trip_and_refuse_invalid() {
     assert!(bad(|q| q.height.gain = -0.0).is_err());
 }
 
-/// Uniform classification only decides cost, never content: every section of
-/// several columns, generated with and without it, has the same canonical
-/// bytes. All 32 sections of a column are covered, so the sections just
-/// inside and just outside the margin on both sides are among them; the test
-/// also requires both kinds of uniform section to be classified, and some
-/// surface sections, so a margin that never fires cannot pass.
-#[test]
-fn classification_is_exact() {
-    let g = Generator::new(&descriptor());
-    let (mut air, mut solid, mut surface) = (0, 0, 0);
-    for (sx, sz) in [(0, 0), (31, 31), (5, 17), (12, 3), (20, 26), (31, 0)] {
-        for sy in 0..32 {
-            let i = idx(sx, sy, sz);
-            let fast = g.generate(i);
-            match fast.representation() {
-                Representation::Uniform
-                    if fast.get(LocalPos::new(0, 0, 0).unwrap()) == Voxel::EMPTY =>
-                {
-                    air += 1
-                }
-                Representation::Uniform => solid += 1,
-                _ => surface += 1,
-            }
-            assert_eq!(
-                bytes(fast),
-                bytes(g.generate_inner(i, false)),
-                "{sx} {sy} {sz}"
-            );
+/// Deterministic test randomness: Bulk rolls on a counter.
+struct Dice(u64);
+
+impl Dice {
+    fn next(&mut self) -> u64 {
+        self.0 += 1;
+        SimRng::roll(SEED, self.0, 0, Purpose::bulk(0x4449_4345))
+    }
+
+    fn below(&mut self, n: u64) -> u64 {
+        self.next().rem_euclid(n)
+    }
+
+    fn pick<T: Copy>(&mut self, xs: &[T]) -> T {
+        xs[self.below(xs.len() as u64) as usize]
+    }
+
+    /// An amplitude: half the time a small one (where the bound is easiest
+    /// to reach, so an off-by-a-metre margin shows), else up to the limit.
+    fn amplitude(&mut self) -> i64 {
+        if self.below(2) == 0 {
+            self.pick(&[0, 1, 1, 2, 2, 3, 4, 6, 8, 16])
+        } else {
+            let any = 1 + self.below(2048) as i64;
+            self.pick(&[any, any, 2048])
         }
     }
-    std::println!("air {air}, solid {solid}, surface {surface}");
-    assert!(air > 0 && solid > 0 && surface > 0);
+
+    /// A valid layer on a lattice of `spacing` metres for period `P`.
+    fn layer(&mut self, spacing: i64) -> Layer {
+        // Wavelength 2^k up to P = 2^12, finest octave >= 2 * spacing.
+        let min_k = u64::from((2 * spacing).trailing_zeros());
+        let k = min_k + self.below(13 - min_k);
+        let max_octaves = k - min_k + 1;
+        Layer {
+            fractal: self.pick(&[Fractal::Fbm, Fractal::Ridged]),
+            octaves: 1 + self.below(max_octaves) as u8,
+            wavelength_m: 1 << k,
+            lacunarity: 2,
+            gain: self.pick(&[0.5, 0.35, 0.8]),
+            amplitude_m: self.amplitude(),
+        }
+    }
+
+    fn params(&mut self) -> ReferenceParams {
+        let mut p = ReferenceParams::reference([P, self.pick(&[P, 2 * P])]);
+        p.base_m = self.below(4097) as i64 - 2048;
+        p.height = self.layer(HEIGHT_LATTICE_M);
+        p.perturb = self.layer(DENSITY_LATTICE_M);
+        let any = 1 + self.below(256) as i64;
+        p.transition_m = self.pick(&[1, 1, 2, 3, 4, 8, any, 256]);
+        p
+    }
+}
+
+/// `floor(x)` for the test's edge arithmetic (`as` casts and comparison).
+fn floor(x: f64) -> i64 {
+    let t = x as i64;
+    if (t as f64) > x { t - 1 } else { t }
+}
+
+/// Origins the sweep cycles through: odd and lattice-misaligned, a chunk
+/// straddling the world seam at `x = P` (and `z = 2P`, the larger period),
+/// and the `+-2^32` limit.
+const ORIGINS: [[i64; 3]; 5] = [
+    [3, -509, -7],
+    [P - 509, -512, 2 * P - 333],
+    [(1 << 32) - 1021, 17, -(1 << 32) + 5],
+    [-(1 << 32), -(1 << 32), 1 << 32],
+    [-1001, 999, 77],
+];
+
+/// Classified and brute-force sections, counted.
+#[derive(Default)]
+struct Tally {
+    air: u32,
+    solid: u32,
+    checked: u32,
+}
+
+/// The classification decides cost, never content: for every section it
+/// classifies, generation without classification (the lattice path, itself
+/// pinned to the per-voxel pipeline by `fast_path_is_the_pipeline`) gives
+/// exactly that uniform section.
+///
+/// Sections are put on both sides of each classification edge, from the
+/// test's own statement of the bounds (not the code's): at the edge, one to
+/// three metres either side, and a quarter, half and whole margin into the
+/// unclassified side, where a margin that is too small first misclassifies
+/// (halved: half a margin in; off by a metre: one in; no transition term:
+/// at the solid edge).
+fn check_classification(descriptors: u64, columns: u64) -> Tally {
+    let mut dice = Dice(descriptors);
+    let mut tally = Tally::default();
+    for n in 0..descriptors {
+        let params = dice.params();
+        let origin = ORIGINS[n.rem_euclid(ORIGINS.len() as u64) as usize];
+        let d = ChunkDescriptor::new(
+            ChunkId(n),
+            origin,
+            dice.next(),
+            REFERENCE_STACK,
+            params.encode(),
+        )
+        .unwrap();
+        let g = Generator::new(&d);
+        for c in 0..columns {
+            // For the seam chunk, section x 15 spans x = P - 29 ..= P + 2 and
+            // section z 10 spans z = 2P - 13 ..= 2P + 18: both straddle it.
+            let (sx, sz) = if c == 0 {
+                (15 + dice.below(2) as i64, 10)
+            } else {
+                (dice.below(32) as i64, dice.below(32) as i64)
+            };
+            let (x0, z0) = (origin[0] + 32 * sx, origin[2] + 32 * sz);
+            let column = g.column_at(x0, z0);
+            let m = params.perturb.amplitude_m;
+            let t = params.transition_m;
+            let slack = 1.0 / 1024.0;
+            // Smallest y0 the bounds prove all air: max + m < y0.
+            let air = floor(column.max + m as f64 + slack) + 1;
+            // Largest y0 the bounds prove all solid: min - m >= y0 + 31 + t.
+            let solid = floor(column.min - m as f64 - slack - t as f64) - 31;
+            let mut offsets = std::vec![-3, -2, -1, 0, 1, 2, 3, m / 4, m / 2, m / 2 + 1, m];
+            offsets.extend([m / 2 - 1, m + 1, -m / 2]);
+            let mut ys: Vec<i64> = Vec::new();
+            for off in offsets {
+                ys.push(air - off);
+                ys.push(solid + off);
+            }
+            for y0 in ys {
+                let o = [x0, y0, z0];
+                let Some(voxel) = g.classify(y0, &column) else {
+                    continue;
+                };
+                if voxel == Voxel::EMPTY {
+                    tally.air += 1;
+                } else {
+                    tally.solid += 1;
+                }
+                tally.checked += 1;
+                assert_eq!(
+                    bytes(g.section_at(o, &column, false)),
+                    bytes(Section::uniform(voxel)),
+                    "descriptor {n} {params:?} origin {o:?}"
+                );
+            }
+        }
+    }
+    std::println!(
+        "classified air {}, solid {}, checked {}",
+        tally.air,
+        tally.solid,
+        tally.checked
+    );
+    tally
+}
+
+/// The debug-build size of the sweep below.
+#[test]
+fn classification_is_exact() {
+    let t = check_classification(6, 2);
+    assert!(t.air > 0 && t.solid > 0);
+}
+
+/// The full sweep: many descriptors, amplitudes to the limits, transitions
+/// 1..=256, fBm and ridged, the origins in [`ORIGINS`].
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release only: thousands of sections")]
+fn classification_is_exact_sweep() {
+    let t = check_classification(300, 3);
+    assert!(t.air > 300 && t.solid > 300);
 }
 
 /// The cached, lattice-walking fast path equals the pipeline evaluated
 /// directly at each position, bit for bit, including every voxel on the six
-/// faces of a section (where its neighbours' values meet it).
+/// faces of a section (where its neighbours' values meet it). Lattice-aligned
+/// and misaligned origins, the seam-straddling chunk, and `+-2^32`.
 #[test]
 fn fast_path_is_the_pipeline() {
-    let d = descriptor();
-    let g = Generator::new(&d);
+    let mut cases = std::vec![(
+        descriptor(),
+        [(0, 16, 0), (31, 15, 31), (9, 16, 22), (17, 17, 4)]
+    )];
+    for (n, origin) in ORIGINS.into_iter().enumerate() {
+        // Sections through the surface (near noise-space y = 0) where the
+        // origin allows; above it otherwise.
+        let sy = match -origin[1] / 32 {
+            s if s < 0 => 0,
+            s if s > 31 => 31,
+            s => s as u8,
+        };
+        cases.push((
+            descriptor_at(n as u64, origin),
+            [
+                (15, sy, 31),
+                (16, sy, 0),
+                (0, sy.saturating_sub(1), 9),
+                (31, sy, 31),
+            ],
+        ));
+    }
+    for (d, sections) in cases {
+        check_fast_path(&d, sections);
+    }
+}
+
+fn check_fast_path(d: &ChunkDescriptor, sections: [(u8, u8, u8); 4]) {
+    let g = Generator::new(d);
     let [ox, oy, oz] = d.gen_origin();
-    for (sx, sy, sz) in [(0, 16, 0), (31, 15, 31), (9, 16, 22), (17, 17, 4)] {
+    for (sx, sy, sz) in sections {
         let s = g.generate(idx(sx, sy, sz));
         let check = |lx: u8, ly: u8, lz: u8| {
             let want = g.voxel_at(

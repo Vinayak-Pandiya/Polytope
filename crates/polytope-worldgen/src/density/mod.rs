@@ -104,7 +104,7 @@
 //! `floor`, `min`, `max`, `clamp`, `abs`, `mul_add` or libm.
 
 use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
-use core::cell::RefCell;
+use core::cell::{Ref, RefCell};
 
 use polytope_rng::{Purpose, SimRng};
 use polytope_voxel::{MaterialId, SECTION_VOLUME, Section, SectionIndex, Voxel};
@@ -404,6 +404,15 @@ pub(crate) fn round_half_even(x: f64) -> i64 {
 
 /// The density byte for a field value already divided by the transition
 /// width: clamp, map to `[0, 255]`, round half to even (module docs).
+///
+/// **It rounds twice, by design.** `(v + 1) * 127.5` is computed in `f64`
+/// (two roundings: the add and the multiply), and only then is the result
+/// rounded half-to-even to an integer. So for a `v` within a few ulp of a
+/// value whose exact image is a tie `k + 0.5`, the byte can differ from
+/// rounding the exact rational `(v + 1) * 127.5` once. That is not a
+/// regression and not a determinism problem: the definition is this sequence
+/// of IEEE operations, which every platform performs identically. The one tie
+/// that matters, the surface `v = 0`, is computed exactly (`1 * 127.5`).
 pub(crate) fn quantize(v: f64) -> u8 {
     let v = if v >= 1.0 {
         1.0
@@ -555,11 +564,22 @@ impl Generator {
         [0, 1, 2].map(|a| self.origin[a] + SECTION_M * i64::from(s[a]))
     }
 
-    /// The cached interpolated heights of section column `(sx, sz)`.
-    fn column(&self, sx: u8, sz: u8, x0: i64, z0: i64) -> Column {
-        if let Some(c) = self.columns.borrow().get(&(sx, sz)) {
-            return c.clone();
+    /// The cached interpolated heights of section column `(sx, sz)`, borrowed
+    /// from the cache (no copy of the column per section).
+    fn column(&self, sx: u8, sz: u8, x0: i64, z0: i64) -> Ref<'_, Column> {
+        if !self.columns.borrow().contains_key(&(sx, sz)) {
+            let column = self.column_at(x0, z0);
+            self.columns.borrow_mut().insert((sx, sz), column);
         }
+        Ref::map(self.columns.borrow(), |m| match m.get(&(sx, sz)) {
+            Some(c) => c,
+            None => unreachable!("inserted above"),
+        })
+    }
+
+    /// The interpolated heights of the section column whose voxel `(0, 0)`
+    /// is at noise-space `(x0, z0)`, computed (no cache).
+    fn column_at(&self, x0: i64, z0: i64) -> Column {
         let s = HEIGHT_LATTICE_M;
         let (n0x, n0z) = (x0.div_euclid(s), z0.div_euclid(s));
         // Nodes spanning the column: cells of x0 ..= x0 + 31, plus one.
@@ -595,9 +615,22 @@ impl Generator {
                 }
             }
         }
-        let column = Column { heights, min, max };
-        self.columns.borrow_mut().insert((sx, sz), column.clone());
-        column
+        Column { heights, min, max }
+    }
+
+    /// The uniform classification (module docs): the one voxel every voxel of
+    /// the section at height `y0` over `column` is, if the static bounds
+    /// prove it, else `None` (which decides nothing about the content).
+    fn classify(&self, y0: i64, column: &Column) -> Option<Voxel> {
+        let transition = self.params.transition_m as f64;
+        let margin = self.params.perturb.amplitude_m as f64 + SLACK_M;
+        if column.max + margin < y0 as f64 {
+            return Some(Voxel::EMPTY);
+        }
+        if column.min - margin >= (y0 + SECTION_M - 1) as f64 + transition {
+            return Some(voxel_from_field(transition * 2.0, transition));
+        }
+        None
     }
 
     /// The generated content of section `index`; see the module docs.
@@ -608,17 +641,18 @@ impl Generator {
     /// [`Generator::generate`], with the uniform classification optionally
     /// off (tests compare the two).
     pub(crate) fn generate_inner(&self, index: SectionIndex, classify: bool) -> Section {
-        let [x0, y0, z0] = self.section_origin(index);
-        let column = self.column(index.x(), index.z(), x0, z0);
+        let origin = self.section_origin(index);
+        let column = self.column(index.x(), index.z(), origin[0], origin[2]);
+        self.section_at(origin, &column, classify)
+    }
+
+    /// The section whose voxel `(0, 0, 0)` is at noise-space `origin`, given
+    /// that position's column. Any integer origin, not only a chunk's section
+    /// grid: the classification tests put sections exactly on its edges.
+    fn section_at(&self, [x0, y0, z0]: [i64; 3], column: &Column, classify: bool) -> Section {
         let transition = self.params.transition_m as f64;
-        if classify {
-            let margin = self.params.perturb.amplitude_m as f64 + SLACK_M;
-            if column.max + margin < y0 as f64 {
-                return Section::uniform(Voxel::EMPTY);
-            }
-            if column.min - margin >= (y0 + SECTION_M - 1) as f64 + transition {
-                return Section::uniform(voxel_from_field(transition * 2.0, transition));
-            }
+        if let Some(voxel) = classify.then(|| self.classify(y0, column)).flatten() {
+            return Section::uniform(voxel);
         }
 
         // Perturbation nodes for this section.
