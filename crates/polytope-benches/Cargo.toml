@@ -47,3 +47,7 @@ harness = false
 [[bench]]
 name = "rehash"
 harness = false
+
+[[bench]]
+name = "worldgen"
+harness = false

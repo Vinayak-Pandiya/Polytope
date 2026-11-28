@@ -178,6 +178,26 @@ impl Section {
         }
     }
 
+    /// A section from all its voxels at once, in scan order ([`LocalPos::index`]),
+    /// already canonical: the bulk path for worldgen, which would otherwise
+    /// pay 32,768 [`Section::set`] calls. `None` unless exactly
+    /// [`SECTION_VOLUME`] voxels are given. Equal voxels give equal canonical
+    /// bytes however the section was built (same compaction as every other
+    /// path).
+    pub fn from_voxels(voxels: Box<[Voxel]>) -> Option<Self> {
+        if voxels.len() != SECTION_VOLUME {
+            return None;
+        }
+        let mut section = Self {
+            repr: Repr::Dense(voxels),
+            canonical: Vec::new(),
+            dirty: true,
+            track: None,
+        };
+        section.canonical();
+        Some(section)
+    }
+
     pub fn representation(&self) -> Representation {
         match self.repr {
             Repr::Uniform(_) => Representation::Uniform,
@@ -483,16 +503,26 @@ fn compact_dense(voxels: &[Voxel]) -> Option<(Repr, Option<Track>)> {
     let mut palette = Vec::new();
     // Lookup only, never iterated, so its order cannot leak.
     let mut lookup = BTreeMap::new();
+    // Runs of one value are the common case (terrain is layered): look up
+    // once per run. Starts on voxel 0, so `prev` is always a real entry.
+    let mut prev: Option<(Voxel, u16)> = None;
     let indices: Vec<u16> = voxels
         .iter()
         .map(|&v| {
-            *lookup
+            if let Some((p, n)) = prev
+                && p == v
+            {
+                return n;
+            }
+            let n = *lookup
                 .entry((v.material().0, v.density()))
                 .or_insert_with(|| {
                     palette.push(v);
                     // At most 32,768 entries.
                     palette.len() as u16 - 1
-                })
+                });
+            prev = Some((v, n));
+            n
         })
         .collect();
     let len = palette.len();

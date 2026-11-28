@@ -279,3 +279,31 @@ fn model_random_writes_agree_with_flat_array_across_all_representations() {
     assert_matches(&s, &model);
     assert_eq!(seen, [true; 3], "every representation visited");
 }
+
+/// The bulk constructor gives the same canonical bytes as writing the same
+/// voxels one by one, for uniform, paletted and dense content, and refuses a
+/// wrong length.
+#[test]
+fn from_voxels_matches_voxel_by_voxel_writes() {
+    let layered: Vec<Voxel> = (0..SECTION_VOLUME)
+        .map(|i| match i / 1024 {
+            0..10 => vox(1, 255),
+            10 => vox(1, (i % 200) as u8 + 1),
+            _ => Voxel::EMPTY,
+        })
+        .collect();
+    let (_, dense) = dense_section();
+    for model in [vec![vox(3, 9); SECTION_VOLUME], layered, dense] {
+        let mut slow = Section::uniform(Voxel::EMPTY);
+        for (i, v) in model.iter().enumerate() {
+            slow.set(pos(i), *v);
+        }
+        let mut fast = Section::from_voxels(model.clone().into_boxed_slice()).unwrap();
+        assert!(!fast.is_dirty());
+        assert_matches(&fast, &model);
+        assert_eq!(fast.canonical(), slow.canonical());
+    }
+    assert!(
+        Section::from_voxels(vec![Voxel::EMPTY; SECTION_VOLUME - 1].into_boxed_slice()).is_none()
+    );
+}
