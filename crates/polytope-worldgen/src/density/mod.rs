@@ -1,40 +1,76 @@
 //! The density pipeline and the engine's reference stack -- `SPEC.md` 7.5,
-//! `PLAN.md` C4.
+//! `PLAN.md` C4 (pipeline, quantization boundary) and C5 (reference stages).
 //!
 //! ```text
-//! descriptor -> [stage 0: heightfield] -> [stage 1: 3D perturbation]
-//!            -> quantize (the one declared boundary) -> section
+//! descriptor -> [0: heightfield] -> [1: perturbation] -> [2: overhang warp]
+//!            -> [3: caves] -> quantize (the one declared boundary)
+//!            -> [4: strata: material from q and position] -> section
 //! ```
+//!
+//! Stages 2-4 exist only under params version 2 ([`Stages`]). Version 1
+//! params run stage 0, stage 1 and the quantizer exactly as C4 did, bit for
+//! bit, with every solid voxel [`STONE`]: C4's goldens stay valid.
 //!
 //! # Stages
 //!
-//! A stage is a pure function `(world_pos, previous, params) -> f64`, where
-//! `world_pos` is the voxel's noise-space position in whole metres (`i64`,
-//! `gen_origin + 32 * section + local`, never a float and never a chunk
-//! coordinate). The field is a signed distance in metres, positive inside
-//! solid:
+//! Each stage is a pure function of the voxel's noise-space position in whole
+//! metres (`i64`, `gen_origin + 32 * section + local`, never a float and
+//! never a chunk coordinate) and the descriptor (invariant 14). The field is
+//! a signed distance in metres, positive inside solid. `A_*` is a layer's
+//! `amplitude_m`; every `S_*` is a C3 stack, range `[-1, 1]` up to `1 + 41u`
+//! (`u = 2^-53`, fBm) or exactly (ridged). An amplitude of 0 switches its
+//! stage off: it is not evaluated and contributes exactly nothing.
 //!
-//! - **Stage 0, heightfield** ([`Generator::height`]): `f0 = H(x, z) - y`, with
-//!   `H = base_m + height.amplitude_m * S_h(x, z)` and `S_h` a 2D stack.
-//! - **Stage 1, perturbation**: `f1 = f0 + perturb.amplitude_m * S_p(x, y, z)`,
-//!   `S_p` a 3D stack (a stand-in for C5's overhang warp and caves).
+//! - **0, heightfield**: `d = H(x, z) - y`, `H = base_m + A_h S_h(x, z)`.
+//! - **1, perturbation**: `p = A_p S_p(x, y, z)`.
+//! - **2, overhang warp** (v2): `o = A_o W(x, y, z)`, `W` C3's [`Warp`] with
+//!   the vertical displacement off ([`Warp::sample3_horizontal`]): the target
+//!   `S_o` sampled at `(x + D F_x, y, z + D F_z)`, `D` the warp layer's
+//!   amplitude and `F_x`, `F_z` stacks of `(x, y, z)`. A sideways shift that
+//!   changes with height shears the terrain layer by layer: cliffs and
+//!   overhangs.
+//! - **3, caves** (v2): with the pre-cave field `f = d + (p + o)` (depth below
+//!   the surface stages 0-2 made), weight `w = fade(f) g(R)`,
+//!   `R = S_c(x, y, z)` (ridged by convention: two ridged octaves intersect
+//!   in tubes), `g(R) = clamp01(8 (R - k / 256))` and
+//!   `fade(f) = clamp01(min(f - roof_m, bottom_m - f) / ramp_m)`, the field
+//!   becomes `lerp(f, min(f, -A_c), w)`: pulled toward `-A_c` (air) where a
+//!   cave is, never upward. `fade` is 0 within `roof_m` of the surface and
+//!   from `bottom_m` below it down, so caves stop at a depth and keep a roof;
+//!   the roof must exceed the 8 m node spacing or interpolation opens it
+//!   everywhere, and where it is thin (slopes, interpolation) a cave mouth
+//!   opens. Fading on `f`, not on `d = H - y`, matters: stages 1-2 move the
+//!   surface by up to `A_p + A_o` from `H`. A cave never adds solid.
+//! - **quantize** ([`voxel_from_field`]): below.
+//! - **4, strata** (v2): the material of a solid voxel, chosen at the
+//!   quantization boundary from the field and position: `s = A_s S_s(x, z)`
+//!   (one cheap octave), then [`DIRT`] if `f < topsoil_m + s` and
+//!   `H - y < topsoil_m + s + (A_p + A_o)` (near the surface: deep cave walls
+//!   stay rock), else [`DEEP_STONE`] if `y < deep_level_m + s`, else
+//!   [`STONE`]. The field `f`, not `q`, measures depth: `q` saturates at 255
+//!   one transition width down, too shallow for a topsoil depth. Topsoil
+//!   follows the actual surface (overhangs included); the deep boundary is a
+//!   level; both wobble with `s`, so neither is a plane.
 //!
-//! Stage seeds are `roll(gen_seed, stage, 0, STAGE_SEED)`.
+//! Stage seeds are `roll(gen_seed, layer, axis, STAGE_SEED)`, `layer` the
+//! [`ParamsError::Stack`] index (0 height, 1 perturb, 2 overhang, 3 warp, 4
+//! cave, 5 strata) and `axis` 0 except for the warp's three offset stacks.
 //!
 //! # The quantization boundary
 //!
 //! [`voxel_from_field`] is the single declared boundary from `f64` to sim
 //! state, for every voxel of the stack:
 //!
-//! 1. `v = f1 / transition_m`, then **clamp** to `[-1, 1]` (stacks overshoot
+//! 1. `v = f / transition_m`, then **clamp** to `[-1, 1]` (stacks overshoot
 //!    1 by a few ulp; NaN, which no stage produces, maps to `-1`);
 //! 2. `q = (v + 1) * 127.5`, in `[0, 255]`; the surface `v = 0` is the exact
 //!    tie `127.5`;
 //! 3. **round half to even** ([`round_half_even`], from `as` casts and
 //!    comparison only; no `round` method), so the surface lands on `128`
 //!    (`SPEC.md` 6.1);
-//! 4. material: `q >= 128` is solid [`STONE`] at density `q`, anything below
-//!    is [`Voxel::EMPTY`] (material 0 must have density 0, `SPEC.md` 6.1).
+//! 4. material: `q >= 128` is solid at density `q`, its material chosen by
+//!    stage 4 ([`STONE`] under v1); anything below is [`Voxel::EMPTY`]
+//!    (material 0 must have density 0, `SPEC.md` 6.1).
 //!
 //! Every step is monotone, so the density is monotone in the field.
 //!
@@ -44,56 +80,94 @@
 //! sampled on coarse lattices anchored in **noise space** (node `n` at
 //! `n * spacing` metres) and interpolated:
 //!
-//! - **Heightfield**: every [`HEIGHT_LATTICE_M`] (4 m), **bilinear**. A
-//!   section column's 32 x 32 interpolated heights (and their exact min and
-//!   max) are computed once and cached per column.
-//! - **Perturbation**: every [`DENSITY_LATTICE_M`] (8 m), **trilinear**,
-//!   evaluated only for sections that intersect the surface band.
+//! - **2D, every [`HEIGHT_LATTICE_M`] (4 m), bilinear**: `H` and `s`. A
+//!   section column's 32 x 32 interpolated values, their exact ranges, and
+//!   the height nodes are computed once and cached per column.
+//! - **3D, every [`DENSITY_LATTICE_M`] (8 m), trilinear**: everything but the
+//!   heightfield, as one node value `delta = f' - d` (stages 1-3; under v1
+//!   just `p`), using the node's own `H` (a 4 m node: 8 m nodes are 4 m
+//!   nodes). The voxel's field is `(H_bilinear - y) + trilinear(delta)`.
+//!   Evaluated only for sections the static classification cannot settle.
 //!
 //! Why linear: it is exact to bound (a convex combination never leaves its
 //! nodes' range, which the uniform classification below depends on), it is
 //! the cheapest continuous scheme, and its weights are exact (`k / 4`,
-//! `k / 8`). The cost is a crease (C0, not C1) along lattice lines every 4 m;
-//! the 1 m voxel field and the mesher's smoothing make that a slope change of
-//! a few degrees, not a step. A cubic (Catmull-Rom) is the upgrade if C5 finds
-//! the creases visible; it overshoots its nodes, so the classification margin
-//! would have to grow with it.
+//! `k / 8`). The cost is a crease (C0, not C1) along lattice lines; the 1 m
+//! voxel field and the mesher's smoothing make that a slope change of a few
+//! degrees, not a step. A cubic is the upgrade if the creases show; it
+//! overshoots its nodes, so the classification would have to grow with it.
+//! Caves and overhangs are 3D features of 10 m and up at the reference
+//! wavelengths, so 8 m holds them; the finest octave rule below enforces it.
 //!
 //! **Continuity.** Every interpolated value is a function of the absolute
 //! noise-space position alone: nodes sit at fixed noise-space positions, and
 //! the cell and weight come from exact integer arithmetic on the position. So
-//! a voxel's value does not depend on which section or chunk computed it, and
-//! section and chunk borders (with contiguous origins) are continuous by
-//! construction. **Across the world wrap** the period is a whole number of
-//! lattice cells ([`ParamsError::PeriodNotWholeCells`]), so nodes `P` apart
-//! sit `P` apart and the stacks give them identical bits (C2, C3): positions
+//! a voxel's value -- density and material -- does not depend on which
+//! section or chunk computed it, and section and chunk borders (with
+//! contiguous origins) are continuous by construction. **Across the world
+//! wrap** the period is a whole number of lattice cells
+//! ([`ParamsError::PeriodNotWholeCells`]), so nodes `P` apart sit `P` apart
+//! and the stacks (the warp included, C3) give them identical bits: positions
 //! `x` and `x + P` produce bit-identical voxels.
 //!
 //! **Octaves stop at twice the lattice spacing** (finest wavelength `>= 8 m`
-//! for the heightfield, `>= 16 m` for the perturbation): anything finer is lost
-//! to interpolation, so it is refused rather than paid for
+//! for 2D layers, `>= 16 m` for 3D ones): anything finer is lost to
+//! interpolation, so it is refused rather than paid for
 //! ([`ParamsError::OctavesTooFine`]).
 //!
 //! # Uniform classification
 //!
-//! Before any per-voxel work a section is tested against its column's exact
-//! height range `[h_min, h_max]` and the perturbation's static bound, the
-//! **margin** `M = perturb.amplitude_m + 2^-10` m:
+//! A section is tested twice before its voxels are computed; either test may
+//! settle it as one uniform voxel. Both use the column's exact interpolated
+//! height range `[h_min, h_max]` and a range `[lo, hi]` for the 3D term:
 //!
-//! - all air if `h_max + M < y_min`: then every `f1 < -2^-10`, every `v` at
-//!   most `-2^-10 / transition_m`, and every `q <= 127`;
-//! - all solid (`STONE`, 255) if `h_min - M >= y_max + transition_m`: then
-//!   every `f1 > transition_m`, so `v` clamps to 1.
+//! - all air if `(h_max + hi) + 2^-10 < y_min`;
+//! - all solid if `(h_min + lo) - 2^-10 >= y_max + transition_m` and stage 4
+//!   gives every voxel one material (below): density 255.
 //!
-//! Exactness: the bilinear heights are the computed values themselves; the
-//! perturbation is `amplitude * trilinear(nodes)` with nodes in
-//! `[-1 - 41u, 1 + 41u]` (C3) and a convex trilinear combination, so
-//! `|p| <= amplitude * (1 + 2^-40)`; the rounding of `(h - y) + p` is below
-//! `2^-11` m while `|h - y| < 2^41` (heights are below `2^13`, origins at most
-//! `2^32`). The `2^-10` m in `M` covers all of it. A section the test cannot settle is generated voxel by voxel
-//! and canonicalizes to uniform anyway if it is, so classification only
-//! decides cost, never content -- `classification_is_exact` checks that against
-//! the unclassified path.
+//! 1. **Static**, before any 3D node is evaluated: `hi = A_p + A_o` and
+//!    `lo = -(A_p + A_o)` if no cave can reach the section, else `-inf`.
+//!    Each bound is an exact range of a bounded quantity, not a slope
+//!    estimate: `|p| <= A_p (1 + 41u)` and `|o| <= A_o (1 + 41u)` (a warp
+//!    has its target's range, whatever the displacement); a cave only lowers
+//!    the field (`lerp(f, min(f, -A_c), w) <= f` for `w` in `[0, 1]`, by
+//!    monotone rounding), so it never moves `hi`. No cave reaches the
+//!    section when caves are off or every node is deeper than the cave bottom
+//!    below the pre-cave surface: `node_min - Y_top - hi - 1 >= bottom_m`,
+//!    with `node_min` the least height node of the column and `Y_top` the
+//!    section's highest node row. Then every node's pre-cave field
+//!    `f = d + delta >= node_min - Y_top - hi(1 + 41u)` (monotone rounding; the
+//!    1 m covers it), its fade is exactly 0 and its value exactly `p + o`.
+//! 2. **From the nodes**, after they are evaluated and before the 32768
+//!    voxels: `[lo, hi]` = the nodes' own range. Trilinear weights are a
+//!    convex combination, so every voxel's interpolated term is in it up to
+//!    rounding. Underground sections that no cave touches settle here for
+//!    the price of their nodes.
+//!
+//! **Strata.** A solid section is one material when no voxel can be dirt --
+//! the solid test's lower bound on the field, `f_min = (h_min + lo) - 2^-10 -
+//! y_max`, is at least `topsoil_m + s_max` -- and the deep boundary misses it:
+//! all [`DEEP_STONE`] if `y_max < db_min`, all [`STONE`] if `y_min >= db_max`,
+//! with `db = deep_level_m + s` and its exact column range. Each test is the
+//! per-voxel comparison at the extreme operands, and rounding is monotone, so
+//! it is exact. Sections that may hold dirt are always generated.
+//!
+//! **The `2^-10` m slack** covers every rounding between the bounded
+//! quantities and the computed field: the stacks' `41u` overshoot
+//! (`< 2^-36` m at amplitude 2048), the node sums and the cave's
+//! `d + delta - d` round trip, the interpolation's deviation from a convex
+//! combination (a few ulp of the largest node), and `(h - y) + delta`. Every
+//! magnitude involved is below `2^34` m (heights below `2^13`, origins at
+//! most `2^32`, so depths below `2^33`), where an ulp is at most `2^-18` m,
+//! so the total is far below `2^-10`. With the margin met every air voxel's
+//! field is below `-2^-11`, so `v <= -2^-19` (transition at most 256 m) and
+//! `q <= 127`; every solid voxel's field is above `transition_m`, so `v`
+//! clamps to 1.
+//!
+//! A section neither test settles is generated voxel by voxel and
+//! canonicalizes to uniform anyway if it is, so classification only decides
+//! cost, never content -- `classification_is_exact` (randomised descriptors,
+//! sections on both sides of each edge) checks that.
 //!
 //! # Strict `f64`
 //!
@@ -110,42 +184,65 @@ use polytope_rng::{Purpose, SimRng};
 use polytope_voxel::{MaterialId, SECTION_VOLUME, Section, SectionIndex, Voxel};
 
 use crate::descriptor::{ChunkDescriptor, DescriptorError, StackId};
-use crate::noise::{Fractal, MAX_OCTAVES, Stack, StackError, StackSpec};
+use crate::noise::{Fractal, MAX_OCTAVES, Stack, StackError, StackSpec, Warp};
 
-/// The engine's reference stack: heightfield plus 3D perturbation. `0` is not
-/// a stack, so a zeroed descriptor cannot generate.
+/// The engine's reference stack. `0` is not a stack, so a zeroed descriptor
+/// cannot generate.
 pub const REFERENCE_STACK: StackId = StackId(1);
 
-/// Heightfield lattice spacing in metres. A power of two dividing 32, so the
-/// interpolation weights are exact.
+/// 2D lattice spacing in metres (heightfield, strata). A power of two
+/// dividing 32, so the interpolation weights are exact.
 pub const HEIGHT_LATTICE_M: i64 = 4;
 
-/// Perturbation lattice spacing in metres. Same constraints.
+/// 3D lattice spacing in metres (perturbation, overhang warp, caves). Same
+/// constraints, and a multiple of [`HEIGHT_LATTICE_M`], so every 3D node
+/// sits on a height node.
 pub const DENSITY_LATTICE_M: i64 = 8;
 
-/// The one solid material until C5's strata.
+/// Topsoil (stage 4).
+pub const DIRT: MaterialId = MaterialId(2);
+
+/// The solid material of v1, and the middle stratum of v2.
 pub const STONE: MaterialId = MaterialId(1);
 
-/// Format version byte of [`ReferenceParams`]' encoding.
-pub const PARAMS_VERSION: u8 = 1;
+/// The stratum below `deep_level_m` (stage 4).
+pub const DEEP_STONE: MaterialId = MaterialId(3);
+
+/// Format version byte of v1 [`ReferenceParams`] (stages 0-1).
+pub const PARAMS_V1: u8 = 1;
+
+/// Format version byte of v2 [`ReferenceParams`] (stages 0-4).
+pub const PARAMS_V2: u8 = 2;
 
 /// Rounding slack in the classification margin, metres (module docs).
 const SLACK_M: f64 = 1.0 / 1024.0;
 
-/// Largest `|base_m|` and amplitude, metres: far beyond the +-512 m world,
-/// small enough that every height stays below `2^13` in magnitude, which the
-/// classification's rounding argument (module docs) relies on.
+/// Largest `|base_m|`, `|deep_level_m|`, amplitude and depth parameter,
+/// metres: far beyond the +-512 m world, small enough that every height
+/// stays below `2^13` in magnitude, which the classification's rounding
+/// argument (module docs) relies on.
 const MAX_HEIGHT_M: i64 = 2048;
 
 /// Largest transition width, metres.
 const MAX_TRANSITION_M: i64 = 256;
 
-/// Bulk purpose for stage seeds: `roll(gen_seed, stage, 0, ..)`.
+/// The cave weight's slope in `R`: full weight `1/8` above the threshold.
+const CAVE_SHARPNESS: f64 = 8.0;
+
+/// Bulk purpose for stage seeds: `roll(gen_seed, layer, axis, ..)`.
 const STAGE_SEED: Purpose = Purpose::bulk(0x5354_4147_4553_4544); // "STAGESED"
 
 const SECTION_M: i64 = 32;
 const EDGE: usize = 32;
 const COLUMN: usize = EDGE * EDGE;
+
+/// Layer indices, as in [`ParamsError::Stack`] and the stage seeds.
+const HEIGHT: u8 = 0;
+const PERTURB: u8 = 1;
+const OVERHANG: u8 = 2;
+const WARP: u8 = 3;
+const CAVE: u8 = 4;
+const STRATA: u8 = 5;
 
 /// One fractal layer of the reference stack.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,25 +254,69 @@ pub struct Layer {
     pub lacunarity: i64,
     /// Encoded by its IEEE bits.
     pub gain: f64,
-    /// Peak contribution in whole metres, `0..=2048`.
+    /// Peak contribution in whole metres, `0..=2048`; 0 switches the stage
+    /// off. For the warp layer, the horizontal displacement.
     pub amplitude_m: i64,
+}
+
+/// Stages 2-4, the v2 extension of [`ReferenceParams`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stages {
+    /// Stage 2's target `S_o`, amplitude `A_o`; 3D lattice.
+    pub overhang: Layer,
+    /// Stage 2's offset stacks `F_x`, `F_z` (three seeds, one declaration),
+    /// amplitude = displacement `D`; 3D lattice.
+    pub warp: Layer,
+    /// Stage 3's `S_c`, amplitude `A_c` (how far below the surface level a
+    /// cave's core sits, in field metres); 3D lattice.
+    pub cave: Layer,
+    /// Cave threshold `k` of `R > k / 256`, `0..=255`.
+    pub cave_threshold: i64,
+    /// Depth below the pre-cave surface where caves start fading in,
+    /// `-2048..=2048`.
+    pub cave_roof_m: i64,
+    /// Fade ramp length, `1..=2048`.
+    pub cave_ramp_m: i64,
+    /// Depth below the pre-cave surface where caves stop, `0..=2048`.
+    pub cave_bottom_m: i64,
+    /// Stage 4's boundary wobble `S_s`, amplitude `A_s`; 2D lattice.
+    pub strata: Layer,
+    /// Depth of topsoil below the surface, in field metres, `0..=2048`.
+    pub topsoil_m: i64,
+    /// Noise-space level of the deep stratum's top, `-2048..=2048`.
+    pub deep_level_m: i64,
 }
 
 /// The reference stack's parameters: a descriptor's opaque `params` bytes for
 /// [`REFERENCE_STACK`].
 ///
-/// # Encoding (version 1), little-endian, 101 bytes
+/// # Encoding, little-endian
+///
+/// Version 1 (stages 0-1), 101 bytes; version 2 (stages 0-4), 285 bytes:
 ///
 /// ```text
-/// u8   PARAMS_VERSION (1)
-/// i64  period_m x, i64 period_m z
-/// i64  base_m
-/// layer height, layer perturb      (34 bytes each)
-/// i64  transition_m
+/// offset size
+/// 0      1    version: PARAMS_V1 (stages = None) or PARAMS_V2 (Some)
+/// 1      16   i64 period_m x, i64 period_m z
+/// 17     8    i64 base_m
+/// 25     34   layer height
+/// 59     34   layer perturb
+/// 93     8    i64 transition_m                      -- v1 ends here (101)
+/// 101    34   layer overhang
+/// 135    34   layer warp
+/// 169    34   layer cave
+/// 203    32   i64 cave_threshold, cave_roof_m, cave_ramp_m, cave_bottom_m
+/// 235    34   layer strata
+/// 269    16   i64 topsoil_m, i64 deep_level_m          -- v2 ends here (285)
 ///
 /// layer: u8 fractal (0 fBm, 1 ridged), u8 octaves, i64 wavelength_m,
 ///        i64 lacunarity, u64 gain bits, i64 amplitude_m
 /// ```
+///
+/// v2's first 101 bytes are v1's layout with the version byte changed, so a
+/// v1 descriptor stays decodable and generates exactly what it did. Hand
+/// written, no serde (invariant 16); [`ReferenceParams::decode`] accepts a
+/// byte string only if re-encoding gives it back.
 ///
 /// The world period lives here, not in the descriptor proper: SPEC 7.4 lists
 /// no such field, and the period is a parameter of the noise.
@@ -189,6 +330,8 @@ pub struct ReferenceParams {
     pub perturb: Layer,
     /// Distance over which density ramps from empty to solid, `1..=256` m.
     pub transition_m: i64,
+    /// Stages 2-4: `None` is params version 1, `Some` version 2.
+    pub stages: Option<Stages>,
 }
 
 /// Why a stack refused its params.
@@ -200,7 +343,8 @@ pub enum ParamsError {
     UnknownFractal(u8),
     /// `octaves` past [`MAX_OCTAVES`] (the rest of the range is C3's check).
     OctavesOutOfRange,
-    /// A layer's stack refused (C3's rules); `layer` 0 is height, 1 perturb.
+    /// A layer's stack refused (C3's rules); `layer` 0 height, 1 perturb,
+    /// 2 overhang, 3 warp, 4 cave, 5 strata.
     Stack {
         layer: u8,
         error: StackError,
@@ -215,15 +359,33 @@ pub enum ParamsError {
     HeightOutOfRange,
     /// `transition_m` outside `1..=256`.
     TransitionOutOfRange,
+    /// A cave threshold, roof, ramp or bottom out of range.
+    CaveOutOfRange,
+    /// `topsoil_m` or `deep_level_m` out of range.
+    StrataOutOfRange,
     /// Parsed, but re-encoding gives different bytes.
     NonCanonical,
 }
 
-const PARAMS_LEN: usize = 101;
+const V1_LEN: usize = 101;
+const V2_LEN: usize = 285;
+
+/// The checked stacks of one set of params and seed.
+struct Stacks {
+    height: Stack,
+    perturb: Stack,
+    stages: Option<StageStacks>,
+}
+
+struct StageStacks {
+    overhang: Warp,
+    cave: Stack,
+    strata: Stack,
+}
 
 impl ReferenceParams {
-    /// A walkable test world on a `period_m` world: rolling hills of +-64 m
-    /// around noise-space height 0, perturbed by +-8 m.
+    /// The C4 test world, v1: rolling hills of +-64 m around noise-space
+    /// height 0 on a `period_m` world, perturbed by +-8 m, all [`STONE`].
     pub fn reference(period_m: [i64; 2]) -> Self {
         Self {
             period_m,
@@ -247,27 +409,70 @@ impl ReferenceParams {
                 amplitude_m: 8,
             },
             transition_m: 4,
+            stages: None,
+        }
+    }
+
+    /// The C5 test world, v2: [`ReferenceParams::reference`]'s hills with
+    /// overhangs, caves to 160 m below the surface, and three strata. A
+    /// walkable, varied test world; not biome content.
+    pub fn reference_v2(period_m: [i64; 2]) -> Self {
+        let layer = |fractal, octaves, wavelength_m, amplitude_m| Layer {
+            fractal,
+            octaves,
+            wavelength_m,
+            lacunarity: 2,
+            gain: 0.5,
+            amplitude_m,
+        };
+        Self {
+            stages: Some(Stages {
+                // 64 m and 32 m, +-16 m, displaced sideways by up to 16 m.
+                overhang: layer(Fractal::Fbm, 2, 64, 32),
+                warp: layer(Fractal::Fbm, 2, 128, 32),
+                // Ridged 128 m and 64 m: no other ridged layer, and no other
+                // 128 m layer, so no residual ridged lattice correlation.
+                cave: layer(Fractal::Ridged, 2, 128, 8),
+                cave_threshold: 115,
+                cave_roof_m: 8,
+                cave_ramp_m: 16,
+                cave_bottom_m: 160,
+                strata: layer(Fractal::Fbm, 1, 64, 4),
+                topsoil_m: 6,
+                deep_level_m: -40,
+            }),
+            ..Self::reference(period_m)
         }
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(PARAMS_LEN);
-        out.push(PARAMS_VERSION);
+        let mut out = Vec::with_capacity(V2_LEN);
+        out.push(match self.stages {
+            None => PARAMS_V1,
+            Some(_) => PARAMS_V2,
+        });
         for v in [self.period_m[0], self.period_m[1], self.base_m] {
             out.extend_from_slice(&v.to_le_bytes());
         }
-        for layer in [self.height, self.perturb] {
-            out.push(match layer.fractal {
-                Fractal::Fbm => 0,
-                Fractal::Ridged => 1,
-            });
-            out.push(layer.octaves);
-            out.extend_from_slice(&layer.wavelength_m.to_le_bytes());
-            out.extend_from_slice(&layer.lacunarity.to_le_bytes());
-            out.extend_from_slice(&layer.gain.to_bits().to_le_bytes());
-            out.extend_from_slice(&layer.amplitude_m.to_le_bytes());
-        }
+        put_layer(&mut out, self.height);
+        put_layer(&mut out, self.perturb);
         out.extend_from_slice(&self.transition_m.to_le_bytes());
+        if let Some(s) = self.stages {
+            put_layer(&mut out, s.overhang);
+            put_layer(&mut out, s.warp);
+            put_layer(&mut out, s.cave);
+            for v in [
+                s.cave_threshold,
+                s.cave_roof_m,
+                s.cave_ramp_m,
+                s.cave_bottom_m,
+            ] {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            put_layer(&mut out, s.strata);
+            out.extend_from_slice(&s.topsoil_m.to_le_bytes());
+            out.extend_from_slice(&s.deep_level_m.to_le_bytes());
+        }
         out
     }
 
@@ -275,37 +480,38 @@ impl ReferenceParams {
     /// whose re-encoding is `bytes`.
     pub fn decode(bytes: &[u8]) -> Result<Self, ParamsError> {
         let version = *bytes.first().ok_or(ParamsError::BadLength)?;
-        if version != PARAMS_VERSION {
-            return Err(ParamsError::UnknownVersion(version));
-        }
-        if bytes.len() != PARAMS_LEN {
+        let len = match version {
+            PARAMS_V1 => V1_LEN,
+            PARAMS_V2 => V2_LEN,
+            other => return Err(ParamsError::UnknownVersion(other)),
+        };
+        if bytes.len() != len {
             return Err(ParamsError::BadLength);
         }
-        let word = |at: usize| {
-            let mut b = [0; 8];
-            b.copy_from_slice(&bytes[at..at + 8]);
-            u64::from_le_bytes(b)
-        };
-        let layer = |at: usize| -> Result<Layer, ParamsError> {
-            Ok(Layer {
-                fractal: match bytes[at] {
-                    0 => Fractal::Fbm,
-                    1 => Fractal::Ridged,
-                    other => return Err(ParamsError::UnknownFractal(other)),
-                },
-                octaves: bytes[at + 1],
-                wavelength_m: word(at + 2) as i64,
-                lacunarity: word(at + 10) as i64,
-                gain: f64::from_bits(word(at + 18)),
-                amplitude_m: word(at + 26) as i64,
+        let word = |at: usize| word_at(bytes, at) as i64;
+        let stages = if version == PARAMS_V2 {
+            Some(Stages {
+                overhang: get_layer(bytes, 101)?,
+                warp: get_layer(bytes, 135)?,
+                cave: get_layer(bytes, 169)?,
+                cave_threshold: word(203),
+                cave_roof_m: word(211),
+                cave_ramp_m: word(219),
+                cave_bottom_m: word(227),
+                strata: get_layer(bytes, 235)?,
+                topsoil_m: word(269),
+                deep_level_m: word(277),
             })
+        } else {
+            None
         };
         let params = Self {
-            period_m: [word(1) as i64, word(9) as i64],
-            base_m: word(17) as i64,
-            height: layer(25)?,
-            perturb: layer(59)?,
-            transition_m: word(93) as i64,
+            period_m: [word(1), word(9)],
+            base_m: word(17),
+            height: get_layer(bytes, 25)?,
+            perturb: get_layer(bytes, 59)?,
+            transition_m: word(93),
+            stages,
         };
         params.stacks(0)?;
         // Catches what the field checks cannot: a NaN gain with other payload
@@ -316,12 +522,13 @@ impl ReferenceParams {
         Ok(params)
     }
 
-    /// Validates and builds the two stacks, seeded from `gen_seed`.
-    fn stacks(&self, gen_seed: u64) -> Result<[Stack; 2], ParamsError> {
-        if self.base_m > MAX_HEIGHT_M || self.base_m < -MAX_HEIGHT_M {
+    /// Validates and builds every stack, seeded from `gen_seed`.
+    fn stacks(&self, gen_seed: u64) -> Result<Stacks, ParamsError> {
+        let in_range = |v: i64, lo: i64| (lo..=MAX_HEIGHT_M).contains(&v);
+        if !in_range(self.base_m, -MAX_HEIGHT_M) {
             return Err(ParamsError::HeightOutOfRange);
         }
-        if self.transition_m < 1 || self.transition_m > MAX_TRANSITION_M {
+        if !(1..=MAX_TRANSITION_M).contains(&self.transition_m) {
             return Err(ParamsError::TransitionOutOfRange);
         }
         for spacing in [HEIGHT_LATTICE_M, DENSITY_LATTICE_M] {
@@ -329,52 +536,120 @@ impl ReferenceParams {
                 return Err(ParamsError::PeriodNotWholeCells);
             }
         }
-        let mut out = Vec::with_capacity(2);
-        for (index, (layer, spacing)) in [
-            (self.height, HEIGHT_LATTICE_M),
-            (self.perturb, DENSITY_LATTICE_M),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let index = index as u8;
-            if layer.amplitude_m < 0 || layer.amplitude_m > MAX_HEIGHT_M {
-                return Err(ParamsError::HeightOutOfRange);
+        let stack =
+            |layer, index, spacing, axis| self.layer_stack(layer, index, spacing, gen_seed, axis);
+        let height = stack(self.height, HEIGHT, HEIGHT_LATTICE_M, 0)?;
+        let perturb = stack(self.perturb, PERTURB, DENSITY_LATTICE_M, 0)?;
+        let stages = match self.stages {
+            None => None,
+            Some(s) => {
+                let target = stack(s.overhang, OVERHANG, DENSITY_LATTICE_M, 0)?;
+                let offsets = [
+                    stack(s.warp, WARP, DENSITY_LATTICE_M, 0)?,
+                    stack(s.warp, WARP, DENSITY_LATTICE_M, 1)?,
+                    stack(s.warp, WARP, DENSITY_LATTICE_M, 2)?,
+                ];
+                let overhang = Warp::new(target, offsets, s.warp.amplitude_m as f64)
+                    .map_err(|error| ParamsError::Stack { layer: WARP, error })?;
+                let cave = stack(s.cave, CAVE, DENSITY_LATTICE_M, 0)?;
+                if !(0..=255).contains(&s.cave_threshold)
+                    || !in_range(s.cave_roof_m, -MAX_HEIGHT_M)
+                    || !in_range(s.cave_ramp_m, 1)
+                    || !in_range(s.cave_bottom_m, 0)
+                {
+                    return Err(ParamsError::CaveOutOfRange);
+                }
+                let strata = stack(s.strata, STRATA, HEIGHT_LATTICE_M, 0)?;
+                if !in_range(s.topsoil_m, 0) || !in_range(s.deep_level_m, -MAX_HEIGHT_M) {
+                    return Err(ParamsError::StrataOutOfRange);
+                }
+                Some(StageStacks {
+                    overhang,
+                    cave,
+                    strata,
+                })
             }
-            if usize::from(layer.octaves) > MAX_OCTAVES {
-                return Err(ParamsError::OctavesOutOfRange);
-            }
-            let stack = Stack::new(&StackSpec {
-                fractal: layer.fractal,
-                seed: SimRng::roll(gen_seed, u64::from(index), 0, STAGE_SEED),
-                octaves: usize::from(layer.octaves),
-                wavelength_m: layer.wavelength_m,
-                lacunarity: layer.lacunarity,
-                gain: layer.gain,
-                period_m: self.period_m,
-            })
-            .map_err(|error| ParamsError::Stack {
-                layer: index,
-                error,
-            })?;
-            // Stack::new proved every octave's wavelength whole, so this
-            // integer walk is exact.
-            let mut finest = layer.wavelength_m;
-            for _ in 1..layer.octaves {
-                finest /= layer.lacunarity;
-            }
-            if finest < 2 * spacing {
-                return Err(ParamsError::OctavesTooFine { layer: index });
-            }
-            out.push(stack);
-        }
-        let perturb = out.pop();
-        let height = out.pop();
-        match (height, perturb) {
-            (Some(h), Some(p)) => Ok([h, p]),
-            _ => unreachable!("two layers pushed"),
-        }
+        };
+        Ok(Stacks {
+            height,
+            perturb,
+            stages,
+        })
     }
+
+    /// One layer's checked stack on a lattice of `spacing` metres, seeded
+    /// `roll(gen_seed, index, axis)`.
+    fn layer_stack(
+        &self,
+        layer: Layer,
+        index: u8,
+        spacing: i64,
+        gen_seed: u64,
+        axis: u64,
+    ) -> Result<Stack, ParamsError> {
+        if !(0..=MAX_HEIGHT_M).contains(&layer.amplitude_m) {
+            return Err(ParamsError::HeightOutOfRange);
+        }
+        if usize::from(layer.octaves) > MAX_OCTAVES {
+            return Err(ParamsError::OctavesOutOfRange);
+        }
+        let stack = Stack::new(&StackSpec {
+            fractal: layer.fractal,
+            seed: SimRng::roll(gen_seed, u64::from(index), axis, STAGE_SEED),
+            octaves: usize::from(layer.octaves),
+            wavelength_m: layer.wavelength_m,
+            lacunarity: layer.lacunarity,
+            gain: layer.gain,
+            period_m: self.period_m,
+        })
+        .map_err(|error| ParamsError::Stack {
+            layer: index,
+            error,
+        })?;
+        // Stack::new proved every octave's wavelength whole, so this integer
+        // walk is exact.
+        let mut finest = layer.wavelength_m;
+        for _ in 1..layer.octaves {
+            finest /= layer.lacunarity;
+        }
+        if finest < 2 * spacing {
+            return Err(ParamsError::OctavesTooFine { layer: index });
+        }
+        Ok(stack)
+    }
+}
+
+fn word_at(bytes: &[u8], at: usize) -> u64 {
+    let mut b = [0; 8];
+    b.copy_from_slice(&bytes[at..at + 8]);
+    u64::from_le_bytes(b)
+}
+
+fn put_layer(out: &mut Vec<u8>, layer: Layer) {
+    out.push(match layer.fractal {
+        Fractal::Fbm => 0,
+        Fractal::Ridged => 1,
+    });
+    out.push(layer.octaves);
+    out.extend_from_slice(&layer.wavelength_m.to_le_bytes());
+    out.extend_from_slice(&layer.lacunarity.to_le_bytes());
+    out.extend_from_slice(&layer.gain.to_bits().to_le_bytes());
+    out.extend_from_slice(&layer.amplitude_m.to_le_bytes());
+}
+
+fn get_layer(bytes: &[u8], at: usize) -> Result<Layer, ParamsError> {
+    Ok(Layer {
+        fractal: match bytes[at] {
+            0 => Fractal::Fbm,
+            1 => Fractal::Ridged,
+            other => return Err(ParamsError::UnknownFractal(other)),
+        },
+        octaves: bytes[at + 1],
+        wavelength_m: word_at(bytes, at + 2) as i64,
+        lacunarity: word_at(bytes, at + 10) as i64,
+        gain: f64::from_bits(word_at(bytes, at + 18)),
+        amplitude_m: word_at(bytes, at + 26) as i64,
+    })
 }
 
 /// The descriptor's check: does stack `stack` accept `params`?
@@ -427,12 +702,17 @@ pub(crate) fn quantize(v: f64) -> u8 {
 }
 
 /// The single declared quantization boundary: field (metres, positive inside)
-/// to voxel.
-pub(crate) fn voxel_from_field(f: f64, transition_m: f64) -> Voxel {
+/// to voxel. `material` is stage 4, asked only for a solid voxel; it must not
+/// return material 0.
+pub(crate) fn voxel_from_field(
+    f: f64,
+    transition_m: f64,
+    material: impl FnOnce() -> MaterialId,
+) -> Voxel {
     let q = quantize(f / transition_m);
     if q >= 128 {
-        // STONE is not material 0, so every density is valid.
-        Voxel::new(STONE, q).unwrap_or(Voxel::EMPTY)
+        // Every stage-4 material is non-zero, so every density is valid.
+        Voxel::new(material(), q).unwrap_or(Voxel::EMPTY)
     } else {
         Voxel::EMPTY
     }
@@ -456,6 +736,22 @@ fn trilerp(c: [f64; 8], t: [f64; 3]) -> f64 {
     lerp(y0, y1, t[2])
 }
 
+/// The lesser of two values, by comparison (the permitted form of `min`).
+fn lesser(a: f64, b: f64) -> f64 {
+    if b < a { b } else { a }
+}
+
+/// `x` clamped to `[0, 1]`, by comparison.
+fn clamp01(x: f64) -> f64 {
+    if x > 1.0 {
+        1.0
+    } else if x > 0.0 {
+        x
+    } else {
+        0.0
+    }
+}
+
 /// Lattice cell and exact weight of integer position `p` at `spacing`.
 fn cell(p: i64, spacing: i64) -> (i64, f64) {
     (
@@ -464,28 +760,76 @@ fn cell(p: i64, spacing: i64) -> (i64, f64) {
     )
 }
 
-/// A section column's interpolated heights in `x + 32 z` order, with their
-/// exact range.
-#[derive(Clone, Debug)]
-struct Column {
-    heights: Box<[f64]>,
+/// Running exact range of a set of values.
+#[derive(Clone, Copy, Debug)]
+struct Range {
     min: f64,
     max: f64,
 }
 
-/// Worldgen for one chunk: `f(descriptor, section_index)`, with the
-/// heightfield column cache. Built from a descriptor and nothing else, so two
-/// generators from equal descriptors produce equal sections whatever else is
-/// true of the world (C4 accept).
+impl Range {
+    const EMPTY: Range = Range {
+        min: f64::INFINITY,
+        max: f64::NEG_INFINITY,
+    };
+
+    fn add(&mut self, v: f64) {
+        if v < self.min {
+            self.min = v;
+        }
+        if v > self.max {
+            self.max = v;
+        }
+    }
+}
+
+/// A section column's cached 2D values: interpolated heights (and, under v2,
+/// strata wobble `s`) in `x + 32 z` order with their exact ranges, and the
+/// height nodes the column's 3D nodes stand on.
+#[derive(Debug)]
+struct Column {
+    heights: Box<[f64]>,
+    height: Range,
+    /// `s`, empty under v1.
+    strata: Box<[f64]>,
+    /// Ranges of `s` and `deep_level_m + s`, as computed per voxel.
+    s: Range,
+    db: Range,
+    /// Height nodes every 4 m from the column's first 8 m node line,
+    /// `nx` per row, and their least value.
+    nodes: Box<[f64]>,
+    nx: usize,
+    node_min: f64,
+}
+
+/// Worldgen for one chunk: `f(descriptor, section_index)`, with the column
+/// cache. Built from a descriptor and nothing else, so two generators from
+/// equal descriptors produce equal sections whatever else is true of the
+/// world (C4 accept).
 #[derive(Debug)]
 pub struct Generator {
     origin: [i64; 3],
     params: ReferenceParams,
     height: Stack,
     perturb: Stack,
-    // ponytail: unbounded, at most 1024 columns of 8 KiB per chunk (8 MiB).
-    // An LRU bound if a loaded bubble holds many chunks' generators at once.
+    stages: Option<StageGen>,
+    // ponytail: unbounded, at most 1024 columns of 8-17 KiB per chunk
+    // (~17 MiB under v2). An LRU bound if a loaded bubble holds many chunks'
+    // generators at once.
     columns: RefCell<BTreeMap<(u8, u8), Column>>,
+}
+
+/// Stages 2-4, ready to evaluate.
+#[derive(Debug)]
+struct StageGen {
+    s: Stages,
+    overhang: Warp,
+    cave: Stack,
+    strata: Stack,
+    /// `k / 256`, exact.
+    threshold: f64,
+    /// `A_p + A_o`: how far the 3D term can lift the surface over `H`.
+    reach: f64,
 }
 
 impl Generator {
@@ -496,15 +840,27 @@ impl Generator {
             Ok(p) => p,
             Err(e) => unreachable!("descriptor holds valid params: {e:?}"),
         };
-        let [height, perturb] = match params.stacks(descriptor.gen_seed()) {
+        let stacks = match params.stacks(descriptor.gen_seed()) {
             Ok(s) => s,
             Err(e) => unreachable!("descriptor holds valid params: {e:?}"),
+        };
+        let stages = match (params.stages, stacks.stages) {
+            (Some(s), Some(st)) => Some(StageGen {
+                s,
+                overhang: st.overhang,
+                cave: st.cave,
+                strata: st.strata,
+                threshold: s.cave_threshold as f64 / 256.0,
+                reach: (params.perturb.amplitude_m + s.overhang.amplitude_m) as f64,
+            }),
+            _ => None,
         };
         Self {
             origin: descriptor.gen_origin(),
             params,
-            height,
-            perturb,
+            height: stacks.height,
+            perturb: stacks.perturb,
+            stages,
             columns: RefCell::new(BTreeMap::new()),
         }
     }
@@ -515,47 +871,109 @@ impl Generator {
             + self.params.height.amplitude_m as f64 * self.height.sample2(x as f64, z as f64)
     }
 
-    /// Stage 1's term at an integer noise-space node position.
-    fn perturbation(&self, x: i64, y: i64, z: i64) -> f64 {
-        self.params.perturb.amplitude_m as f64 * self.perturb.sample3(x as f64, y as f64, z as f64)
+    /// Stage 4's `s` at an integer noise-space node position (0 if off).
+    fn strata(&self, st: &StageGen, x: i64, z: i64) -> f64 {
+        match st.s.strata.amplitude_m {
+            0 => 0.0,
+            a => a as f64 * st.strata.sample2(x as f64, z as f64),
+        }
     }
 
-    /// The interpolated heightfield at integer noise-space `(x, z)`, straight
-    /// from the stack: no cache.
+    /// The 3D node value `delta` (module docs) at an integer node position
+    /// whose height node is `h`: stages 1-3, everything but the heightfield.
+    fn node_delta(&self, x: i64, y: i64, z: i64, h: f64) -> f64 {
+        let (fx, fy, fz) = (x as f64, y as f64, z as f64);
+        let p = self.params.perturb.amplitude_m as f64 * self.perturb.sample3(fx, fy, fz);
+        let Some(st) = &self.stages else {
+            return p;
+        };
+        let s = &st.s;
+        let delta = match s.overhang.amplitude_m {
+            0 => p,
+            a => p + a as f64 * st.overhang.sample3_horizontal(fx, fy, fz),
+        };
+        if s.cave.amplitude_m == 0 {
+            return delta;
+        }
+        let d = h - fy;
+        // Depth below the surface the earlier stages made, not below the
+        // heightfield: the overhang and perturbation move the surface by up
+        // to A_p + A_o, and a fade on d alone would let caves breach there.
+        let f = d + delta;
+        let fade = clamp01(
+            lesser(f - s.cave_roof_m as f64, s.cave_bottom_m as f64 - f) / s.cave_ramp_m as f64,
+        );
+        if fade <= 0.0 {
+            return delta;
+        }
+        let g = clamp01((st.cave.sample3(fx, fy, fz) - st.threshold) * CAVE_SHARPNESS);
+        let w = fade * g;
+        if w <= 0.0 {
+            return delta;
+        }
+        lerp(f, lesser(f, -(s.cave.amplitude_m as f64)), w) - d
+    }
+
+    /// Stage 4: the material of a solid voxel at height `y` whose field is
+    /// `f`, with `f0 = H - y` and strata wobble `s` (module docs).
+    fn material(&self, f: f64, f0: f64, s: f64, y: f64) -> MaterialId {
+        let Some(st) = &self.stages else {
+            return STONE;
+        };
+        let topsoil = st.s.topsoil_m as f64 + s;
+        if f < topsoil && f0 < topsoil + st.reach {
+            DIRT
+        } else if y < st.s.deep_level_m as f64 + s {
+            DEEP_STONE
+        } else {
+            STONE
+        }
+    }
+
+    /// The interpolated 2D value of `node(x, z)` at integer `(x, z)`,
+    /// straight from the stacks: no cache.
     #[cfg(test)]
-    fn height_at(&self, x: i64, z: i64) -> f64 {
+    fn bilinear_at(&self, x: i64, z: i64, node: impl Fn(i64, i64) -> f64) -> f64 {
         let s = HEIGHT_LATTICE_M;
         let ((i, tx), (k, tz)) = (cell(x, s), cell(z, s));
-        let c =
-            [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(a, b)| self.height((i + a) * s, (k + b) * s));
+        let c = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(a, b)| node((i + a) * s, (k + b) * s));
         bilerp(c, [tx, tz])
-    }
-
-    /// The interpolated perturbation at an integer position, straight from
-    /// the stack: no cache.
-    #[cfg(test)]
-    fn perturbation_at(&self, x: i64, y: i64, z: i64) -> f64 {
-        let s = DENSITY_LATTICE_M;
-        let ((i, tx), (j, ty), (k, tz)) = (cell(x, s), cell(y, s), cell(z, s));
-        let c: [f64; 8] = core::array::from_fn(|n| {
-            let (a, b, d) = ((n & 1) as i64, ((n >> 1) & 1) as i64, (n >> 2) as i64);
-            self.perturbation((i + a) * s, (j + b) * s, (k + d) * s)
-        });
-        trilerp(c, [tx, ty, tz])
     }
 
     /// The pipeline at one integer noise-space position, evaluated directly:
     /// the definition the fast path must match bit for bit.
     #[cfg(test)]
     pub(crate) fn voxel_at(&self, x: i64, y: i64, z: i64) -> Voxel {
-        voxel_from_field(self.field_at(x, y, z), self.params.transition_m as f64)
+        voxel_from_field(
+            self.field_at(x, y, z),
+            self.params.transition_m as f64,
+            || self.material_at(x, y, z),
+        )
     }
 
-    /// The field before quantization, `f1`, evaluated directly.
+    /// Stage 4 at one position, evaluated directly.
+    #[cfg(test)]
+    pub(crate) fn material_at(&self, x: i64, y: i64, z: i64) -> MaterialId {
+        let s = match &self.stages {
+            Some(st) => self.bilinear_at(x, z, |x, z| self.strata(st, x, z)),
+            None => 0.0,
+        };
+        let f0 = self.bilinear_at(x, z, |x, z| self.height(x, z)) - y as f64;
+        self.material(self.field_at(x, y, z), f0, s, y as f64)
+    }
+
+    /// The field before quantization, evaluated directly.
     #[cfg(test)]
     pub(crate) fn field_at(&self, x: i64, y: i64, z: i64) -> f64 {
-        let f0 = self.height_at(x, z) - y as f64;
-        f0 + self.perturbation_at(x, y, z)
+        let f0 = self.bilinear_at(x, z, |x, z| self.height(x, z)) - y as f64;
+        let s = DENSITY_LATTICE_M;
+        let ((i, tx), (j, ty), (k, tz)) = (cell(x, s), cell(y, s), cell(z, s));
+        let c: [f64; 8] = core::array::from_fn(|n| {
+            let (a, b, d) = ((n & 1) as i64, ((n >> 1) & 1) as i64, (n >> 2) as i64);
+            let (nx, nz) = ((i + a) * s, (k + d) * s);
+            self.node_delta(nx, (j + b) * s, nz, self.height(nx, nz))
+        });
+        f0 + trilerp(c, [tx, ty, tz])
     }
 
     /// Noise-space position of section `index`'s voxel `(0, 0, 0)`.
@@ -564,8 +982,8 @@ impl Generator {
         [0, 1, 2].map(|a| self.origin[a] + SECTION_M * i64::from(s[a]))
     }
 
-    /// The cached interpolated heights of section column `(sx, sz)`, borrowed
-    /// from the cache (no copy of the column per section).
+    /// The cached column of section column `(sx, sz)`, borrowed from the
+    /// cache (no copy of the column per section).
     fn column(&self, sx: u8, sz: u8, x0: i64, z0: i64) -> Ref<'_, Column> {
         if !self.columns.borrow().contains_key(&(sx, sz)) {
             let column = self.column_at(x0, z0);
@@ -577,60 +995,66 @@ impl Generator {
         })
     }
 
-    /// The interpolated heights of the section column whose voxel `(0, 0)`
-    /// is at noise-space `(x0, z0)`, computed (no cache).
+    /// The column whose voxel `(0, 0)` is at noise-space `(x0, z0)`, computed
+    /// (no cache).
     fn column_at(&self, x0: i64, z0: i64) -> Column {
-        let s = HEIGHT_LATTICE_M;
-        let (n0x, n0z) = (x0.div_euclid(s), z0.div_euclid(s));
-        // Nodes spanning the column: cells of x0 ..= x0 + 31, plus one.
-        let nx = ((x0 + SECTION_M - 1).div_euclid(s) - n0x + 2) as usize;
-        let nz = ((z0 + SECTION_M - 1).div_euclid(s) - n0z + 2) as usize;
+        let (s, d) = (HEIGHT_LATTICE_M, DENSITY_LATTICE_M);
+        // Height nodes from the first 8 m node line through the last: they
+        // cover both the 4 m cells of the column and every 3D node of its
+        // sections. In 4 m units.
+        let (n0x, n0z) = (x0.div_euclid(d) * (d / s), z0.div_euclid(d) * (d / s));
+        let nx = (((x0 + SECTION_M - 1).div_euclid(d) + 1) * (d / s) - n0x + 1) as usize;
+        let nz = (((z0 + SECTION_M - 1).div_euclid(d) + 1) * (d / s) - n0z + 1) as usize;
         let mut nodes = vec![0.0; nx * nz];
+        let mut snodes = Vec::new();
+        let mut node_range = Range::EMPTY;
         for j in 0..nz {
             for i in 0..nx {
-                nodes[i + nx * j] = self.height((n0x + i as i64) * s, (n0z + j as i64) * s);
+                let (x, z) = ((n0x + i as i64) * s, (n0z + j as i64) * s);
+                let h = self.height(x, z);
+                nodes[i + nx * j] = h;
+                node_range.add(h);
+                if let Some(st) = &self.stages {
+                    snodes.push(self.strata(st, x, z));
+                }
             }
         }
         let mut heights = vec![0.0; COLUMN].into_boxed_slice();
-        let (mut min, mut max) = (f64::INFINITY, f64::NEG_INFINITY);
+        let mut strata = vec![0.0; if self.stages.is_some() { COLUMN } else { 0 }];
+        let (mut height, mut sr, mut db) = (Range::EMPTY, Range::EMPTY, Range::EMPTY);
         for lz in 0..EDGE {
             let (k, tz) = cell(z0 + lz as i64, s);
             let k = (k - n0z) as usize;
             for lx in 0..EDGE {
                 let (i, tx) = cell(x0 + lx as i64, s);
                 let i = (i - n0x) as usize;
-                let c = [
-                    nodes[i + nx * k],
-                    nodes[i + 1 + nx * k],
-                    nodes[i + nx * (k + 1)],
-                    nodes[i + 1 + nx * (k + 1)],
+                let at = [
+                    i + nx * k,
+                    i + 1 + nx * k,
+                    i + nx * (k + 1),
+                    i + 1 + nx * (k + 1),
                 ];
-                let h = bilerp(c, [tx, tz]);
+                let h = bilerp(at.map(|n| nodes[n]), [tx, tz]);
                 heights[lx + EDGE * lz] = h;
-                if h < min {
-                    min = h;
-                }
-                if h > max {
-                    max = h;
+                height.add(h);
+                if let Some(st) = &self.stages {
+                    let v = bilerp(at.map(|n| snodes[n]), [tx, tz]);
+                    strata[lx + EDGE * lz] = v;
+                    sr.add(v);
+                    db.add(st.s.deep_level_m as f64 + v);
                 }
             }
         }
-        Column { heights, min, max }
-    }
-
-    /// The uniform classification (module docs): the one voxel every voxel of
-    /// the section at height `y0` over `column` is, if the static bounds
-    /// prove it, else `None` (which decides nothing about the content).
-    fn classify(&self, y0: i64, column: &Column) -> Option<Voxel> {
-        let transition = self.params.transition_m as f64;
-        let margin = self.params.perturb.amplitude_m as f64 + SLACK_M;
-        if column.max + margin < y0 as f64 {
-            return Some(Voxel::EMPTY);
+        Column {
+            heights,
+            height,
+            strata: strata.into_boxed_slice(),
+            s: sr,
+            db,
+            nodes: nodes.into_boxed_slice(),
+            nx,
+            node_min: node_range.min,
         }
-        if column.min - margin >= (y0 + SECTION_M - 1) as f64 + transition {
-            return Some(voxel_from_field(transition * 2.0, transition));
-        }
-        None
     }
 
     /// The generated content of section `index`; see the module docs.
@@ -646,32 +1070,112 @@ impl Generator {
         self.section_at(origin, &column, classify)
     }
 
+    /// The uniform classification (module docs) with the 3D term in
+    /// `[lo, hi]`: the one voxel every voxel of the section at height `y0`
+    /// over `column` is, if the bounds prove it, else `None` (which decides
+    /// nothing about the content).
+    fn classify(&self, y0: i64, column: &Column, lo: f64, hi: f64) -> Option<Voxel> {
+        let transition = self.params.transition_m as f64;
+        let y_max = y0 + SECTION_M - 1;
+        if column.height.max + hi + SLACK_M < y0 as f64 {
+            return Some(Voxel::EMPTY);
+        }
+        let f_min = column.height.min + lo - SLACK_M - y_max as f64;
+        if f_min >= transition {
+            let material = self.uniform_material(y0, column, f_min)?;
+            return Some(voxel_from_field(transition * 2.0, transition, || material));
+        }
+        None
+    }
+
+    /// The static classification (module docs, test 1).
+    fn classify_static(&self, y0: i64, column: &Column) -> Option<Voxel> {
+        let overhang = match &self.stages {
+            Some(st) => st.s.overhang.amplitude_m,
+            None => 0,
+        };
+        let hi = (self.params.perturb.amplitude_m + overhang) as f64;
+        let lo = if self.caves_absent(y0, column, hi) {
+            -hi
+        } else {
+            f64::NEG_INFINITY
+        };
+        self.classify(y0, column, lo, hi)
+    }
+
+    /// Whether no cave can touch any 3D node of the section at `y0`.
+    /// Whether no cave can touch any 3D node of the section at `y0`, the
+    /// 3D term before caves being at least `-hi` (module docs, test 1).
+    fn caves_absent(&self, y0: i64, column: &Column, hi: f64) -> bool {
+        let Some(st) = &self.stages else {
+            return true;
+        };
+        let d = DENSITY_LATTICE_M;
+        let top = ((y0 + SECTION_M - 1).div_euclid(d) + 1) * d;
+        // Every node's pre-cave field is at least node_min - top - hi, less
+        // far under 1 m of rounding; 1 m of slack makes the bound sound.
+        st.s.cave.amplitude_m == 0
+            || column.node_min - top as f64 - hi - 1.0 >= st.s.cave_bottom_m as f64
+    }
+
+    /// Stage 4's material for a whole solid section whose every field value
+    /// is at least `f_min`, if it is one material (module docs, "Strata").
+    fn uniform_material(&self, y0: i64, column: &Column, f_min: f64) -> Option<MaterialId> {
+        let Some(st) = &self.stages else {
+            return Some(STONE);
+        };
+        let (y_min, y_max) = (y0 as f64, (y0 + SECTION_M - 1) as f64);
+        // No dirt: every f >= topsoil + s, whatever the depth gate says.
+        if f_min < st.s.topsoil_m as f64 + column.s.max {
+            None
+        } else if y_max < column.db.min {
+            Some(DEEP_STONE)
+        } else if y_min >= column.db.max {
+            Some(STONE)
+        } else {
+            None
+        }
+    }
+
     /// The section whose voxel `(0, 0, 0)` is at noise-space `origin`, given
     /// that position's column. Any integer origin, not only a chunk's section
     /// grid: the classification tests put sections exactly on its edges.
     fn section_at(&self, [x0, y0, z0]: [i64; 3], column: &Column, classify: bool) -> Section {
         let transition = self.params.transition_m as f64;
-        if let Some(voxel) = classify.then(|| self.classify(y0, column)).flatten() {
+        if let Some(voxel) = classify.then(|| self.classify_static(y0, column)).flatten() {
             return Section::uniform(voxel);
         }
 
-        // Perturbation nodes for this section.
+        // 3D nodes for this section, each on height node (2i, 2k) of the
+        // column (both grids start at the first 8 m node line).
         let s = DENSITY_LATTICE_M;
+        let step = (DENSITY_LATTICE_M / HEIGHT_LATTICE_M) as usize;
         let n0 = [x0, y0, z0].map(|p| p.div_euclid(s));
         let n = [x0, y0, z0]
             .map(|p| ((p + SECTION_M - 1).div_euclid(s) - p.div_euclid(s) + 2) as usize);
         let mut nodes = vec![0.0; n[0] * n[1] * n[2]];
         let at = |i: usize, j: usize, k: usize| i + n[0] * (j + n[1] * k);
+        let mut range = Range::EMPTY;
         for k in 0..n[2] {
             for j in 0..n[1] {
                 for i in 0..n[0] {
-                    nodes[at(i, j, k)] = self.perturbation(
+                    let h = column.nodes[step * i + column.nx * step * k];
+                    let v = self.node_delta(
                         (n0[0] + i as i64) * s,
                         (n0[1] + j as i64) * s,
                         (n0[2] + k as i64) * s,
+                        h,
                     );
+                    nodes[at(i, j, k)] = v;
+                    range.add(v);
                 }
             }
+        }
+        if let Some(voxel) = classify
+            .then(|| self.classify(y0, column, range.min, range.max))
+            .flatten()
+        {
+            return Section::uniform(voxel);
         }
 
         let mut voxels = vec![Voxel::EMPTY; SECTION_VOLUME].into_boxed_slice();
@@ -694,9 +1198,13 @@ impl Generator {
                     let c: [f64; 8] = core::array::from_fn(|m| {
                         nodes[at(i + (m & 1), j + ((m >> 1) & 1), k + (m >> 2))]
                     });
-                    let f0 = column.heights[lx + EDGE * lz] - y;
-                    let f1 = f0 + trilerp(c, [tx, ty, tz]);
-                    voxels[lx + EDGE * (lz + EDGE * ly)] = voxel_from_field(f1, transition);
+                    let col = lx + EDGE * lz;
+                    let h = column.heights[col];
+                    let f0 = h - y;
+                    let f = f0 + trilerp(c, [tx, ty, tz]);
+                    voxels[lx + EDGE * (lz + EDGE * ly)] = voxel_from_field(f, transition, || {
+                        self.material(f, f0, column.strata.get(col).copied().unwrap_or(0.0), y)
+                    });
                 }
             }
         }

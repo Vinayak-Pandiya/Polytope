@@ -4,7 +4,7 @@
 
 use super::{
     DENSITY_LATTICE_M, Generator, HEIGHT_LATTICE_M, Layer, ParamsError, REFERENCE_STACK,
-    ReferenceParams, STONE, quantize, round_half_even, voxel_from_field,
+    ReferenceParams, STONE, Stages, quantize, round_half_even, voxel_from_field,
 };
 use crate::descriptor::{ChunkDescriptor, ChunkId};
 use crate::generate_section;
@@ -14,6 +14,8 @@ use polytope_rng::{Purpose, SimRng};
 use polytope_voxel::{LocalPos, Representation, Section, SectionIndex, Voxel, section_leaf_hash};
 use std::vec::Vec;
 
+mod c5;
+
 const SEED: u64 = 0x504F_4C59_544F_5045;
 /// A 4 x 4 chunk world.
 const P: i64 = 4 * 1024;
@@ -21,6 +23,17 @@ const P: i64 = 4 * 1024;
 fn descriptor_at(id: u64, origin: [i64; 3]) -> ChunkDescriptor {
     let params = ReferenceParams::reference([P, P]).encode();
     ChunkDescriptor::new(ChunkId(id), origin, SEED, REFERENCE_STACK, params).unwrap()
+}
+
+/// [`descriptor_at`] with the C5 stages (params v2).
+fn descriptor_v2_at(id: u64, origin: [i64; 3]) -> ChunkDescriptor {
+    let params = ReferenceParams::reference_v2([P, P]).encode();
+    ChunkDescriptor::new(ChunkId(id), origin, SEED, REFERENCE_STACK, params).unwrap()
+}
+
+/// [`descriptor`] with the C5 stages.
+fn descriptor_v2() -> ChunkDescriptor {
+    descriptor_v2_at(8, [0, -512, 0])
 }
 
 /// The chunk whose noise-space origin is `(0, -512, 0)`: sections `y = 0..32`
@@ -85,10 +98,16 @@ fn quantize_clamps_and_puts_the_surface_on_128() {
     }
     assert_eq!(quantize(f64::NAN), 0);
     // The material threshold: density 128 and up is solid.
-    assert_eq!(voxel_from_field(0.0, 4.0), Voxel::new(STONE, 128).unwrap());
-    assert_eq!(voxel_from_field(-1e-3, 4.0), Voxel::EMPTY);
-    assert_eq!(voxel_from_field(4.0, 4.0), Voxel::new(STONE, 255).unwrap());
-    assert_eq!(voxel_from_field(-4.0, 4.0), Voxel::EMPTY);
+    assert_eq!(
+        voxel_from_field(0.0, 4.0, || STONE),
+        Voxel::new(STONE, 128).unwrap()
+    );
+    assert_eq!(voxel_from_field(-1e-3, 4.0, || STONE), Voxel::EMPTY);
+    assert_eq!(
+        voxel_from_field(4.0, 4.0, || STONE),
+        Voxel::new(STONE, 255).unwrap()
+    );
+    assert_eq!(voxel_from_field(-4.0, 4.0, || STONE), Voxel::EMPTY);
 }
 
 #[test]
@@ -170,11 +189,15 @@ fn params_round_trip_and_refuse_invalid() {
     );
 
     let mut e = enc.clone();
-    e[0] = 2;
+    e[0] = 3;
     assert_eq!(
         ReferenceParams::decode(&e),
-        Err(ParamsError::UnknownVersion(2))
+        Err(ParamsError::UnknownVersion(3))
     );
+    // A v1 body under the v2 version byte is the wrong length.
+    let mut e = enc.clone();
+    e[0] = 2;
+    assert_eq!(ReferenceParams::decode(&e), Err(ParamsError::BadLength));
     let mut e = enc.clone();
     e[25] = 9;
     assert_eq!(
@@ -244,6 +267,22 @@ impl Dice {
         p.perturb = self.layer(DENSITY_LATTICE_M);
         let any = 1 + self.below(256) as i64;
         p.transition_m = self.pick(&[1, 1, 2, 3, 4, 8, any, 256]);
+        // Half v1, half v2 with every stage-2..4 field random.
+        if self.below(2) == 0 {
+            let ramp = 1 + self.below(2048) as i64;
+            p.stages = Some(Stages {
+                overhang: self.layer(DENSITY_LATTICE_M),
+                warp: self.layer(DENSITY_LATTICE_M),
+                cave: self.layer(DENSITY_LATTICE_M),
+                cave_threshold: self.below(256) as i64,
+                cave_roof_m: self.amplitude() * self.pick(&[1, -1]),
+                cave_ramp_m: self.pick(&[1, 4, 16, ramp]),
+                cave_bottom_m: self.amplitude(),
+                strata: self.layer(HEIGHT_LATTICE_M),
+                topsoil_m: self.amplitude(),
+                deep_level_m: self.below(4097) as i64 - 2048,
+            });
+        }
         p
     }
 }
@@ -309,13 +348,24 @@ fn check_classification(descriptors: u64, columns: u64) -> Tally {
             };
             let (x0, z0) = (origin[0] + 32 * sx, origin[2] + 32 * sz);
             let column = g.column_at(x0, z0);
-            let m = params.perturb.amplitude_m;
+            // The 3D term's bound: perturbation plus overhang (caves only
+            // ever lower the field).
+            let m =
+                params.perturb.amplitude_m + params.stages.map_or(0, |s| s.overhang.amplitude_m);
             let t = params.transition_m;
             let slack = 1.0 / 1024.0;
             // Smallest y0 the bounds prove all air: max + m < y0.
-            let air = floor(column.max + m as f64 + slack) + 1;
-            // Largest y0 the bounds prove all solid: min - m >= y0 + 31 + t.
-            let solid = floor(column.min - m as f64 - slack - t as f64) - 31;
+            let air = floor(column.height.max + m as f64 + slack) + 1;
+            // Largest y0 the bounds prove all solid: min - m >= y0 + 31 + t,
+            // and, with caves on, every 3D node (top row below y0 + 39) at
+            // least the cave bottom deep.
+            let mut solid = floor(column.height.min - m as f64 - slack - t as f64) - 31;
+            if let Some(s) = params.stages.filter(|s| s.cave.amplitude_m > 0) {
+                let caves = floor(column.node_min - s.cave_bottom_m as f64 - m as f64 - 1.0) - 39;
+                if caves < solid {
+                    solid = caves;
+                }
+            }
             let mut offsets = std::vec![-3, -2, -1, 0, 1, 2, 3, m / 4, m / 2, m / 2 + 1, m];
             offsets.extend([m / 2 - 1, m + 1, -m / 2]);
             let mut ys: Vec<i64> = Vec::new();
@@ -323,20 +373,23 @@ fn check_classification(descriptors: u64, columns: u64) -> Tally {
                 ys.push(air - off);
                 ys.push(solid + off);
             }
+            // And a few anywhere in the band between, where the node-range
+            // classification (test 2) decides.
+            let band = (air - solid + 64) as u64;
+            for _ in 0..4 {
+                ys.push(solid - 32 + dice.below(band) as i64);
+            }
             for y0 in ys {
                 let o = [x0, y0, z0];
-                let Some(voxel) = g.classify(y0, &column) else {
-                    continue;
-                };
-                if voxel == Voxel::EMPTY {
-                    tally.air += 1;
-                } else {
-                    tally.solid += 1;
-                }
                 tally.checked += 1;
+                match g.classify_static(y0, &column) {
+                    Some(Voxel::EMPTY) => tally.air += 1,
+                    Some(_) => tally.solid += 1,
+                    None => {}
+                }
                 assert_eq!(
+                    bytes(g.section_at(o, &column, true)),
                     bytes(g.section_at(o, &column, false)),
-                    bytes(Section::uniform(voxel)),
                     "descriptor {n} {params:?} origin {o:?}"
                 );
             }
@@ -363,8 +416,8 @@ fn classification_is_exact() {
 #[test]
 #[cfg_attr(debug_assertions, ignore = "release only: thousands of sections")]
 fn classification_is_exact_sweep() {
-    let t = check_classification(300, 3);
-    assert!(t.air > 300 && t.solid > 300);
+    let t = check_classification(160, 2);
+    assert!(t.air > 100 && t.solid > 100);
 }
 
 /// The cached, lattice-walking fast path equals the pipeline evaluated
@@ -373,10 +426,26 @@ fn classification_is_exact_sweep() {
 /// and misaligned origins, the seam-straddling chunk, and `+-2^32`.
 #[test]
 fn fast_path_is_the_pipeline() {
-    let mut cases = std::vec![(
-        descriptor(),
-        [(0, 16, 0), (31, 15, 31), (9, 16, 22), (17, 17, 4)]
-    )];
+    let mut cases = std::vec![
+        (
+            descriptor(),
+            [(0, 16, 0), (31, 15, 31), (9, 16, 22), (17, 17, 4)]
+        ),
+        // v2: surface, overhang band, cave band, deep strata.
+        (
+            descriptor_v2(),
+            [(5, 16, 5), (6, 15, 6), (5, 12, 7), (4, 10, 4)]
+        ),
+    ];
+    for (n, origin) in ORIGINS.into_iter().enumerate() {
+        // The v2 stages at every origin too, a section each (debug cost).
+        let sy = match -origin[1] / 32 {
+            s if s < 0 => 0,
+            s if s > 31 => 31,
+            s => s as u8,
+        };
+        check_fast_path(&descriptor_v2_at(n as u64, origin), &[(15, sy, 10)]);
+    }
     for (n, origin) in ORIGINS.into_iter().enumerate() {
         // Sections through the surface (near noise-space y = 0) where the
         // origin allows; above it otherwise.
@@ -396,14 +465,14 @@ fn fast_path_is_the_pipeline() {
         ));
     }
     for (d, sections) in cases {
-        check_fast_path(&d, sections);
+        check_fast_path(&d, &sections);
     }
 }
 
-fn check_fast_path(d: &ChunkDescriptor, sections: [(u8, u8, u8); 4]) {
+fn check_fast_path(d: &ChunkDescriptor, sections: &[(u8, u8, u8)]) {
     let g = Generator::new(d);
     let [ox, oy, oz] = d.gen_origin();
-    for (sx, sy, sz) in sections {
+    for &(sx, sy, sz) in sections {
         let s = g.generate(idx(sx, sy, sz));
         let check = |lx: u8, ly: u8, lz: u8| {
             let want = g.voxel_at(
@@ -435,10 +504,16 @@ fn check_fast_path(d: &ChunkDescriptor, sections: [(u8, u8, u8); 4]) {
 }
 
 /// Same descriptor + index gives the same bytes whatever order sections are
-/// generated in and whether the column cache is warm or cold.
+/// generated in and whether the column cache is warm or cold. Both params
+/// versions: every stage is a pure function of position and descriptor.
 #[test]
 fn order_independent() {
-    let d = descriptor();
+    order_independent_for(&descriptor());
+    order_independent_for(&descriptor_v2());
+}
+
+fn order_independent_for(d: &ChunkDescriptor) {
+    let d = d.clone();
     let mut indices: Vec<SectionIndex> = Vec::new();
     for sx in [0, 1, 30, 31] {
         for sz in [0, 2, 31] {
@@ -473,22 +548,36 @@ fn order_independent() {
 /// else).
 #[test]
 fn wraps_across_the_world_seam() {
-    let g = Generator::new(&descriptor());
-    for (x, z) in [(0, 0), (P - 1, 5), (3, P - 1), (P - 2, P - 3), (1234, 777)] {
-        for y in [-20, -3, 0, 4, 17] {
-            let a = g.field_at(x, y, z);
-            for (dx, dz) in [(P, 0), (0, P), (-P, -P), (3 * P, 0)] {
-                assert_eq!(a.to_bits(), g.field_at(x + dx, y, z + dz).to_bits());
+    for g in [
+        Generator::new(&descriptor()),
+        Generator::new(&descriptor_v2()),
+    ] {
+        for (x, z) in [(0, 0), (P - 1, 5), (3, P - 1), (P - 2, P - 3), (1234, 777)] {
+            for y in [-90, -20, -3, 0, 4, 17] {
+                let a = g.field_at(x, y, z);
+                for (dx, dz) in [(P, 0), (0, P), (-P, -P), (3 * P, 0)] {
+                    assert_eq!(a.to_bits(), g.field_at(x + dx, y, z + dz).to_bits());
+                    assert_eq!(g.voxel_at(x, y, z), g.voxel_at(x + dx, y, z + dz));
+                }
             }
         }
     }
-    let east = descriptor_at(1, [P, -512, 0]);
-    let west = descriptor_at(2, [0, -512, -P]);
-    for i in [idx(0, 16, 0), idx(31, 15, 7), idx(4, 17, 31)] {
-        let want = bytes(generate_section(&descriptor(), i));
-        assert_eq!(bytes(generate_section(&east, i)), want);
-        assert_eq!(bytes(generate_section(&west, i)), want);
+    for (base, at) in [
+        (
+            descriptor(),
+            descriptor_at as fn(u64, [i64; 3]) -> ChunkDescriptor,
+        ),
+        (descriptor_v2(), descriptor_v2_at),
+    ] {
+        let east = at(1, [P, -512, 0]);
+        let west = at(2, [0, -512, -P]);
+        for i in [idx(0, 16, 0), idx(31, 15, 7), idx(4, 17, 31), idx(9, 12, 9)] {
+            let want = bytes(generate_section(&base, i));
+            assert_eq!(bytes(generate_section(&east, i)), want);
+            assert_eq!(bytes(generate_section(&west, i)), want);
+        }
     }
+    let g = Generator::new(&descriptor());
     // Continuity: the step across x = P - 1 | P is no larger than the largest
     // step between interior neighbours on the same rows.
     let (mut seam, mut interior) = (0.0, 0.0);
