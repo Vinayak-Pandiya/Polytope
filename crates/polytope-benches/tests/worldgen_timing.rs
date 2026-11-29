@@ -5,8 +5,9 @@
 //!
 //! Every surface section is timed with a **cold** generator (column cache
 //! empty), so its column is part of the cost; uniform sections are timed with
-//! a warm one, the common case once a column has been touched. Both the C4
-//! (v1) and the C5 (v2: overhangs, caves, strata) reference params.
+//! a warm one, the common case once a column has been touched. The C4
+//! (v1), the C5 (v2: overhangs, caves, strata) and the C6 (v3: deposits)
+//! reference params.
 
 use polytope_voxel::{Representation, SectionIndex};
 use polytope_worldgen::density::REFERENCE_STACK;
@@ -82,6 +83,10 @@ fn surface_section_under_budget() {
             "v2",
             &descriptor(ReferenceParams::reference_v2([4096, 4096])),
         ),
+        time_sections(
+            "v3",
+            &descriptor(ReferenceParams::reference_v3([4096, 4096])),
+        ),
     ];
     // Generous: the budget is 2 ms on the reference machine; a shared CI
     // runner gets 2.5x before this fails. The printed median is the number to
@@ -100,6 +105,7 @@ fn full_chunk_time() {
     for (name, params) in [
         ("v1", ReferenceParams::reference([4096, 4096])),
         ("v2", ReferenceParams::reference_v2([4096, 4096])),
+        ("v3", ReferenceParams::reference_v3([4096, 4096])),
     ] {
         let g = Generator::new(&descriptor(params));
         let start = Instant::now();

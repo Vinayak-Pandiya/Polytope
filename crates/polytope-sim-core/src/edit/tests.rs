@@ -123,6 +123,8 @@ fn hex(hash: &Hash) -> String {
 
 use crate::Hash;
 
+mod deposits;
+
 // --- coordinates ----------------------------------------------------------------
 
 #[test]

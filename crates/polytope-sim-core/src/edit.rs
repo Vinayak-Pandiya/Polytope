@@ -430,14 +430,18 @@ pub fn apply_command<C: Actor>(
         }
         InputCommand::Mine { at, .. } => {
             let (section, local) = target(from, at)?;
-            // SPEC silent on mining air: rejected, so a deposit hook can rely
-            // on there having been something to mine.
-            if terrain.voxel(section, local).material() == MaterialId::EMPTY {
+            // SPEC silent on mining air: rejected, so the deposit hook can
+            // rely on there having been something to mine.
+            let material = terrain.voxel(section, local).material();
+            if material == MaterialId::EMPTY {
                 return Err(RejectReason::NothingToMine);
             }
-            // C6 hook: resolve deposit membership of `at` from the descriptor
-            // and decrement its counter (`Terrain::set_deposit`) here, after
-            // validation and before the write.
+            // SPEC 8.1: the sim resolves material, density and deposit. The
+            // voxel is a deposit's iff worldgen puts that deposit here and
+            // the voxel is still its ore; then its counter decrements,
+            // stopping at 0 (an exhausted deposit's ore still mines, as
+            // rock: the voxel clears, no counter moves).
+            terrain.mine_deposit(section, local, material);
             terrain.section_mut(section).set(local, Voxel::EMPTY);
         }
         InputCommand::Place { at, material, .. } => {

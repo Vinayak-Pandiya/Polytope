@@ -62,13 +62,13 @@ pub use edit::{
 };
 pub use entity::EntityId;
 pub use hash::{
-    CHUNK_INDEX, CanonicalHash, FieldSink, Hash, InclusionProof, SectionProof, chunk_node,
-    chunk_root, deposit_branch_root, deposit_leaf_hash, leaf_hash, world_root,
+    CHUNK_INDEX, CanonicalHash, DepositProof, FieldSink, Hash, InclusionProof, SectionProof,
+    chunk_node, chunk_root, deposit_branch_root, deposit_leaf_hash, leaf_hash, world_root,
 };
 pub use polytope_hash_derive::CanonicalHash;
 // The voxel vocabulary an `InputCommand` is written in.
 pub use polytope_voxel::{MaterialId, Voxel};
-pub use terrain::{DepositId, EmptySections, SectionSource, Terrain};
+pub use terrain::{Deposit, DepositId, EmptySections, SectionSource, Terrain};
 // Re-exported rather than making consumers depend on `polytope-rng` directly.
 // `SPEC.md` section 2 gives `polytope-testsim` exactly two edges, `-fixed` and
 // `-sim-core`, and `polytope-netsim` exactly one, `-sim-core`, so a system that

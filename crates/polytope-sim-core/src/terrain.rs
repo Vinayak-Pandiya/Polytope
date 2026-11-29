@@ -13,6 +13,18 @@
 //! stand-in for tests) and `polytope-worldtool`'s `WorldgenSections` (C4: the
 //! real worldgen, behind this seam so no layering edge had to change).
 //!
+//! # Deposits (C6, `SPEC.md` 7.6)
+//!
+//! The same seam answers deposit membership ([`SectionSource::deposit`]):
+//! computed from the descriptor, never stored. The only deposit state in the
+//! sim is the counter map `DepositId -> remaining`, one `u32` per deposit
+//! ever mined, created on its first mine with worldgen's initial amount
+//! ([`Terrain::mine_deposit`]). A voxel counts for a deposit iff worldgen
+//! puts that deposit at its position *and* its current material is the
+//! deposit's ore: ore mined out and replaced by stone does not count; ore
+//! placed back inside a deposit does (there is no per-voxel provenance to
+//! tell it apart, by design), and the counter's floor at 0 bounds that.
+//!
 //! # Why the caches sit behind `Cell`/`RefCell`
 //!
 //! [`World::state_root`](crate::World::state_root) takes `&self` (M0 API, used
@@ -28,7 +40,7 @@ use core::cell::{Cell, RefCell};
 use core::fmt;
 
 use polytope_voxel::{
-    HashCounts, LocalPos, Section, SectionIndex, Voxel, VoxelBranch, section_leaf_hash,
+    HashCounts, LocalPos, MaterialId, Section, SectionIndex, Voxel, VoxelBranch, section_leaf_hash,
 };
 
 use crate::hash::{Hash, deposit_branch_root};
@@ -45,6 +57,25 @@ pub trait SectionSource: fmt::Debug + Send {
     fn default_leaf(&self, index: SectionIndex) -> Hash {
         section_leaf_hash(self.generate(index).canonical())
     }
+
+    /// The deposit worldgen puts at voxel `local` of section `index`, if any
+    /// (`SPEC.md` 7.6: membership computed from the descriptor, never
+    /// stored). Geometric: it does not look at the voxel's current content.
+    /// Must be pure, like `generate`. The default is no deposits anywhere.
+    fn deposit(&self, _index: SectionIndex, _local: LocalPos) -> Option<Deposit> {
+        None
+    }
+}
+
+/// A deposit as worldgen defines it, handed to the sim through
+/// [`SectionSource::deposit`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Deposit {
+    pub id: DepositId,
+    /// The one ore material its voxels are generated as.
+    pub ore: MaterialId,
+    /// Initial remaining capacity, for its counter's lazy creation.
+    pub amount: u32,
 }
 
 /// The stand-in source until worldgen: every section uniform empty.
@@ -77,8 +108,9 @@ impl SectionSource for EmptySections {
     }
 }
 
-/// A deposit's identity, `hash(chunk_id, deposit_ordinal)` (`SPEC.md` 7.6).
-/// Derivation is C6's; B4 only needs it ordered and hashable.
+/// A deposit's identity, `hash(chunk_id, deposit_ordinal)` (`SPEC.md` 7.6),
+/// derived by worldgen (`polytope_worldgen::deposit_id`); the sim only needs
+/// it ordered and hashable.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct DepositId(pub Hash);
 
@@ -139,6 +171,38 @@ impl Terrain {
     /// Remaining capacity of `id`, or `None` if it has never been mined.
     pub fn deposit(&self, id: DepositId) -> Option<u32> {
         self.deposits.get(&id).copied()
+    }
+
+    /// How many deposit counters exist: the deposits ever mined. The sim's
+    /// whole deposit state; there is no per-voxel deposit field.
+    pub fn deposit_count(&self) -> usize {
+        self.deposits.len()
+    }
+
+    /// The `Mine` hook (C6): voxel `local` of section `index`, currently of
+    /// `material`, is about to be mined. If worldgen puts a deposit there and
+    /// the voxel is still that deposit's ore, its counter is created on first
+    /// mine with the deposit's initial amount and decremented, stopping at 0.
+    /// Anything else (not in a deposit, or no longer its ore) touches no
+    /// counter. Returns the deposit decremented, if any.
+    pub fn mine_deposit(
+        &mut self,
+        index: SectionIndex,
+        local: LocalPos,
+        material: MaterialId,
+    ) -> Option<DepositId> {
+        let deposit = self.source.deposit(index, local)?;
+        if deposit.ore != material {
+            return None;
+        }
+        let remaining = self.deposit(deposit.id).unwrap_or(deposit.amount);
+        self.set_deposit(deposit.id, remaining.saturating_sub(1));
+        Some(deposit.id)
+    }
+
+    /// Every counter, ascending id: what the deposit branch hashes.
+    pub(crate) fn deposits(&self) -> &BTreeMap<DepositId, u32> {
+        &self.deposits
     }
 
     /// Sets `id`'s remaining capacity, creating its counter if needed.

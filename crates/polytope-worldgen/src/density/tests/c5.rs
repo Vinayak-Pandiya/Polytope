@@ -95,6 +95,8 @@ struct Survey {
     solid: usize,
     /// DIRT, STONE, DEEP_STONE.
     strata: [usize; 3],
+    /// Dirt voxels with deep stone somewhere above them in their column.
+    dirt_under_deep: usize,
 }
 
 /// Depth below the top within which a solid-air-solid column counts as an
@@ -144,15 +146,22 @@ fn survey(full: &Region, plain: &Region) -> Survey {
                 }
             }
             let mut solid_above = 0;
+            let mut deep_above = false;
             for y in (0..h).rev() {
                 let v = full.get(x, y, z);
                 if v != Voxel::EMPTY {
                     solid_above += 1;
                     s.solid += 1;
                     match v.material() {
-                        DIRT => s.strata[0] += 1,
+                        DIRT => {
+                            s.strata[0] += 1;
+                            s.dirt_under_deep += usize::from(deep_above);
+                        }
                         STONE => s.strata[1] += 1,
-                        DEEP_STONE => s.strata[2] += 1,
+                        DEEP_STONE => {
+                            s.strata[2] += 1;
+                            deep_above = true;
+                        }
                         m => panic!("unexpected material {m:?}"),
                     }
                 } else if plain.solid(x, y, z) {
@@ -242,6 +251,7 @@ fn test_region_has_hills_caves_overhangs_and_strata() {
     assert!(s.overhang_columns >= s.columns / 100, "overhangs");
     assert!(s.enclosed_cave_voxels >= 5000, "caves");
     assert_eq!(s.cave_above_surface, 0, "a cave above the surface");
+    assert_eq!(s.dirt_under_deep, 0, "dirt under deep stone");
     assert!(
         s.mouth_columns * 20 < s.columns,
         "caves breach the surface too often"
@@ -253,6 +263,106 @@ fn test_region_has_hills_caves_overhangs_and_strata() {
             100.0 * frac(*n)
         );
     }
+}
+
+/// The surface's slope distribution over the test region, from the highest
+/// solid voxel of each column: slope from central differences, `g^2 = (dx^2 +
+/// dz^2) / 4` with `dx = top(x + 1) - top(x - 1)`; steeper than 45 degrees is
+/// `g^2 > 1`, than 60 degrees `g^2 > 3` (integers: `dx^2 + dz^2 > 4`, `> 12`).
+/// Also the largest step between adjacent columns. Each column's top is the
+/// walkable surface there, overhang lips included.
+struct Slopes {
+    columns: usize,
+    over_45: usize,
+    over_60: usize,
+    max_step: i64,
+    /// Columns by `g^2` band: `<= 1/4`, `<= 1`, `<= 3`, `> 3` (up to about
+    /// 27, 45, 60 degrees and steeper).
+    bands: [usize; 4],
+}
+
+fn slopes(r: &Region) -> Slopes {
+    let [w, _, d] = r.dims;
+    let top = |x: usize, z: usize| r.top(x, z).map_or(0, |t| t as i64);
+    let mut s = Slopes {
+        columns: 0,
+        over_45: 0,
+        over_60: 0,
+        max_step: 0,
+        bands: [0; 4],
+    };
+    for z in 0..d {
+        for x in 0..w {
+            for (nx, nz) in [(x + 1, z), (x, z + 1)] {
+                if nx < w && nz < d {
+                    let step = top(nx, nz) - top(x, z);
+                    let step = if step < 0 { -step } else { step };
+                    if step > s.max_step {
+                        s.max_step = step;
+                    }
+                }
+            }
+            if x == 0 || z == 0 || x + 1 == w || z + 1 == d {
+                continue;
+            }
+            let dx = top(x + 1, z) - top(x - 1, z);
+            let dz = top(x, z + 1) - top(x, z - 1);
+            let g4 = dx * dx + dz * dz; // 4 g^2
+            s.columns += 1;
+            s.over_45 += usize::from(g4 > 4);
+            s.over_60 += usize::from(g4 > 12);
+            s.bands[match g4 {
+                0..=1 => 0,
+                2..=4 => 1,
+                5..=12 => 2,
+                _ => 3,
+            }] += 1;
+        }
+    }
+    s
+}
+
+/// PLAN C5 "a walkable ... test world": at most 10% of the surface steeper
+/// than 45 degrees and at most 2% steeper than 60, over the C5 test region,
+/// with the distribution printed (`--nocapture`). Release only.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "release only: 160 sections")]
+fn test_region_is_walkable() {
+    let report = |name: &str, s: &Slopes| {
+        let pct = |n: usize| 100.0 * n as f64 / s.columns as f64;
+        std::println!(
+            "{name}: {} columns: <=27 deg {:.1}%, 27-45 {:.1}%, 45-60 {:.1}%, >60 {:.2}%",
+            s.columns,
+            pct(s.bands[0]),
+            pct(s.bands[1]),
+            pct(s.bands[2]),
+            pct(s.bands[3]),
+        );
+        std::println!(
+            "{name}: steeper than 45 {:.2}%, than 60 {:.2}%; max adjacent-column step {} m",
+            pct(s.over_45),
+            pct(s.over_60),
+            s.max_step
+        );
+    };
+    // The C4 hills for comparison: the same region under params v1.
+    report(
+        "v1",
+        &slopes(&Region::new(&super::descriptor_at(8, [0, -512, 0]))),
+    );
+    let s = slopes(&Region::new(&descriptor_v2()));
+    report("v2", &s);
+    let pct = |n: usize| 100.0 * n as f64 / s.columns as f64;
+    assert!(
+        s.over_45 * 10 <= s.columns,
+        "too steep: {:.1}% > 45 deg",
+        pct(s.over_45)
+    );
+    assert!(
+        s.over_60 * 50 <= s.columns,
+        "too steep: {:.1}% > 60 deg",
+        pct(s.over_60)
+    );
 }
 
 /// Caves stay under the surface: no cave voxel above the cave-free surface
@@ -533,28 +643,28 @@ const GOLDEN_V2: [(u8, u8, u8, &str); 5] = [
         5,
         12,
         7,
-        "2bca4da61e180f28f34db650b323d5213dffc38a58eb416b2f1cdcb2d591d217",
+        "9e73b5659458140606c18e5933d5cbd32bfcbee26e11042f14034e68b6b5786f",
     ),
-    // Overhang, no cave.
+    // Overhang (a cave mouth too, since the C5 follow-up retune).
     (
-        4,
-        15,
         5,
-        "29ab7914a5747cbb4e554e05d1355eaae421915a4056db03b588c615b6d0e8f0",
+        15,
+        6,
+        "c66fe0c7e54b16bbb935232c04a467898bd494b4174a2c60f7d9ad27417cc91a",
     ),
     // Dirt over stone.
     (
         7,
         15,
         7,
-        "6c520f5e888b41f902191fa223d46b81363c34785076fd525d189c6271a31941",
+        "e7c30210a6ae23969872fae595ec9b915b451eaf6afb7032308ca3f711d24ed6",
     ),
     // All three strata.
     (
-        6,
+        5,
         14,
         4,
-        "3a155fcc1878f7a4ef01da659da1ab02c8cd86e2a720d285caff5bd1311a8f9a",
+        "1807d92da2630275a0ec4d43e723bf61ef29ecd7320d6b6a857f001254113628",
     ),
     // Deep stone, uniform.
     (
@@ -582,10 +692,7 @@ fn golden_sections_v2() {
         .collect();
     std::println!("{k:?}");
     assert!(k[0].1, "cave section has a cave");
-    assert!(
-        k[1].2 && !k[1].1,
-        "overhang section has an overhang and no cave"
-    );
+    assert!(k[1].2, "overhang section has an overhang");
     assert!(k[2].0.contains(&DIRT), "dirt");
     assert_eq!(k[3].0, [STONE, DIRT, DEEP_STONE], "all three strata");
     assert_eq!(k[4].0, [DEEP_STONE], "deep stone");

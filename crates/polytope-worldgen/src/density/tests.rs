@@ -3,7 +3,7 @@
 //! section hashes. Under the same strict-`f64` policy as the code.
 
 use super::{
-    DENSITY_LATTICE_M, Generator, HEIGHT_LATTICE_M, Layer, ParamsError, REFERENCE_STACK,
+    DENSITY_LATTICE_M, Deposits, Generator, HEIGHT_LATTICE_M, Layer, ParamsError, REFERENCE_STACK,
     ReferenceParams, STONE, Stages, quantize, round_half_even, voxel_from_field,
 };
 use crate::descriptor::{ChunkDescriptor, ChunkId};
@@ -15,6 +15,7 @@ use polytope_voxel::{LocalPos, Representation, Section, SectionIndex, Voxel, sec
 use std::vec::Vec;
 
 mod c5;
+mod c6;
 
 const SEED: u64 = 0x504F_4C59_544F_5045;
 /// A 4 x 4 chunk world.
@@ -34,6 +35,17 @@ fn descriptor_v2_at(id: u64, origin: [i64; 3]) -> ChunkDescriptor {
 /// [`descriptor`] with the C5 stages.
 fn descriptor_v2() -> ChunkDescriptor {
     descriptor_v2_at(8, [0, -512, 0])
+}
+
+/// [`descriptor_at`] with the C6 deposits (params v3).
+fn descriptor_v3_at(id: u64, origin: [i64; 3]) -> ChunkDescriptor {
+    let params = ReferenceParams::reference_v3([P, P]).encode();
+    ChunkDescriptor::new(ChunkId(id), origin, SEED, REFERENCE_STACK, params).unwrap()
+}
+
+/// [`descriptor_v2`] with deposits.
+fn descriptor_v3() -> ChunkDescriptor {
+    descriptor_v3_at(8, [0, -512, 0])
 }
 
 /// The chunk whose noise-space origin is `(0, -512, 0)`: sections `y = 0..32`
@@ -189,10 +201,10 @@ fn params_round_trip_and_refuse_invalid() {
     );
 
     let mut e = enc.clone();
-    e[0] = 3;
+    e[0] = 4;
     assert_eq!(
         ReferenceParams::decode(&e),
-        Err(ParamsError::UnknownVersion(3))
+        Err(ParamsError::UnknownVersion(4))
     );
     // A v1 body under the v2 version byte is the wrong length.
     let mut e = enc.clone();
@@ -281,7 +293,24 @@ impl Dice {
                 strata: self.layer(HEIGHT_LATTICE_M),
                 topsoil_m: self.amplitude(),
                 deep_level_m: self.below(4097) as i64 - 2048,
+                deposits: None,
             });
+            // Half of those v3: deposits, often in every cell.
+            if self.below(2) == 0 {
+                let mut noise = self.layer(DENSITY_LATTICE_M);
+                noise.amplitude_m = self.pick(&[0, 1, 3, 6, 15]);
+                let lo = 1 + self.below(15) as i64;
+                let hi = lo + self.below((16 - lo) as u64) as i64;
+                let any = self.below(257) as i64;
+                if let Some(s) = p.stages.as_mut() {
+                    s.deposits = Some(Deposits {
+                        noise,
+                        chance: self.pick(&[256, 256, 128, any]),
+                        radius_min_m: lo,
+                        radius_max_m: hi,
+                    });
+                }
+            }
         }
         p
     }
@@ -369,9 +398,21 @@ fn check_classification(descriptors: u64, columns: u64) -> Tally {
             let mut offsets = std::vec![-3, -2, -1, 0, 1, 2, 3, m / 4, m / 2, m / 2 + 1, m];
             offsets.extend([m / 2 - 1, m + 1, -m / 2]);
             let mut ys: Vec<i64> = Vec::new();
+            // Stage 4's no-dirt edge: largest y0 whose pre-cave field bound
+            // (h_min - m - slack - y_max) is at least topsoil + s_max, and the
+            // deep boundary's edges (y_max < db_min, y_min >= db_max).
+            let mut edges = std::vec![air, solid];
+            if let Some(s) = params.stages {
+                let top = s.topsoil_m as f64 + column.s.max;
+                edges.push(floor(column.height.min - m as f64 - slack - top) - 31);
+                edges.push(floor(column.db.min) - 32);
+                edges.push(floor(column.db.max) + 1);
+            }
             for off in offsets {
                 ys.push(air - off);
-                ys.push(solid + off);
+                for &e in &edges[1..] {
+                    ys.push(e + off);
+                }
             }
             // And a few anywhere in the band between, where the node-range
             // classification (test 2) decides.
@@ -418,6 +459,58 @@ fn classification_is_exact() {
 fn classification_is_exact_sweep() {
     let t = check_classification(160, 2);
     assert!(t.air > 100 && t.solid > 100);
+}
+
+/// The static cave test's top node row is the section's highest: one row
+/// above its last voxel row (`caves_absent`'s `+ 1`). Full-weight caves
+/// (threshold 0, ramp 1, amplitude 2048) and no 3D surface term, so the
+/// least height node's pre-cave depth is exact, and sections from two metres
+/// past the test's own cave edge to a whole node row (8 m) before it: a
+/// test one row short claims caves absent for the sections whose top node
+/// row is in a cave, and settles them solid. C5 follow-up: the sweep above
+/// left that mutation alive.
+#[test]
+fn cave_reach_includes_the_top_node_row() {
+    let mut dice = Dice(0xCAFE);
+    let mut caved = 0;
+    for n in 0..6u64 {
+        let mut p = ReferenceParams::reference_v2([P, P]);
+        p.perturb.amplitude_m = 0;
+        let Some(s) = p.stages.as_mut() else {
+            unreachable!()
+        };
+        s.overhang.amplitude_m = 0;
+        s.cave.amplitude_m = 2048;
+        s.cave_threshold = 0;
+        s.cave_ramp_m = 1;
+        s.cave_roof_m = 0;
+        s.cave_bottom_m = 24 + dice.below(577) as i64;
+        let bottom = s.cave_bottom_m;
+        let origin = ORIGINS[n.rem_euclid(ORIGINS.len() as u64) as usize];
+        let d = ChunkDescriptor::new(ChunkId(n), origin, dice.next(), REFERENCE_STACK, p.encode())
+            .unwrap();
+        let g = Generator::new(&d);
+        for _ in 0..4 {
+            let (x0, z0) = (
+                origin[0] + 32 * dice.below(32) as i64,
+                origin[2] + 32 * dice.below(32) as i64,
+            );
+            let column = g.column_at(x0, z0);
+            // Largest y0 whose every 3D node (top row below y0 + 39) is at
+            // least the cave bottom deep, from the test's own statement.
+            let edge = floor(column.node_min - bottom as f64 - 1.0) - 39;
+            for y0 in edge - 2..=edge + 9 {
+                let o = [x0, y0, z0];
+                let fast = bytes(g.section_at(o, &column, true));
+                let slow = bytes(g.section_at(o, &column, false));
+                assert_eq!(fast, slow, "descriptor {n} origin {o:?} edge {edge}");
+                caved += usize::from(y0 > edge && slow.len() > 8);
+            }
+        }
+    }
+    // The band past the edge really holds caves (non-uniform sections).
+    std::println!("non-uniform sections past the edge: {caved}");
+    assert!(caved > 10);
 }
 
 /// The cached, lattice-walking fast path equals the pipeline evaluated
@@ -510,6 +603,7 @@ fn check_fast_path(d: &ChunkDescriptor, sections: &[(u8, u8, u8)]) {
 fn order_independent() {
     order_independent_for(&descriptor());
     order_independent_for(&descriptor_v2());
+    order_independent_for(&descriptor_v3());
 }
 
 fn order_independent_for(d: &ChunkDescriptor) {
@@ -551,6 +645,7 @@ fn wraps_across_the_world_seam() {
     for g in [
         Generator::new(&descriptor()),
         Generator::new(&descriptor_v2()),
+        Generator::new(&descriptor_v3()),
     ] {
         for (x, z) in [(0, 0), (P - 1, 5), (3, P - 1), (P - 2, P - 3), (1234, 777)] {
             for y in [-90, -20, -3, 0, 4, 17] {
@@ -568,6 +663,7 @@ fn wraps_across_the_world_seam() {
             descriptor_at as fn(u64, [i64; 3]) -> ChunkDescriptor,
         ),
         (descriptor_v2(), descriptor_v2_at),
+        (descriptor_v3(), descriptor_v3_at),
     ] {
         let east = at(1, [P, -512, 0]);
         let west = at(2, [0, -512, -P]);

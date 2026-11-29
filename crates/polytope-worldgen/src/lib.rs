@@ -1,4 +1,5 @@
-//! Noise, the density pipeline, chunk descriptors and deposits -- `SPEC.md`
+//! Noise, the density pipeline, chunk descriptors and deposits (stage 5,
+//! `density::deposit`) -- `SPEC.md`
 //! section 7.
 //!
 //! # Where floats are legal
@@ -38,7 +39,7 @@ pub mod density;
 pub mod descriptor;
 pub mod noise;
 
-pub use density::{Generator, ReferenceParams, Stages};
+pub use density::{Deposit, Deposits, Generator, ReferenceParams, Stages, deposit_id};
 pub use descriptor::{BlendProfile, ChunkDescriptor, ChunkId, DescriptorError, StackId};
 
 use polytope_voxel::{Section, SectionIndex};

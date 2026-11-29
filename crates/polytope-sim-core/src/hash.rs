@@ -58,6 +58,10 @@
 //! up, empty = `0x04`) over deposit leaves, with the count bound in the `0x13`
 //! node for the same reason the leaf count is bound in `0x02`. M1 `SPEC.md` 6.4
 //! fixes the leaf and is silent on the tree; this is that decision.
+//!
+//! Inclusion proofs exist for all three: [`InclusionProof`] (entity),
+//! [`SectionProof`] (voxel), [`DepositProof`] (deposit counter, C6), all
+//! built from the same subtree path helpers.
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -465,6 +469,99 @@ impl SectionProof {
             &self.chunk_siblings,
         )?;
         Some(world_node(self.tick, self.entity_count, &inner))
+    }
+}
+
+/// Everything needed to show one deposit counter is in a chunk root and a
+/// world root (M1 `VERIFICATION.md` 1.2 "Deposit inclusion").
+///
+/// Path, bottom-up: deposit leaf `H(0x12 || id || remaining)` -> deposit
+/// subtree through `siblings` (the M0 carry-up construction, leaves in
+/// ascending id, `leaf_index` of `leaf_count`) -> deposit branch
+/// `H(0x13 || leaf_count || subtree)` -> chunk node `0x14` with
+/// `entity_branch` and `voxel_branch` -> world level exactly as
+/// [`SectionProof`].
+///
+/// Only counters have leaves. A deposit never mined has none and no proof:
+/// its remaining amount is its initial amount, which anyone holding the
+/// descriptor derives from worldgen (`SPEC.md` 7.6). Proving such absence
+/// against the root (adjacent leaves in id order) is left to M8.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DepositProof {
+    pub tick: u64,
+    pub entity_count: u32,
+    pub chunk_index: u32,
+    pub deposit: DepositId,
+    pub leaf_index: u32,
+    pub leaf_count: u32,
+    /// Deposit-subtree siblings, bottom-up.
+    pub siblings: Vec<Hash>,
+    pub entity_branch: Hash,
+    pub voxel_branch: Hash,
+    pub chunk_position: u32,
+    pub chunk_count: u32,
+    pub chunk_siblings: Vec<Hash>,
+}
+
+impl DepositProof {
+    /// The chunk root this proof implies for the counter at `remaining`, or
+    /// `None` if the deposit path is malformed.
+    pub fn chunk_root(&self, remaining: u32) -> Option<Hash> {
+        let leaf = deposit_leaf_hash(self.deposit, remaining);
+        let inner = subtree_root_from_path(leaf, self.leaf_index, self.leaf_count, &self.siblings)?;
+        let mut sink = FieldSink::tagged(TAG_DEPOSIT_BRANCH);
+        sink.u32(self.leaf_count);
+        sink.hash(&inner);
+        let deposit_branch = sink.finish();
+        Some(chunk_node(
+            self.chunk_index,
+            &self.entity_branch,
+            &self.voxel_branch,
+            &deposit_branch,
+        ))
+    }
+
+    /// The world root this proof implies for the counter at `remaining`, or
+    /// `None` if any path is malformed. Equality with the root is the proof.
+    pub fn world_root(&self, remaining: u32) -> Option<Hash> {
+        let chunk = self.chunk_root(remaining)?;
+        let inner = subtree_root_from_path(
+            chunk,
+            self.chunk_position,
+            self.chunk_count,
+            &self.chunk_siblings,
+        )?;
+        Some(world_node(self.tick, self.entity_count, &inner))
+    }
+}
+
+impl<C: CanonicalHash> World<C> {
+    /// A proof that deposit `id`'s counter is in [`World::state_root`], or
+    /// `None` for a world without terrain or a deposit never mined.
+    pub fn deposit_proof(&self, id: DepositId) -> Option<DepositProof> {
+        let terrain = self.terrain()?;
+        let deposits = terrain.deposits();
+        let leaf_index = deposits.keys().position(|&k| k == id)?;
+        let leaves: Vec<Hash> = deposits
+            .iter()
+            .map(|(&id, &remaining)| deposit_leaf_hash(id, remaining))
+            .collect();
+        let entity_branch = chunk_root(CHUNK_INDEX, &self.leaves());
+        let chunk_roots = [self.chunk_hash(entity_branch)];
+        Some(DepositProof {
+            tick: self.tick(),
+            entity_count: self.entity_count(),
+            chunk_index: CHUNK_INDEX,
+            deposit: id,
+            leaf_index: u32::try_from(leaf_index).expect("deposit index exceeds u32"),
+            leaf_count: u32::try_from(leaves.len()).expect("deposit count exceeds u32"),
+            siblings: subtree_path(&leaves, leaf_index),
+            entity_branch,
+            voxel_branch: terrain.voxel_root(),
+            chunk_position: 0,
+            chunk_count: 1,
+            chunk_siblings: subtree_path(&chunk_roots, 0),
+        })
     }
 }
 
