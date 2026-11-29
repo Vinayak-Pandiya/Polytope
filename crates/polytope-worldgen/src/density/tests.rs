@@ -3,7 +3,7 @@
 //! section hashes. Under the same strict-`f64` policy as the code.
 
 use super::{
-    DENSITY_LATTICE_M, Generator, HEIGHT_LATTICE_M, Layer, ParamsError, REFERENCE_STACK,
+    DENSITY_LATTICE_M, Deposits, Generator, HEIGHT_LATTICE_M, Layer, ParamsError, REFERENCE_STACK,
     ReferenceParams, STONE, Stages, quantize, round_half_even, voxel_from_field,
 };
 use crate::descriptor::{ChunkDescriptor, ChunkId};
@@ -15,6 +15,7 @@ use polytope_voxel::{LocalPos, Representation, Section, SectionIndex, Voxel, sec
 use std::vec::Vec;
 
 mod c5;
+mod c6;
 
 const SEED: u64 = 0x504F_4C59_544F_5045;
 /// A 4 x 4 chunk world.
@@ -34,6 +35,17 @@ fn descriptor_v2_at(id: u64, origin: [i64; 3]) -> ChunkDescriptor {
 /// [`descriptor`] with the C5 stages.
 fn descriptor_v2() -> ChunkDescriptor {
     descriptor_v2_at(8, [0, -512, 0])
+}
+
+/// [`descriptor_at`] with the C6 deposits (params v3).
+fn descriptor_v3_at(id: u64, origin: [i64; 3]) -> ChunkDescriptor {
+    let params = ReferenceParams::reference_v3([P, P]).encode();
+    ChunkDescriptor::new(ChunkId(id), origin, SEED, REFERENCE_STACK, params).unwrap()
+}
+
+/// [`descriptor_v2`] with deposits.
+fn descriptor_v3() -> ChunkDescriptor {
+    descriptor_v3_at(8, [0, -512, 0])
 }
 
 /// The chunk whose noise-space origin is `(0, -512, 0)`: sections `y = 0..32`
@@ -189,10 +201,10 @@ fn params_round_trip_and_refuse_invalid() {
     );
 
     let mut e = enc.clone();
-    e[0] = 3;
+    e[0] = 4;
     assert_eq!(
         ReferenceParams::decode(&e),
-        Err(ParamsError::UnknownVersion(3))
+        Err(ParamsError::UnknownVersion(4))
     );
     // A v1 body under the v2 version byte is the wrong length.
     let mut e = enc.clone();
@@ -281,7 +293,24 @@ impl Dice {
                 strata: self.layer(HEIGHT_LATTICE_M),
                 topsoil_m: self.amplitude(),
                 deep_level_m: self.below(4097) as i64 - 2048,
+                deposits: None,
             });
+            // Half of those v3: deposits, often in every cell.
+            if self.below(2) == 0 {
+                let mut noise = self.layer(DENSITY_LATTICE_M);
+                noise.amplitude_m = self.pick(&[0, 1, 3, 6, 15]);
+                let lo = 1 + self.below(15) as i64;
+                let hi = lo + self.below((16 - lo) as u64) as i64;
+                let any = self.below(257) as i64;
+                if let Some(s) = p.stages.as_mut() {
+                    s.deposits = Some(Deposits {
+                        noise,
+                        chance: self.pick(&[256, 256, 128, any]),
+                        radius_min_m: lo,
+                        radius_max_m: hi,
+                    });
+                }
+            }
         }
         p
     }
@@ -574,6 +603,7 @@ fn check_fast_path(d: &ChunkDescriptor, sections: &[(u8, u8, u8)]) {
 fn order_independent() {
     order_independent_for(&descriptor());
     order_independent_for(&descriptor_v2());
+    order_independent_for(&descriptor_v3());
 }
 
 fn order_independent_for(d: &ChunkDescriptor) {
@@ -615,6 +645,7 @@ fn wraps_across_the_world_seam() {
     for g in [
         Generator::new(&descriptor()),
         Generator::new(&descriptor_v2()),
+        Generator::new(&descriptor_v3()),
     ] {
         for (x, z) in [(0, 0), (P - 1, 5), (3, P - 1), (P - 2, P - 3), (1234, 777)] {
             for y in [-90, -20, -3, 0, 4, 17] {
@@ -632,6 +663,7 @@ fn wraps_across_the_world_seam() {
             descriptor_at as fn(u64, [i64; 3]) -> ChunkDescriptor,
         ),
         (descriptor_v2(), descriptor_v2_at),
+        (descriptor_v3(), descriptor_v3_at),
     ] {
         let east = at(1, [P, -512, 0]);
         let west = at(2, [0, -512, -P]);

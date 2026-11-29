@@ -1,15 +1,24 @@
 //! The density pipeline and the engine's reference stack -- `SPEC.md` 7.5,
-//! `PLAN.md` C4 (pipeline, quantization boundary) and C5 (reference stages).
+//! `PLAN.md` C4 (pipeline, quantization boundary), C5 (reference stages) and
+//! C6 (deposits).
 //!
 //! ```text
 //! descriptor -> [0: heightfield] -> [1: perturbation] -> [2: overhang warp]
 //!            -> [3: caves] -> quantize (the one declared boundary)
-//!            -> [4: strata: material from q and position] -> section
+//!            -> [4: strata: material from q and position]
+//!            -> [5: deposits: ore replaces solid material] -> section
 //! ```
 //!
-//! Stages 2-4 exist only under params version 2 ([`Stages`]). Version 1
-//! params run stage 0, stage 1 and the quantizer exactly as C4 did, bit for
-//! bit, with every solid voxel [`STONE`]: C4's goldens stay valid.
+//! Stages 2-4 exist only under params version 2 ([`Stages`]), stage 5 only
+//! under version 3 ([`deposit`]). Version 1 params run stage 0, stage 1 and
+//! the quantizer exactly as C4 did, bit for bit, with every solid voxel
+//! [`STONE`]: C4's goldens stay valid; version 2 runs exactly as C5's
+//! follow-up left it.
+//!
+//! Stage 5 is applied after the uniform classification, which decides stages
+//! 0-4 only: a section a deposit's ball box meets is never returned uniform
+//! as such -- the deposit is written over it ([`Generator::deposit`] and
+//! the [`deposit`] module docs give the bound).
 //!
 //! # Stages
 //!
@@ -191,10 +200,17 @@ use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 use core::cell::{Ref, RefCell};
 
 use polytope_rng::{Purpose, SimRng};
-use polytope_voxel::{MaterialId, SECTION_VOLUME, Section, SectionIndex, Voxel};
+use polytope_voxel::{LocalPos, MaterialId, SECTION_VOLUME, Section, SectionIndex, Voxel};
 
-use crate::descriptor::{ChunkDescriptor, DescriptorError, StackId};
+use crate::descriptor::{ChunkDescriptor, ChunkId, DescriptorError, StackId};
 use crate::noise::{Fractal, MAX_OCTAVES, Stack, StackError, StackSpec, Warp};
+
+pub mod deposit;
+
+use deposit::DepositGen;
+pub use deposit::{
+    COPPER_ORE, DEPOSIT_CELL_M, Deposits, IRON_ORE, MAX_DEPOSIT_RADIUS_M, deposit_id,
+};
 
 /// The engine's reference stack. `0` is not a stack, so a zeroed descriptor
 /// cannot generate.
@@ -223,6 +239,9 @@ pub const PARAMS_V1: u8 = 1;
 
 /// Format version byte of v2 [`ReferenceParams`] (stages 0-4).
 pub const PARAMS_V2: u8 = 2;
+
+/// Format version byte of v3 [`ReferenceParams`] (stages 0-5: deposits).
+pub const PARAMS_V3: u8 = 3;
 
 /// Rounding slack in the classification margin, metres (module docs).
 const SLACK_M: f64 = 1.0 / 1024.0;
@@ -253,6 +272,7 @@ const OVERHANG: u8 = 2;
 const WARP: u8 = 3;
 const CAVE: u8 = 4;
 const STRATA: u8 = 5;
+const DEPOSIT: u8 = 6;
 
 /// One fractal layer of the reference stack.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,6 +315,8 @@ pub struct Stages {
     pub topsoil_m: i64,
     /// Noise-space level of the deep stratum's top, `-2048..=2048`.
     pub deep_level_m: i64,
+    /// Stage 5 ([`deposit`]): `None` is params version 2, `Some` version 3.
+    pub deposits: Option<Deposits>,
 }
 
 /// The reference stack's parameters: a descriptor's opaque `params` bytes for
@@ -302,11 +324,13 @@ pub struct Stages {
 ///
 /// # Encoding, little-endian
 ///
-/// Version 1 (stages 0-1), 101 bytes; version 2 (stages 0-4), 285 bytes:
+/// Version 1 (stages 0-1), 101 bytes; version 2 (stages 0-4), 285 bytes;
+/// version 3 (stages 0-5), 343 bytes:
 ///
 /// ```text
 /// offset size
-/// 0      1    version: PARAMS_V1 (stages = None) or PARAMS_V2 (Some)
+/// 0      1    version: PARAMS_V1 (stages = None), PARAMS_V2 (Some, no
+///             deposits) or PARAMS_V3 (Some, deposits Some)
 /// 1      16   i64 period_m x, i64 period_m z
 /// 17     8    i64 base_m
 /// 25     34   layer height
@@ -318,13 +342,16 @@ pub struct Stages {
 /// 203    32   i64 cave_threshold, cave_roof_m, cave_ramp_m, cave_bottom_m
 /// 235    34   layer strata
 /// 269    16   i64 topsoil_m, i64 deep_level_m          -- v2 ends here (285)
+/// 285    34   layer deposit noise
+/// 319    24   i64 chance, radius_min_m, radius_max_m   -- v3 ends here (343)
 ///
 /// layer: u8 fractal (0 fBm, 1 ridged), u8 octaves, i64 wavelength_m,
 ///        i64 lacunarity, u64 gain bits, i64 amplitude_m
 /// ```
 ///
 /// v2's first 101 bytes are v1's layout with the version byte changed, so a
-/// v1 descriptor stays decodable and generates exactly what it did. Hand
+/// v1 descriptor stays decodable and generates exactly what it did; v3's
+/// first 285 are v2's in the same way. Hand
 /// written, no serde (invariant 16); [`ReferenceParams::decode`] accepts a
 /// byte string only if re-encoding gives it back.
 ///
@@ -373,12 +400,15 @@ pub enum ParamsError {
     CaveOutOfRange,
     /// `topsoil_m` or `deep_level_m` out of range.
     StrataOutOfRange,
+    /// A deposit chance or radius out of range.
+    DepositOutOfRange,
     /// Parsed, but re-encoding gives different bytes.
     NonCanonical,
 }
 
 const V1_LEN: usize = 101;
 const V2_LEN: usize = 285;
+const V3_LEN: usize = 343;
 
 /// The checked stacks of one set of params and seed.
 struct Stacks {
@@ -391,6 +421,7 @@ struct StageStacks {
     overhang: Warp,
     cave: Stack,
     strata: Stack,
+    deposit: Option<Stack>,
 }
 
 impl ReferenceParams {
@@ -454,16 +485,41 @@ impl ReferenceParams {
                 strata: layer(Fractal::Fbm, 1, 64, 4),
                 topsoil_m: 6,
                 deep_level_m: -40,
+                deposits: None,
             }),
             ..Self::reference(period_m)
         }
     }
 
+    /// The C6 test world, v3: [`ReferenceParams::reference_v2`] with
+    /// deposits in one cell in eight, radius 4-9 m, lumpy by up to 3 m.
+    pub fn reference_v3(period_m: [i64; 2]) -> Self {
+        let mut p = Self::reference_v2(period_m);
+        if let Some(s) = p.stages.as_mut() {
+            s.deposits = Some(Deposits {
+                // 32 m and 16 m, twice the 8 m lattice.
+                noise: Layer {
+                    fractal: Fractal::Fbm,
+                    octaves: 2,
+                    wavelength_m: 32,
+                    lacunarity: 2,
+                    gain: 0.5,
+                    amplitude_m: 3,
+                },
+                chance: 32,
+                radius_min_m: 4,
+                radius_max_m: 9,
+            });
+        }
+        p
+    }
+
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(V2_LEN);
+        let mut out = Vec::with_capacity(V3_LEN);
         out.push(match self.stages {
             None => PARAMS_V1,
-            Some(_) => PARAMS_V2,
+            Some(Stages { deposits: None, .. }) => PARAMS_V2,
+            Some(_) => PARAMS_V3,
         });
         for v in [self.period_m[0], self.period_m[1], self.base_m] {
             out.extend_from_slice(&v.to_le_bytes());
@@ -486,6 +542,12 @@ impl ReferenceParams {
             put_layer(&mut out, s.strata);
             out.extend_from_slice(&s.topsoil_m.to_le_bytes());
             out.extend_from_slice(&s.deep_level_m.to_le_bytes());
+            if let Some(d) = s.deposits {
+                put_layer(&mut out, d.noise);
+                for v in [d.chance, d.radius_min_m, d.radius_max_m] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+            }
         }
         out
     }
@@ -497,13 +559,14 @@ impl ReferenceParams {
         let len = match version {
             PARAMS_V1 => V1_LEN,
             PARAMS_V2 => V2_LEN,
+            PARAMS_V3 => V3_LEN,
             other => return Err(ParamsError::UnknownVersion(other)),
         };
         if bytes.len() != len {
             return Err(ParamsError::BadLength);
         }
         let word = |at: usize| word_at(bytes, at) as i64;
-        let stages = if version == PARAMS_V2 {
+        let stages = if version >= PARAMS_V2 {
             Some(Stages {
                 overhang: get_layer(bytes, 101)?,
                 warp: get_layer(bytes, 135)?,
@@ -515,6 +578,16 @@ impl ReferenceParams {
                 strata: get_layer(bytes, 235)?,
                 topsoil_m: word(269),
                 deep_level_m: word(277),
+                deposits: if version == PARAMS_V3 {
+                    Some(Deposits {
+                        noise: get_layer(bytes, 285)?,
+                        chance: word(319),
+                        radius_min_m: word(327),
+                        radius_max_m: word(335),
+                    })
+                } else {
+                    None
+                },
             })
         } else {
             None
@@ -577,10 +650,33 @@ impl ReferenceParams {
                 if !in_range(s.topsoil_m, 0) || !in_range(s.deep_level_m, -MAX_HEIGHT_M) {
                     return Err(ParamsError::StrataOutOfRange);
                 }
+                let deposit = match s.deposits {
+                    None => None,
+                    Some(d) => {
+                        let noise = stack(d.noise, DEPOSIT, DENSITY_LATTICE_M, 0)?;
+                        if !(0..=256).contains(&d.chance)
+                            || !(1..=d.radius_max_m).contains(&d.radius_min_m)
+                            || d.radius_max_m > MAX_DEPOSIT_RADIUS_M
+                        {
+                            return Err(ParamsError::DepositOutOfRange);
+                        }
+                        // Cells a period apart draw the same deposit only if
+                        // the period is whole cells.
+                        if self
+                            .period_m
+                            .iter()
+                            .any(|p| p.rem_euclid(DEPOSIT_CELL_M) != 0)
+                        {
+                            return Err(ParamsError::PeriodNotWholeCells);
+                        }
+                        Some(noise)
+                    }
+                };
                 Some(StageStacks {
                     overhang,
                     cave,
                     strata,
+                    deposit,
                 })
             }
         };
@@ -827,6 +923,12 @@ pub struct Generator {
     height: Stack,
     perturb: Stack,
     stages: Option<StageGen>,
+    /// Stage 5 (v3), and the chunk id deposit identities derive from (it
+    /// affects no content).
+    deposits: Option<DepositGen>,
+    chunk: ChunkId,
+    /// Initial amounts of deposits asked for, by section index bits.
+    amounts: RefCell<BTreeMap<u16, u32>>,
     // ponytail: unbounded, at most 1024 columns of 8-17 KiB per chunk
     // (~17 MiB under v2). An LRU bound if a loaded bubble holds many chunks'
     // generators at once.
@@ -858,6 +960,19 @@ impl Generator {
             Ok(s) => s,
             Err(e) => unreachable!("descriptor holds valid params: {e:?}"),
         };
+        let deposits = match (params.stages, &stacks.stages) {
+            (Some(s), Some(st)) => match (s.deposits, &st.deposit) {
+                (Some(p), Some(noise)) => Some(DepositGen {
+                    p,
+                    noise: noise.clone(),
+                    origin: descriptor.gen_origin(),
+                    seed: descriptor.gen_seed(),
+                    period: params.period_m,
+                }),
+                _ => None,
+            },
+            _ => None,
+        };
         let stages = match (params.stages, stacks.stages) {
             (Some(s), Some(st)) => Some(StageGen {
                 s,
@@ -875,6 +990,9 @@ impl Generator {
             height: stacks.height,
             perturb: stacks.perturb,
             stages,
+            deposits,
+            chunk: descriptor.id(),
+            amounts: RefCell::new(BTreeMap::new()),
             columns: RefCell::new(BTreeMap::new()),
         }
     }
@@ -971,7 +1089,10 @@ impl Generator {
         voxel_from_field(
             self.field_at(x, y, z),
             self.params.transition_m as f64,
-            || self.material_at(x, y, z),
+            || match self.deposits.as_ref().and_then(|d| d.at([x, y, z])) {
+                Some(blob) => blob.ore,
+                None => self.material_at(x, y, z),
+            },
         )
     }
 
@@ -1178,10 +1299,63 @@ impl Generator {
     /// The section whose voxel `(0, 0, 0)` is at noise-space `origin`, given
     /// that position's column. Any integer origin, not only a chunk's section
     /// grid: the classification tests put sections exactly on its edges.
-    fn section_at(&self, [x0, y0, z0]: [i64; 3], column: &Column, classify: bool) -> Section {
+    ///
+    /// Stage 5 runs last, on whatever stages 0-4 produced. With `classify`,
+    /// through the sound bound ([`DepositGen::touching`]): only deposits whose
+    /// ball box meets the section, and only their boxes, a uniform section
+    /// becoming paletted where ore lands in it. Without, by the definition:
+    /// every solid voxel asks its own cell ([`DepositGen::at`]). The
+    /// classification tests compare the two.
+    fn section_at(&self, o: [i64; 3], column: &Column, classify: bool) -> Section {
+        let base = self.base_at(o, column, classify);
+        let Some(dg) = &self.deposits else {
+            return base.section();
+        };
+        if base == Base::Uniform(Voxel::EMPTY) {
+            // No solid voxel, so no ore.
+            return base.section();
+        }
+        let mut voxels;
+        if classify {
+            let blobs = dg.touching(o);
+            if blobs.is_empty() {
+                return base.section();
+            }
+            voxels = base.voxels();
+            for blob in &blobs {
+                dg.overlay(blob, o, &mut voxels);
+            }
+        } else {
+            voxels = base.voxels();
+            // A memo of S_d's node values: the same function, sampled once.
+            let mut memo: BTreeMap<[i64; 3], f64> = BTreeMap::new();
+            for (n, voxel) in voxels.iter_mut().enumerate() {
+                if voxel.material() == MaterialId::EMPTY {
+                    continue;
+                }
+                let (lx, lz, ly) = (n.rem_euclid(EDGE), (n / EDGE).rem_euclid(EDGE), n / COLUMN);
+                let p = [o[0] + lx as i64, o[1] + ly as i64, o[2] + lz as i64];
+                let node = |x, y, z| {
+                    *memo
+                        .entry([x, y, z])
+                        .or_insert_with(|| dg.node_value(x, y, z))
+                };
+                if let Some(blob) = dg.at_with(p, node) {
+                    *voxel = Voxel::new(blob.ore, voxel.density()).unwrap_or(*voxel);
+                }
+            }
+        }
+        match Section::from_voxels(voxels) {
+            Some(section) => section,
+            None => unreachable!("exactly SECTION_VOLUME voxels"),
+        }
+    }
+
+    /// Stages 0-4 of the section at `o` (see [`Generator::section_at`]).
+    fn base_at(&self, [x0, y0, z0]: [i64; 3], column: &Column, classify: bool) -> Base {
         let transition = self.params.transition_m as f64;
         if let Some(voxel) = classify.then(|| self.classify_static(y0, column)).flatten() {
-            return Section::uniform(voxel);
+            return Base::Uniform(voxel);
         }
 
         // 3D nodes for this section, each on height node (2i, 2k) of the
@@ -1215,7 +1389,7 @@ impl Generator {
             .then(|| self.classify(y0, column, range.min, range.max))
             .flatten()
         {
-            return Section::uniform(voxel);
+            return Base::Uniform(voxel);
         }
 
         let mut voxels = vec![Voxel::EMPTY; SECTION_VOLUME].into_boxed_slice();
@@ -1248,9 +1422,79 @@ impl Generator {
                 }
             }
         }
-        match Section::from_voxels(voxels) {
-            Some(section) => section,
-            None => unreachable!("exactly SECTION_VOLUME voxels"),
+        Base::Voxels(voxels)
+    }
+
+    /// The deposit holding voxel `local` of section `index`, if worldgen
+    /// puts one there: geometric membership ([`deposit`] module docs),
+    /// whatever the voxel's content. Its id, ore and initial amount (the
+    /// number of ore voxels it generates, computed once per deposit and
+    /// cached). `None` below params v3.
+    pub fn deposit(&self, index: SectionIndex, local: LocalPos) -> Option<Deposit> {
+        let dg = self.deposits.as_ref()?;
+        let o = self.section_origin(index);
+        let p = [
+            o[0] + i64::from(local.x()),
+            o[1] + i64::from(local.y()),
+            o[2] + i64::from(local.z()),
+        ];
+        // A chunk-grid section is its own deposit cell.
+        let blob = dg.at(p)?;
+        let ordinal =
+            u32::from(index.x()) + 32 * (u32::from(index.z()) + 32 * u32::from(index.y()));
+        let cached = self.amounts.borrow().get(&index.bits()).copied();
+        let amount = match cached {
+            Some(a) => a,
+            None => {
+                let section = self.generate(index);
+                let a = (0..SECTION_VOLUME)
+                    .filter_map(LocalPos::from_index)
+                    .filter(|&l| section.get(l).material() == blob.ore)
+                    .count() as u32;
+                self.amounts.borrow_mut().insert(index.bits(), a);
+                a
+            }
+        };
+        Some(Deposit {
+            id: deposit_id(self.chunk, ordinal),
+            ore: blob.ore,
+            amount,
+        })
+    }
+}
+
+/// A deposit as the sim sees it ([`Generator::deposit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Deposit {
+    /// `DepositId`, `BLAKE3(0x21 || chunk_id || ordinal)`.
+    pub id: [u8; 32],
+    pub ore: MaterialId,
+    /// Initial amount: the ore voxels it generates.
+    pub amount: u32,
+}
+
+/// Stages 0-4's content of a section, before stage 5.
+#[derive(PartialEq)]
+enum Base {
+    Uniform(Voxel),
+    Voxels(Box<[Voxel]>),
+}
+
+impl Base {
+    fn section(self) -> Section {
+        match self {
+            Base::Uniform(v) => Section::uniform(v),
+            Base::Voxels(v) => match Section::from_voxels(v) {
+                Some(section) => section,
+                None => unreachable!("exactly SECTION_VOLUME voxels"),
+            },
+        }
+    }
+
+    fn voxels(self) -> Box<[Voxel]> {
+        match self {
+            Base::Uniform(v) => vec![v; SECTION_VOLUME].into_boxed_slice(),
+            Base::Voxels(v) => v,
         }
     }
 }
