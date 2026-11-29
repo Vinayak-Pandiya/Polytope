@@ -468,6 +468,19 @@ impl Warp {
             .map(|o| self.amplitude_m * o.sample3(u, y, v));
         self.target.sample3(u + d[0], y + d[1], v + d[2])
     }
+
+    /// [`Warp::sample3`] with the vertical displacement off: the target at
+    /// `(u + M F_x(u, y, v), y, v + M F_z(u, y, v))`; `F_y` is not evaluated.
+    /// The wrap proof above holds unchanged (it loses a term). C5's overhang
+    /// stage: a sideways shift that changes with height shears a field layer
+    /// by layer, which is what makes cliffs and overhangs.
+    pub fn sample3_horizontal(&self, x: f64, y: f64, z: f64) -> f64 {
+        let p = self.target.period_m();
+        let (u, v) = (reduce(x, p[0]), reduce(z, p[1]));
+        let dx = self.amplitude_m * self.offsets[0].sample3(u, y, v);
+        let dz = self.amplitude_m * self.offsets[2].sample3(u, y, v);
+        self.target.sample3(u + dx, y, v + dz)
+    }
 }
 
 #[cfg(test)]

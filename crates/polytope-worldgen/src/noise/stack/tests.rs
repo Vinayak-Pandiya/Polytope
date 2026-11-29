@@ -72,9 +72,9 @@ fn warp() -> Warp {
 /// The six fields under test, as `(name, 2D?, f(x, y, z))` (2D ignores `y`).
 type Field = (&'static str, std::boxed::Box<dyn Fn(f64, f64, f64) -> f64>);
 
-fn fields() -> [Field; 6] {
+fn fields() -> [Field; 7] {
     let (f, r, w) = (fbm(), ridged(), warp());
-    let (f3, r3, w3) = (f.clone(), r.clone(), w.clone());
+    let (f3, r3, w3, wh) = (f.clone(), r.clone(), w.clone(), w.clone());
     [
         ("fbm2", std::boxed::Box::new(move |x, _, z| f.sample2(x, z))),
         (
@@ -96,6 +96,10 @@ fn fields() -> [Field; 6] {
         (
             "warp3",
             std::boxed::Box::new(move |x, y, z| w3.sample3(x, y, z)),
+        ),
+        (
+            "warp3h",
+            std::boxed::Box::new(move |x, y, z| wh.sample3_horizontal(x, y, z)),
         ),
     ]
 }
@@ -669,7 +673,7 @@ fn seeds_decorrelate_and_octave_seeds_are_distinct() {
 
 /// Golden digests: FNV-1a over output bits on a grid of `special` positions
 /// plus far-away and awkward ones, per field.
-fn digests() -> [u64; 6] {
+fn digests() -> [u64; 7] {
     const FNV_OFFSET: u64 = 0xCBF2_9CE4_8422_2325;
     let fnv = |acc: u64, v: f64| {
         v.to_bits().to_le_bytes().iter().fold(acc, |h, b| {
@@ -704,7 +708,7 @@ fn digests() -> [u64; 6] {
 }
 
 /// Golden digests over [`digests`]' grid, in `fields()` order: fBm, ridged,
-/// warp 2D, then 3D.
+/// warp 2D, then 3D, then the horizontal-only 3D warp (added in C5).
 ///
 /// Same procedure as `noise::tests::GOLDEN_2D`: produced on the reference
 /// platform (x86_64 Windows, Rust 1.95.0) from the failure message, identical
@@ -712,13 +716,14 @@ fn digests() -> [u64; 6] {
 /// only for a deliberate output change, said so in the commit message, with
 /// all three platforms agreeing before merge. Last regenerated for the
 /// seed-derived lattice phase (C4 follow-up); C1/C2 goldens unchanged by it.
-const GOLDEN: [u64; 6] = [
+const GOLDEN: [u64; 7] = [
     0x1C72_D517_2CF8_7E2C,
     0x98DA_5ABF_5D41_2157,
     0x1349_463A_CB1F_297D,
     0x9FE0_8861_CEAE_BF55,
     0xA6C6_7671_835D_4997,
     0x0D6A_B3CE_BC9E_55AD,
+    0xBD2F_278E_D3D6_C944,
 ];
 
 #[test]

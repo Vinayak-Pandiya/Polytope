@@ -38,7 +38,7 @@ pub mod density;
 pub mod descriptor;
 pub mod noise;
 
-pub use density::{Generator, ReferenceParams};
+pub use density::{Generator, ReferenceParams, Stages};
 pub use descriptor::{BlendProfile, ChunkDescriptor, ChunkId, DescriptorError, StackId};
 
 use polytope_voxel::{Section, SectionIndex};
