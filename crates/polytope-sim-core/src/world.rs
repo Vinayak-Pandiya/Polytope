@@ -64,6 +64,15 @@ impl Roller {
     }
 }
 
+/// Why [`World::restore_state`] refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreError {
+    /// The world has a nonzero tick, entities or allocator history.
+    NotFresh,
+    /// Ids not strictly ascending, or an id that does not match its slot.
+    BadEntities,
+}
+
 /// One tick of one world: the entities, their components, the seed, and the tick
 /// number.
 ///
@@ -143,6 +152,33 @@ impl<C> World<C> {
     /// advances it.
     pub fn tick(&self) -> u64 {
         self.tick
+    }
+
+    /// Loads a snapshot's base state: sets the tick, the allocator's slot
+    /// generations and the entities (ascending id, as saved).
+    ///
+    /// Usable only on a freshly constructed world (tick 0, no entities, no
+    /// slots ever handed out), so it cannot rewind a running sim; it is the
+    /// one way the tick moves other than `advance_tick`. Nothing is changed on
+    /// error.
+    pub fn restore_state(
+        &mut self,
+        tick: u64,
+        generations: Vec<u32>,
+        entities: Vec<(EntityId, C)>,
+    ) -> Result<(), RestoreError> {
+        if self.tick != 0 || !self.ids.is_empty() || self.allocator.slots() != 0 {
+            return Err(RestoreError::NotFresh);
+        }
+        let ids: Vec<EntityId> = entities.iter().map(|e| e.0).collect();
+        if ids.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(RestoreError::BadEntities);
+        }
+        self.allocator = Allocator::restore(generations, &ids).ok_or(RestoreError::BadEntities)?;
+        self.ids = ids;
+        self.components = entities.into_iter().map(|e| e.1).collect();
+        self.tick = tick;
+        Ok(())
     }
 
     pub(crate) fn advance(&mut self) {

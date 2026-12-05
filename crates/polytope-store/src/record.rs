@@ -39,15 +39,21 @@
 //! DepositCounter  0x30 v1  id[32]  remaining:u32                          38 bytes
 //! DepositSet      0x31 v1  count:u32  count x (id[32] remaining:u32)      ids strictly ascending
 //! DeltaRecord     0x32 v1  tick:u64  body_len:u32  body                   body = edit wire stream
-//! Snapshot        0x33 v1  tick:u64  chunk_root[32]  descriptor_hash[32]
+//! Snapshot        0x33 v2  tick:u64  chunk_root[32]  descriptor_hash[32]
 //!                          section_count:u32
 //!                            section_count x (index:u16  len:u32  canonical section bytes)
 //!                          deposit_count:u32
 //!                            deposit_count x (id[32] remaining:u32)
+//!                          slot_count:u32
+//!                            slot_count x generation:u32       (entity allocator slots)
+//!                          entity_count:u32
+//!                            entity_count x (id:u64  len:u32  canonical component bytes)
 //! ```
 //!
 //! Snapshot sections are strictly ascending by index (`< 32768`) and each
-//! body must pass `Section::from_canonical`.
+//! body must pass `Section::from_canonical`. Entities are strictly ascending by
+//! id; component bytes are opaque here (the sim's canonical component encoding,
+//! interpreted by the loader).
 
 use polytope_voxel::{DecodeError, Section, SectionIndex};
 
@@ -59,7 +65,10 @@ pub const KIND_SNAPSHOT: u8 = 0x33;
 pub const DEPOSIT_COUNTER_VERSION: u8 = 1;
 pub const DEPOSIT_SET_VERSION: u8 = 1;
 pub const DELTA_VERSION: u8 = 1;
-pub const SNAPSHOT_VERSION: u8 = 1;
+/// Version 2 added the entity section. Version 1 (no entities) is rejected as
+/// `UnknownVersion`: no v1 snapshot was ever written outside tests, and a
+/// silent upgrade would restore a world without its entities.
+pub const SNAPSHOT_VERSION: u8 = 2;
 
 /// Largest delta body, in bytes. SPEC 10 gives no bound; this one only keeps a
 /// corrupt length prefix from being believed. A tick's edits are tiny.
@@ -344,6 +353,10 @@ pub struct Snapshot {
     pub descriptor_hash: [u8; 32],
     sections: Vec<(SectionIndex, Vec<u8>)>,
     deposits: Vec<DepositCounter>,
+    /// Entity allocator slot generations (see sim-core `World::restore_state`).
+    slots: Vec<u32>,
+    /// `(entity id, canonical component bytes)`, ascending by id.
+    entities: Vec<(u64, Vec<u8>)>,
 }
 
 fn check_section(index: SectionIndex, bytes: &[u8]) -> Result<(), RecordError> {
@@ -380,7 +393,35 @@ impl Snapshot {
             descriptor_hash,
             sections,
             deposits,
+            slots: Vec::new(),
+            entities: Vec::new(),
         })
+    }
+
+    /// Adds the entity section: allocator slot generations and the entities.
+    /// Sorts entities by id; a duplicate id is an error.
+    pub fn with_entities(
+        mut self,
+        slots: Vec<u32>,
+        mut entities: Vec<(u64, Vec<u8>)>,
+    ) -> Result<Self, RecordError> {
+        entities.sort_by_key(|e| e.0);
+        for w in entities.windows(2) {
+            ascending(Some(&w[0].0), &w[1].0)?;
+        }
+        self.slots = slots;
+        self.entities = entities;
+        Ok(self)
+    }
+
+    /// Entity allocator slot generations.
+    pub fn slots(&self) -> &[u32] {
+        &self.slots
+    }
+
+    /// Entities, ascending by id, as canonical component bytes.
+    pub fn entities(&self) -> &[(u64, Vec<u8>)] {
+        &self.entities
     }
 
     /// Materialized sections, ascending by index, as canonical bytes.
@@ -405,6 +446,16 @@ impl Snapshot {
             out.extend_from_slice(bytes);
         }
         push_counters(&mut out, &self.deposits);
+        out.extend_from_slice(&(self.slots.len() as u32).to_le_bytes());
+        for g in &self.slots {
+            out.extend_from_slice(&g.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.entities.len() as u32).to_le_bytes());
+        for (id, bytes) in &self.entities {
+            out.extend_from_slice(&id.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
         out
     }
 
@@ -427,6 +478,19 @@ impl Snapshot {
             sections.push((index, body.to_vec()));
         }
         let deposits = read_counters(&mut r)?;
+        let n = r.count(4)?;
+        let mut slots = Vec::new();
+        for _ in 0..n {
+            slots.push(r.u32()?);
+        }
+        let n = r.count(12)?;
+        let mut entities: Vec<(u64, Vec<u8>)> = Vec::new();
+        for _ in 0..n {
+            let id = r.u64()?;
+            ascending(entities.last().map(|p| &p.0), &id)?;
+            let len = r.u32()? as usize;
+            entities.push((id, r.take(len)?.to_vec()));
+        }
         r.finish()?;
         let out = Self {
             tick,
@@ -434,6 +498,8 @@ impl Snapshot {
             descriptor_hash,
             sections,
             deposits,
+            slots,
+            entities,
         };
         canonical(out.encode(), bytes)?;
         Ok(out)

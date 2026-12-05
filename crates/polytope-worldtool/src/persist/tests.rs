@@ -7,8 +7,8 @@ use std::collections::BTreeMap;
 use super::*;
 use crate::WorldgenSections;
 use polytope_sim_core::{
-    Actor, CanonicalHash, Deposit, EntityId, Hash, InputCommand, MaterialId, Schedule,
-    SectionSource, System, VoxelCoord, advance_tick, apply_edits, encode_commands,
+    Actor, CanonicalHash, Deposit, EntityId, Hash, InputCommand, MaterialId, RestoreError,
+    Schedule, SectionSource, System, VoxelCoord, advance_tick, apply_edits, encode_commands,
 };
 use polytope_store::Snapshot;
 use polytope_voxel::{LocalPos, SectionIndex};
@@ -16,13 +16,25 @@ use polytope_worldgen::density::{COPPER_ORE, IRON_ORE, REFERENCE_STACK};
 use polytope_worldgen::{ChunkId, Generator, ReferenceParams};
 
 #[derive(Clone, Copy, Debug, CanonicalHash)]
-struct Miner {
+pub(crate) struct Miner {
     #[hash(0)]
-    x: i32,
+    pub x: i32,
     #[hash(1)]
-    y: i32,
+    pub y: i32,
     #[hash(2)]
-    z: i32,
+    pub z: i32,
+}
+
+impl Component for Miner {
+    fn decode(b: &[u8]) -> Option<Self> {
+        let w = |i: usize| Some(i32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
+        (b.len() == 12).then_some(())?;
+        Some(Miner {
+            x: w(0)?,
+            y: w(4)?,
+            z: w(8)?,
+        })
+    }
 }
 
 impl Actor for Miner {
@@ -31,9 +43,9 @@ impl Actor for Miner {
     }
 }
 
-const EDITS: Schedule<Miner> = Schedule::new(&[apply_edits::<Miner> as System<Miner>]);
+pub(crate) const EDITS: Schedule<Miner> = Schedule::new(&[apply_edits::<Miner> as System<Miner>]);
 
-fn descriptor() -> ChunkDescriptor {
+pub(crate) fn descriptor() -> ChunkDescriptor {
     ChunkDescriptor::new(
         ChunkId(8),
         [0, -512, 0],
@@ -66,8 +78,12 @@ impl SectionSource for Fast {
     }
 }
 
-fn world(d: &ChunkDescriptor, at: VoxelCoord) -> World<Miner> {
-    let mut w = World::with_terrain(5, Box::new(Fast(WorldgenSections::new(d))));
+pub(crate) fn fresh(d: &ChunkDescriptor) -> World<Miner> {
+    World::with_terrain(5, Box::new(Fast(WorldgenSections::new(d))))
+}
+
+pub(crate) fn world(d: &ChunkDescriptor, at: VoxelCoord) -> World<Miner> {
+    let mut w = fresh(d);
     w.spawn(Miner {
         x: at.x,
         y: at.y,
@@ -77,7 +93,7 @@ fn world(d: &ChunkDescriptor, at: VoxelCoord) -> World<Miner> {
 }
 
 /// Ore voxels of the first ore-bearing section found, as chunk coordinates.
-fn ore_voxels(d: &ChunkDescriptor) -> Vec<VoxelCoord> {
+pub(crate) fn ore_voxels(d: &ChunkDescriptor) -> Vec<VoxelCoord> {
     let g = Generator::new(d);
     for y in 8..16u8 {
         for x in 0..4u8 {
@@ -102,7 +118,7 @@ fn ore_voxels(d: &ChunkDescriptor) -> Vec<VoxelCoord> {
 }
 
 /// Mines four ore voxels and sets a few others, one command per tick, 8 ticks.
-fn session(ore: &[VoxelCoord]) -> Vec<TickInput> {
+pub(crate) fn session(ore: &[VoxelCoord]) -> Vec<TickInput> {
     let actor = EntityId::from_bits(1);
     let mut inputs: Vec<TickInput> = ore[..4]
         .iter()
@@ -151,13 +167,10 @@ fn snapshot_rebuilds_the_identical_world_and_log_replays_the_rest() {
     let snap = Snapshot::decode(&snapshot.unwrap()).unwrap();
     assert_eq!(snap.tick, cut as u64);
     assert_eq!(snap.deposits().len(), 1);
-    let mut b = world(&d, stand);
+    let mut b = fresh(&d);
     restore_snapshot(&mut b, &d, &snap).unwrap();
-    // The loaded world is at tick 0 until advanced; bring it to the
-    // snapshot's tick with empty inputs, then the state root is the saved one.
-    for _ in 0..snap.tick {
-        advance_tick(&mut b, EDITS, &TickInput::empty());
-    }
+    // Restore sets the tick, so the state root is already the saved one.
+    assert_eq!(b.tick(), snap.tick);
     assert_eq!(b.state_root(), root_at_snapshot);
     assert_eq!(b.chunk_root(), snap.chunk_root);
 
@@ -169,7 +182,7 @@ fn snapshot_rebuilds_the_identical_world_and_log_replays_the_rest() {
             advance_tick(&mut b, EDITS, &TickInput::empty());
             tick += 1;
         }
-        let root = advance_tick(&mut b, EDITS, &delta_input(&r).unwrap());
+        let root = advance_tick(&mut b, EDITS, &delta_input(&r));
         assert_eq!(root, roots_a[tick as usize]);
         tick += 1;
     }
@@ -197,7 +210,7 @@ fn a_tampered_or_mismatched_snapshot_is_refused() {
     )
     .unwrap();
     assert_eq!(
-        restore_snapshot(&mut world(&d, ore[0]), &other, &snap),
+        restore_snapshot(&mut fresh(&d), &other, &snap),
         Err(PersistError::DescriptorMismatch)
     );
 
@@ -205,11 +218,11 @@ fn a_tampered_or_mismatched_snapshot_is_refused() {
     wrong_root[10] ^= 1; // first byte of the saved chunk root
     let bad = Snapshot::decode(&wrong_root).unwrap();
     assert!(matches!(
-        restore_snapshot(&mut world(&d, ore[0]), &d, &bad),
+        restore_snapshot(&mut fresh(&d), &d, &bad),
         Err(PersistError::RootMismatch { .. })
     ));
 
-    let mut loaded = world(&d, ore[0]);
+    let mut loaded = fresh(&d);
     restore_snapshot(&mut loaded, &d, &snap).unwrap();
     assert_eq!(
         restore_snapshot(&mut loaded, &d, &snap),
@@ -218,13 +231,60 @@ fn a_tampered_or_mismatched_snapshot_is_refused() {
 }
 
 #[test]
-fn delta_bodies_must_be_edit_streams() {
+fn delta_body_is_the_input_bytes_verbatim() {
     let ore = ore_voxels(&descriptor());
     let actor = EntityId::from_bits(1);
     let input = encode_commands(&[InputCommand::Mine { actor, at: ore[0] }]);
     let r = delta_record(3, &input).unwrap();
-    assert_eq!(delta_input(&r).unwrap().bytes(), input.bytes());
+    assert_eq!(delta_input(&r), input);
     assert!(delta_record(3, &TickInput::empty()).is_err());
-    let junk = DeltaRecord::new(3, vec![1, 2, 3]).unwrap();
-    assert_eq!(delta_input(&junk), Err(PersistError::BadEditBody));
+    // Not interpreted at this layer: movement and other inputs pass through.
+    let other = TickInput::new(vec![0xAA, 1, 2, 3]);
+    assert_eq!(delta_input(&delta_record(4, &other).unwrap()), other);
+}
+
+#[test]
+fn restore_sets_tick_entities_and_refuses_a_non_fresh_world() {
+    let d = descriptor();
+    let ore = ore_voxels(&d);
+    let mut a = world(&d, ore[0]);
+    a.spawn(Miner { x: 1, y: 2, z: 3 });
+    let gone = a.spawn(Miner { x: 4, y: 5, z: 6 });
+    a.despawn(gone);
+    for input in session(&ore).iter().take(4) {
+        advance_tick(&mut a, EDITS, input);
+    }
+    let snap = Snapshot::decode(&snapshot_world(&a, &d).unwrap().encode()).unwrap();
+    assert_eq!(snap.tick, 4);
+    assert_eq!(snap.entities().len(), 2);
+
+    let mut b = fresh(&d);
+    restore_snapshot(&mut b, &d, &snap).unwrap();
+    assert_eq!(b.tick(), 4);
+    assert_eq!(b.state_root(), a.state_root());
+    // The allocator came back too: the next spawn reuses the freed slot.
+    assert_eq!(
+        b.spawn(Miner { x: 0, y: 0, z: 0 }),
+        a.spawn(Miner { x: 0, y: 0, z: 0 })
+    );
+
+    // A world with an entity, or one that has ticked, is refused untouched.
+    let mut with_entity = world(&d, ore[0]);
+    assert_eq!(
+        restore_snapshot(&mut with_entity, &d, &snap),
+        Err(PersistError::Restore(RestoreError::NotFresh))
+    );
+    assert_eq!(with_entity.tick(), 0);
+    let mut ticked = fresh(&d);
+    advance_tick(&mut ticked, EDITS, &TickInput::empty());
+    assert_eq!(
+        restore_snapshot(&mut ticked, &d, &snap),
+        Err(PersistError::Restore(RestoreError::NotFresh))
+    );
+
+    // A component that does not decode strictly is refused by id.
+    let mut tampered = snap.encode();
+    let n = tampered.len();
+    tampered.truncate(n - 1); // last component byte
+    assert!(Snapshot::decode(&tampered).is_err());
 }

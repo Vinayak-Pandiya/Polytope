@@ -598,3 +598,70 @@ fn each_root_binds_its_tick_number() {
         "identical state, distinct roots"
     );
 }
+
+/// `restore_state` rebuilds tick, entities and allocator so that the restored
+/// world hashes and spawns like the original; a non-fresh world is refused.
+#[test]
+fn restore_state_reproduces_world_and_allocator() {
+    let mut a: World<Body> = World::new(3);
+    let ids: Vec<EntityId> = (0..4).map(|i| a.spawn(Body::new(i, 1))).collect();
+    a.despawn(ids[1]);
+    a.despawn(ids[3]);
+    for _ in 0..5 {
+        advance_tick(&mut a, Schedule::new(&[]), &TickInput::empty());
+    }
+    let gens: Vec<u32> = (0..a.slots() as u32)
+        .map(|i| a.generation_of(i).unwrap())
+        .collect();
+    let ents: Vec<(EntityId, Body)> = a.iter().map(|(i, b)| (i, *b)).collect();
+
+    let mut b: World<Body> = World::new(3);
+    b.restore_state(a.tick(), gens.clone(), ents.clone())
+        .unwrap();
+    assert_eq!(b.tick(), 5);
+    assert_eq!(b.state_root(), a.state_root());
+    // Same future ids: lowest free slot first, bumped generation.
+    assert_eq!(b.spawn(Body::new(9, 9)), a.spawn(Body::new(9, 9)));
+    assert_eq!(b.spawn(Body::new(8, 8)), a.spawn(Body::new(8, 8)));
+    assert_eq!(b.state_root(), a.state_root());
+
+    // Not fresh: tick, entities, or slot history.
+    assert_eq!(
+        b.restore_state(0, gens.clone(), ents.clone()),
+        Err(RestoreError::NotFresh)
+    );
+    let mut c: World<Body> = World::new(3);
+    c.spawn(Body::new(0, 0));
+    assert_eq!(
+        c.restore_state(0, gens.clone(), ents.clone()),
+        Err(RestoreError::NotFresh)
+    );
+    // Bad: generation mismatch, out-of-range slot, unsorted ids.
+    let mut d: World<Body> = World::new(3);
+    let mut bad = gens.clone();
+    bad[0] += 1;
+    assert_eq!(
+        d.restore_state(1, bad, ents.clone()),
+        Err(RestoreError::BadEntities)
+    );
+    assert_eq!(
+        d.restore_state(1, vec![], ents.clone()),
+        Err(RestoreError::BadEntities)
+    );
+    let mut rev = ents.clone();
+    rev.reverse();
+    assert_eq!(
+        d.restore_state(1, gens, rev),
+        Err(RestoreError::BadEntities)
+    );
+    assert_eq!(d.tick(), 0);
+    assert!(d.is_empty());
+}
+
+#[test]
+fn canonical_bytes_are_the_hashed_fields() {
+    let b = Body::new(2, 3);
+    let mut want = Fx::from_int(2).to_bits().to_le_bytes().to_vec();
+    want.extend_from_slice(&Fx::from_int(3).to_bits().to_le_bytes());
+    assert_eq!(canonical_bytes(&b), want);
+}

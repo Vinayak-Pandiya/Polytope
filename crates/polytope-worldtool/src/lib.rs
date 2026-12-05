@@ -23,6 +23,7 @@ use polytope_voxel::{LocalPos, Section, SectionIndex};
 use polytope_worldgen::{ChunkDescriptor, Generator};
 
 pub mod persist;
+pub mod persister;
 
 /// Generated sections of one chunk, `worldgen(descriptor, section_index)`.
 ///

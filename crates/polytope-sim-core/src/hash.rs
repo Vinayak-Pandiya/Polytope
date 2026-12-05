@@ -96,13 +96,27 @@ pub const CHUNK_INDEX: u32 = 0;
 #[derive(Debug)]
 pub struct FieldSink {
     hasher: blake3::Hasher,
+    /// When set, every byte written is also kept (see [`canonical_bytes`]).
+    capture: Option<Vec<u8>>,
 }
 
 impl FieldSink {
     fn tagged(tag: u8) -> FieldSink {
         let mut hasher = blake3::Hasher::new();
         hasher.update(&[tag]);
-        FieldSink { hasher }
+        FieldSink {
+            hasher,
+            capture: None,
+        }
+    }
+
+    /// Every field write goes through here, so the hashed bytes and the
+    /// captured bytes cannot differ.
+    fn put(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        if let Some(c) = &mut self.capture {
+            c.extend_from_slice(bytes);
+        }
     }
 
     fn finish(self) -> Hash {
@@ -110,46 +124,56 @@ impl FieldSink {
     }
 
     fn hash(&mut self, value: &Hash) {
-        self.hasher.update(value);
+        self.put(value);
     }
 
     pub fn u64(&mut self, value: u64) {
-        self.hasher.update(&value.to_le_bytes());
+        self.put(&value.to_le_bytes());
     }
 
     pub fn i64(&mut self, value: i64) {
-        self.hasher.update(&value.to_le_bytes());
+        self.put(&value.to_le_bytes());
     }
 
     pub fn u32(&mut self, value: u32) {
-        self.hasher.update(&value.to_le_bytes());
+        self.put(&value.to_le_bytes());
     }
 
     pub fn i32(&mut self, value: i32) {
-        self.hasher.update(&value.to_le_bytes());
+        self.put(&value.to_le_bytes());
     }
 
     pub fn u16(&mut self, value: u16) {
-        self.hasher.update(&value.to_le_bytes());
+        self.put(&value.to_le_bytes());
     }
 
     pub fn i16(&mut self, value: i16) {
-        self.hasher.update(&value.to_le_bytes());
+        self.put(&value.to_le_bytes());
     }
 
     pub fn u8(&mut self, value: u8) {
-        self.hasher.update(&[value]);
+        self.put(&[value]);
     }
 
     pub fn i8(&mut self, value: i8) {
-        self.hasher.update(&value.to_le_bytes());
+        self.put(&value.to_le_bytes());
     }
 
     /// One byte, `0` or `1`. Spelled out rather than cast so the encoding is a
     /// decision rather than an accident of the representation.
     pub fn bool(&mut self, value: bool) {
-        self.hasher.update(&[u8::from(value)]);
+        self.put(&[u8::from(value)]);
     }
+}
+
+/// The exact field bytes `component` feeds a leaf hash after the tag and id:
+/// the component's canonical encoding, for snapshots (SPEC 10.1). A loader
+/// decodes them with the component's own decoder.
+pub fn canonical_bytes<C: CanonicalHash>(component: &C) -> Vec<u8> {
+    let mut sink = FieldSink::tagged(TAG_LEAF);
+    sink.capture = Some(Vec::new());
+    component.hash_canonical(&mut sink);
+    sink.capture.unwrap_or_default()
 }
 
 /// A component that can be hashed into a leaf, with its field order declared
