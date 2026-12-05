@@ -305,7 +305,17 @@ const DECLARED_INTERNAL_EDGES: &[(&str, &[&str])] = &[
     ("polytope-ui", &[]),
     (
         "polytope-bridge",
-        &["polytope-sim-core", "polytope-voxel", "polytope-mesh"],
+        &[
+            "polytope-sim-core",
+            "polytope-voxel",
+            "polytope-mesh",
+            // The bridge owns the sim side (SPEC.md 11.2), including building
+            // the generated world the sim thread runs on (`worldgen_source`:
+            // C8's layout + the worldgen-backed SectionSource), so presentation
+            // crates never depend on worldgen or worldtool themselves.
+            "polytope-worldgen",
+            "polytope-worldtool",
+        ],
     ),
     (
         "polytope-client",

@@ -10,24 +10,190 @@
 //! Targeting raycasts are `f32` and live here. The resolved target becomes an
 //! integer voxel coordinate before it becomes an input command.
 //!
-//! For now this is only the proof of the Bevy pin (PLAN.md A3): a window and a
-//! clear colour. No sim state ever goes in Bevy's ECS (invariant 9).
+//! # Architecture
+//!
+//! The sim runs on the bridge's own thread at 30 Hz, driven by an
+//! `Instant`-backed clock ([`clock`]); Bevy's `Time` is used only for camera
+//! movement. Per frame (`Update`, chained): `pump_bridge` drains tick outputs
+//! (decoding section copies, queueing remeshes, recording entity snapshots),
+//! `request_sections` streams the surface band around the camera,
+//! `remesh` meshes a bounded number of dirty sections, and
+//! `interpolate_entities` places entity markers by the sim's timeline
+//! ([`interp`]). No sim state lives in the ECS (invariant 9): meshes and
+//! snapshot histories are copies.
+
+mod camera;
+mod clock;
+mod interp;
+mod world;
+
+use std::sync::Arc;
 
 use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, save_to_disk};
+use polytope_bridge::{Bridge, BridgeConfig, Clock, VoxelCoord, worldgen_source};
+
+use camera::FlyCamera;
+use clock::InstantClock;
+use world::{Sim, Streaming, ViewRadius};
+
+const USAGE: &str = "usage: polytope-client [--seed N] [--chunk K] [--radius SECTIONS] \
+     [--cam X,Y,Z,YAW_DEG,PITCH_DEG] [--screenshot FILE.png]";
+
+struct Args {
+    seed: u64,
+    chunk: u32,
+    radius: i32,
+    cam: [f32; 5],
+    screenshot: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        seed: 42,
+        chunk: 0,
+        radius: 8,
+        // Mid-chunk, above the surface band, looking over the terrain.
+        cam: [512.0, 140.0, 600.0, 0.0, -25.0],
+        screenshot: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(flag) = it.next() {
+        let mut val = || it.next().ok_or(format!("{flag} needs a value"));
+        let bad = |what: &str| format!("{flag}: bad {what}");
+        match flag.as_str() {
+            "--seed" => a.seed = val()?.parse().map_err(|_| bad("seed"))?,
+            "--chunk" => a.chunk = val()?.parse().map_err(|_| bad("chunk"))?,
+            "--radius" => a.radius = val()?.parse().map_err(|_| bad("radius"))?,
+            "--screenshot" => a.screenshot = Some(val()?),
+            "--cam" => {
+                let v: Vec<f32> = val()?.split(',').filter_map(|s| s.parse().ok()).collect();
+                a.cam = v.try_into().map_err(|_| bad("camera (want 5 numbers)"))?;
+            }
+            _ => return Err(format!("unknown argument {flag}")),
+        }
+    }
+    Ok(a)
+}
+
+/// `--screenshot`: save once loading has been idle for a while, then exit.
+#[derive(Resource)]
+struct ScreenshotTo {
+    file: String,
+    frame: u32,
+    saved_at: Option<u32>,
+}
+
+fn screenshot(
+    mut commands: Commands,
+    mut shot: ResMut<ScreenshotTo>,
+    st: Res<Streaming>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    shot.frame += 1;
+    match shot.saved_at {
+        None if st.idle_frames >= 30 || shot.frame >= 3000 => {
+            info!(
+                "screenshot after {} frames: {} sections, {} meshes",
+                shot.frame, st.sections_loaded, st.meshes_built
+            );
+            commands
+                .spawn(Screenshot::primary_window())
+                .observe(save_to_disk(shot.file.clone()));
+            shot.saved_at = Some(shot.frame);
+        }
+        Some(at) if shot.frame >= at + 30 => {
+            exit.write(AppExit::Success);
+        }
+        _ => {}
+    }
+}
 
 fn main() {
-    App::new()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Polytope".into(),
-                ..default()
-            }),
+    let args = parse_args().unwrap_or_else(|e| {
+        eprintln!("error: {e}\n{USAGE}");
+        std::process::exit(2);
+    });
+    let Some(source) = worldgen_source(args.seed, args.chunk) else {
+        eprintln!(
+            "error: chunk {} is outside the initial world\n{USAGE}",
+            args.chunk
+        );
+        std::process::exit(2);
+    };
+    let clock = Arc::new(InstantClock::new());
+    let origin = clock.now_nanos();
+    // Stand-in actor (F3 replaces it with the player), floating near the camera.
+    let [cx, _, cz, ..] = args.cam;
+    let bridge = Bridge::start(BridgeConfig {
+        seed: args.seed,
+        source,
+        actors: vec![VoxelCoord::new(cx as i32 + 6, 110, cz as i32 - 20)],
+        clock: clock.clone(),
+    });
+
+    let [x, y, z, yaw, pitch] = args.cam;
+    let mut app = App::new();
+    app.add_plugins(DefaultPlugins.set(WindowPlugin {
+        primary_window: Some(Window {
+            title: "Polytope".into(),
             ..default()
-        }))
-        .insert_resource(ClearColor(Color::srgb(0.08, 0.10, 0.14)))
-        .add_systems(Startup, |mut commands: Commands| {
-            // The clear colour is drawn by a camera's render pass.
-            commands.spawn(Camera2d);
+        }),
+        ..default()
+    }))
+    .insert_resource(ClearColor(Color::srgb(0.53, 0.72, 0.92)))
+    .insert_resource(Sim {
+        bridge,
+        clock,
+        origin,
+    })
+    .insert_resource(ViewRadius(args.radius))
+    .init_resource::<Streaming>()
+    .add_systems(
+        Startup,
+        (world::setup_palette, move |mut commands: Commands| {
+            commands.spawn((
+                Camera3d::default(),
+                Transform::from_xyz(x, y, z),
+                FlyCamera {
+                    yaw: yaw.to_radians(),
+                    pitch: pitch.to_radians(),
+                    speed: 40.0,
+                },
+                AmbientLight {
+                    brightness: 700.0,
+                    ..default()
+                },
+            ));
+            // Flat: no shadows, one fixed direction.
+            commands.spawn((
+                DirectionalLight {
+                    illuminance: 9_000.0,
+                    shadow_maps_enabled: false,
+                    ..default()
+                },
+                Transform::from_xyz(0.4, 1.0, 0.3).looking_at(Vec3::ZERO, Vec3::Y),
+            ));
+        }),
+    )
+    .add_systems(
+        Update,
+        (
+            camera::fly_camera,
+            world::pump_bridge,
+            world::request_sections,
+            world::remesh,
+            world::interpolate_entities,
+        )
+            .chain(),
+    );
+    if let Some(file) = args.screenshot {
+        app.insert_resource(ScreenshotTo {
+            file,
+            frame: 0,
+            saved_at: None,
         })
-        .run();
+        .add_systems(Update, screenshot.after(world::remesh));
+    }
+    app.run();
 }

@@ -4560,6 +4560,7 @@ dependencies = [
  "polytope-sim-core",
  "polytope-voxel",
  "polytope-worldgen",
+ "polytope-worldtool",
 ]
 
 [[package]]

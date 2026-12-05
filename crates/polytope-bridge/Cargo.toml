@@ -18,8 +18,8 @@ polytope-voxel.workspace = true
 # The mesher takes a sampled field, not a section (SPEC.md 9.3), so turning one
 # into the other needs both sides -- which is this crate's whole job.
 polytope-mesh.workspace = true
-
-[dev-dependencies]
-# Real terrain for the meshing tests (never a normal dependency: the bridge
-# has no business generating worlds).
+# The bridge owns the sim side of the world, including which generated chunk
+# the sim thread is built on (SPEC.md 11.2; `worldgen_source`). Presentation
+# crates never see these two, only the boxed `SectionSource`.
 polytope-worldgen.workspace = true
+polytope-worldtool.workspace = true
