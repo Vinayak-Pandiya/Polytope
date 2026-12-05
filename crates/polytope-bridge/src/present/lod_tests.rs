@@ -4,9 +4,8 @@
 use super::*;
 use polytope_mesh::{LodRegion, SectionBox, select_regions, skirt_depths};
 use polytope_voxel::Voxel;
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::sync::OnceLock;
-use std::time::Instant;
 
 // ---- the test terrain: reference v3, 16 x 16 sections wide (the period), sections y 8..24 ----
 
@@ -32,6 +31,11 @@ const WORLD: SectionBox = SectionBox {
     min: [-32, 0, -32],
     max: [64, 32, 64],
 };
+
+/// (`powi` is a libm call, which the lint keeps out of this subtree.)
+fn sq(x: f64) -> f64 {
+    x * x
+}
 
 // ---- level 0 is the bordered section mesh ----
 
@@ -62,7 +66,7 @@ fn sphere_sections(n: usize, c: [f64; 3], radius: f64) -> Vec<Section> {
             for sx in 0..n {
                 let o = [sx, sy, sz].map(|v| v as f64 * 32.0);
                 let dens = |p: [f64; 3]| {
-                    let d = (0..3).map(|i| (p[i] - c[i]).powi(2)).sum::<f64>().sqrt();
+                    let d = (0..3).map(|i| sq(p[i] - c[i])).sum::<f64>().sqrt();
                     (128.0 + 64.0 * (radius - d)).clamp(0.0, 255.0) as u8
                 };
                 // Distance range over the section's box decides uniform ones.
@@ -139,7 +143,7 @@ fn every_level_meshes_a_closed_sphere_within_half_a_voxel() {
         assert!(open.is_empty(), "level {level}: {} open edges", open.len());
         let (mut sum, mut max, mut cnt) = (0.0f64, 0.0f64, 0usize);
         for p in &w.pts {
-            let d = ((0..3).map(|i| (p[i] - c[i]).powi(2)).sum::<f64>().sqrt() - radius).abs();
+            let d = ((0..3).map(|i| sq(p[i] - c[i])).sum::<f64>().sqrt() - radius).abs();
             (sum, max, cnt) = (sum + d, max.max(d), cnt + 1);
         }
         println!(
@@ -165,7 +169,7 @@ struct RTri {
 
 struct Scene {
     tris: Vec<RTri>,
-    grid: HashMap<[i32; 3], Vec<u32>>,
+    grid: BTreeMap<[i32; 3], Vec<u32>>,
     lo: V3,
     hi: V3,
 }
@@ -196,7 +200,7 @@ enum Hit {
 
 impl Scene {
     fn new(tris: Vec<RTri>) -> Self {
-        let mut grid: HashMap<[i32; 3], Vec<u32>> = HashMap::new();
+        let mut grid: BTreeMap<[i32; 3], Vec<u32>> = BTreeMap::new();
         let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
         for (i, t) in tris.iter().enumerate() {
             let (mut a, mut b) = ([f64::MAX; 3], [f64::MIN; 3]);
@@ -360,8 +364,8 @@ fn patch_vertices() -> &'static Vec<V3> {
 /// Region meshes are cached across cameras: terrain only, and with skirts by depth.
 #[derive(Default)]
 struct Meshes {
-    base: HashMap<LodRegion, usize>, // terrain vertex count
-    skirted: HashMap<(LodRegion, [u32; 6]), MeshData>,
+    base: BTreeMap<LodRegion, usize>, // terrain vertex count
+    skirted: BTreeMap<(LodRegion, [u32; 6]), MeshData>,
 }
 
 impl Meshes {
@@ -500,7 +504,7 @@ fn no_ray_passes_through_a_lod_seam() {
                 v[1],
                 v[2] + tile(cam[2], rng.next()),
             ];
-            let dist = (0..3).map(|k| (p[k] - cam[k]).powi(2)).sum::<f64>().sqrt();
+            let dist = (0..3).map(|k| sq(p[k] - cam[k])).sum::<f64>().sqrt();
             if !(5.0..=1000.0).contains(&dist) {
                 continue;
             }
@@ -567,65 +571,4 @@ fn no_ray_passes_through_a_lod_seam() {
         miss == 0,
         "{miss} of {rays} rays through a seam, e.g. {worst:#?}"
     );
-}
-
-// ---- reports ----
-
-fn median(mut v: Vec<f64>) -> f64 {
-    v.sort_by(f64::total_cmp);
-    v[v.len() / 2]
-}
-
-#[test]
-#[ignore = "report: cargo test -p polytope-bridge --release lod_report -- --ignored --nocapture"]
-fn lod_report() {
-    // One surface region per level, around the first surface section of the
-    // column (4, _, 4) (global section y: world y = 32 * (y - 16) m).
-    let sy = (8..24)
-        .find(|&y| {
-            terrain_section([4, y, 4]).unwrap().representation()
-                != polytope_voxel::Representation::Uniform
-        })
-        .unwrap();
-    println!("level | voxel m | region m | triangles | mesh ms (median of 5)");
-    for level in 0..=5u8 {
-        let size = 1i64 << level;
-        let min = [4, sy, 4].map(|v: i64| v.div_euclid(size) * size);
-        let r = LodRegion { level, min };
-        let mut ms = Vec::new();
-        let mut tris = 0;
-        for _ in 0..5 {
-            let t = Instant::now();
-            let m = mesh_region(&r, [[0.0; 3]; 2], terrain_section);
-            ms.push(t.elapsed().as_secs_f64() * 1e3);
-            tris = m.indices.len() / 3;
-        }
-        println!(
-            "{level} | {} | {} | {tris} | {:.2}",
-            r.voxel_size(),
-            r.extent(),
-            median(ms)
-        );
-    }
-    // A full 1 km view: selection, meshing every leaf, triangle total.
-    for cam in [[256.0, 530.0, 256.0], [700.0, 600.0, 300.0]] {
-        let t = Instant::now();
-        let leaves = select_regions(cam, 1000.0, BASE, &WORLD);
-        let sel = t.elapsed().as_secs_f64() * 1e3;
-        let t = Instant::now();
-        let (mut tris, mut skirt) = (0usize, 0usize);
-        let mut per_level = [0usize; 6];
-        for l in &leaves {
-            let m = mesh_region(l, skirt_depths(l, &leaves), terrain_section);
-            tris += m.indices.len() / 3;
-            per_level[usize::from(l.level)] += m.indices.len() / 3;
-            skirt += m.indices.len() / 3;
-        }
-        let _ = skirt;
-        println!(
-            "camera {cam:?}: {} leaves, selection {sel:.2} ms, meshing all {:.0} ms, {tris} triangles, by level {per_level:?}",
-            leaves.len(),
-            t.elapsed().as_secs_f64() * 1e3
-        );
-    }
 }
