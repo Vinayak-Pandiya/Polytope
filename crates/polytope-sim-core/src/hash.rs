@@ -272,7 +272,8 @@ fn subtree_path(leaves: &[Hash], mut index: usize) -> Vec<Hash> {
 }
 
 /// The [`subtree_root`] implied by `leaf` at `index` of `count` leaves, or
-/// `None` if `siblings` is too short or too long for that shape.
+/// `None` if `count` is zero, `index` is not below `count`, or `siblings` is
+/// too short or too long for that shape.
 ///
 /// Walks the same level structure the builder did, deriving from `index` and
 /// `count` whether each level had a sibling.
@@ -282,6 +283,9 @@ fn subtree_root_from_path(
     mut count: u32,
     siblings: &[Hash],
 ) -> Option<Hash> {
+    if count == 0 || index >= count {
+        return None;
+    }
     let mut current = leaf;
     let mut siblings = siblings.iter();
     while count > 1 {
@@ -638,5 +642,24 @@ impl<C: CanonicalHash> World<C> {
             chunk_count: 1,
             chunk_siblings: subtree_path(&chunk_roots, 0),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A proof's position and count are checked: an index outside its count,
+    /// or a zero count, fails; the in-range shapes still walk.
+    #[test]
+    fn subtree_path_rejects_positions_outside_the_count() {
+        let leaf = [7u8; 32];
+        assert_eq!(subtree_root_from_path(leaf, 0, 1, &[]), Some(leaf));
+        assert_eq!(subtree_root_from_path(leaf, 12345, 1, &[]), None);
+        assert_eq!(subtree_root_from_path(leaf, 1, 1, &[]), None);
+        assert_eq!(subtree_root_from_path(leaf, 0, 0, &[]), None);
+        assert_eq!(subtree_root_from_path(leaf, 3, 3, &[[0; 32]; 2]), None);
+        // Index 2 of 3: no level-0 sibling (leaf 3 is past the end), one at level 1.
+        assert!(subtree_root_from_path(leaf, 2, 3, &[[0; 32]; 1]).is_some());
     }
 }

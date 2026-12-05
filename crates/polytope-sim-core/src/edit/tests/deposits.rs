@@ -279,6 +279,18 @@ fn deposit_proofs_verify_and_reject_tampering() {
             f(&mut q);
             assert_ne!(q.world_root(want), Some(root), "tamper {k} accepted");
         }
+        // Position and count are checked, not just the path's siblings.
+        let mut q = p.clone();
+        q.leaf_count = 1;
+        q.leaf_index = 12345;
+        q.siblings.clear();
+        assert_eq!(q.world_root(want), None, "leaf index past a single leaf");
+        let mut q = p.clone();
+        q.chunk_position = q.chunk_count;
+        assert_eq!(q.world_root(want), None, "chunk position past the count");
+        let mut q = p.clone();
+        q.chunk_count = 0;
+        assert_eq!(q.world_root(want), None, "zero chunk count");
     }
     // A world without terrain proves nothing.
     let plain: World<super::Walker> = World::new(1);
