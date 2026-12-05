@@ -15,8 +15,15 @@
 //! | table       | key                                  | value                  |
 //! |-------------|--------------------------------------|------------------------|
 //! | `meta`      | `b"layout"`                          | layout version, 1 byte |
-//! | `snapshots` | chunk `u64` BE (8 bytes)             | Snapshot record bytes  |
+//! | `snapshots` | chunk `u64` BE ++ slot `u8` (9)      | Snapshot record bytes  |
+//! | `heads`     | chunk `u64` BE (8 bytes)             | Head record bytes      |
 //! | `deltas`    | chunk `u64` BE ++ tick `u64` BE (16) | DeltaRecord bytes      |
+//!
+//! A chunk has two snapshot **slots** (0 and 1) and a **head**: a small record,
+//! opaque here, naming the slot that is current. A new snapshot is written to
+//! the non-current slot (invisible: the head still names the old one), and only
+//! a later commit of the head makes it current. That switch is the single
+//! atomic promotion; see the persister for the protocol.
 //!
 //! `chunk` is the raw `ChunkId` value (a 1024 m chunk, never a 32 m section).
 //! SPEC 10 gives no key layout; this table is this crate's decision.
@@ -45,9 +52,20 @@ use std::fmt;
 /// Raw `ChunkId`; the store does not interpret it.
 pub type ChunkKey = u64;
 
-pub const LAYOUT_VERSION: u8 = 1;
+/// Version 2: two snapshot slots per chunk and the `heads` table.
+pub const LAYOUT_VERSION: u8 = 2;
 
-pub fn snapshot_key(chunk: ChunkKey) -> [u8; 8] {
+/// Snapshot slots per chunk.
+pub const SNAPSHOT_SLOTS: u8 = 2;
+
+pub fn snapshot_key(chunk: ChunkKey, slot: u8) -> [u8; 9] {
+    let mut k = [0u8; 9];
+    k[..8].copy_from_slice(&chunk.to_be_bytes());
+    k[8] = slot;
+    k
+}
+
+pub fn head_key(chunk: ChunkKey) -> [u8; 8] {
     chunk.to_be_bytes()
 }
 
@@ -66,6 +84,8 @@ pub enum StoreError {
         last: u64,
         tick: u64,
     },
+    /// A snapshot slot `>= SNAPSHOT_SLOTS`.
+    BadSlot(u8),
     /// The file's layout version is not [`LAYOUT_VERSION`].
     LayoutVersion(u8),
     /// The backend failed (I/O, corruption); message only, no redb types leak.
@@ -79,6 +99,7 @@ impl fmt::Display for StoreError {
                 f,
                 "delta tick {tick} for chunk {chunk} is not above the logged tick {last}"
             ),
+            Self::BadSlot(s) => write!(f, "snapshot slot {s} out of range"),
             Self::LayoutVersion(v) => {
                 write!(f, "store layout version {v}, expected {LAYOUT_VERSION}")
             }
@@ -90,8 +111,11 @@ impl fmt::Display for StoreError {
 impl std::error::Error for StoreError {}
 
 pub trait ChunkStore {
-    /// Queue replacing the chunk's snapshot.
-    fn put_snapshot(&mut self, chunk: ChunkKey, bytes: &[u8]);
+    /// Queue replacing the chunk's snapshot in `slot` (`< SNAPSHOT_SLOTS`;
+    /// commit fails otherwise).
+    fn put_snapshot(&mut self, chunk: ChunkKey, slot: u8, bytes: &[u8]);
+    /// Queue replacing the chunk's head record.
+    fn put_head(&mut self, chunk: ChunkKey, bytes: &[u8]);
     /// Queue a delta record at `tick` (see "Append order").
     fn append_delta(&mut self, chunk: ChunkKey, tick: u64, bytes: &[u8]);
     /// Queue deleting the chunk's deltas with tick `<= tick` (compaction).
@@ -101,22 +125,25 @@ pub trait ChunkStore {
     /// Drop the queue without applying it.
     fn discard(&mut self);
 
-    /// Committed snapshot bytes, if any.
-    fn get_snapshot(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Committed snapshot bytes in `slot`, if any.
+    fn get_snapshot(&self, chunk: ChunkKey, slot: u8) -> Result<Option<Vec<u8>>, StoreError>;
+    /// Committed head record bytes, if any.
+    fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError>;
     /// Committed deltas with tick `>= from_tick`, ascending by tick.
     fn deltas_from(
         &self,
         chunk: ChunkKey,
         from_tick: u64,
     ) -> Result<Vec<(u64, Vec<u8>)>, StoreError>;
-    /// Chunks holding a snapshot or any delta, ascending, no duplicates.
+    /// Chunks holding a snapshot, head or any delta, ascending, no duplicates.
     fn chunks(&self) -> Result<Vec<ChunkKey>, StoreError>;
 }
 
 /// A queued write, shared by the backends.
 #[derive(Debug, Clone)]
 pub(crate) enum Op {
-    Snapshot(ChunkKey, Vec<u8>),
+    Snapshot(ChunkKey, u8, Vec<u8>),
+    Head(ChunkKey, Vec<u8>),
     Delta(ChunkKey, u64, Vec<u8>),
     DeleteThrough(ChunkKey, u64),
 }

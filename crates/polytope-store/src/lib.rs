@@ -20,10 +20,13 @@ mod store_tests;
 
 pub use memory_store::InMemoryStore;
 pub use redb_store::RedbStore;
-pub use store::{ChunkKey, ChunkStore, LAYOUT_VERSION, StoreError, delta_key, snapshot_key};
+pub use store::{
+    ChunkKey, ChunkStore, LAYOUT_VERSION, SNAPSHOT_SLOTS, StoreError, delta_key, head_key,
+    snapshot_key,
+};
 
 pub use record::{
     DELTA_VERSION, DEPOSIT_COUNTER_VERSION, DEPOSIT_SET_VERSION, DeltaRecord, DepositCounter,
-    DepositSet, KIND_DELTA, KIND_DEPOSIT_COUNTER, KIND_DEPOSIT_SET, KIND_SNAPSHOT, MAX_DELTA_BODY,
-    RecordError, SNAPSHOT_VERSION, Snapshot,
+    DepositSet, HEAD_VERSION, Head, KIND_DELTA, KIND_DEPOSIT_COUNTER, KIND_DEPOSIT_SET, KIND_HEAD,
+    KIND_SNAPSHOT, MAX_DELTA_BODY, RecordError, SNAPSHOT_VERSION, SlotRef, Snapshot,
 };

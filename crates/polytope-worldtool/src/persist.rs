@@ -48,6 +48,16 @@ pub enum PersistError {
     NotFresh,
     /// The snapshot names a different descriptor than the one supplied.
     DescriptorMismatch,
+    /// The chunk was saved under a different world seed.
+    SeedMismatch {
+        saved: u64,
+        given: u64,
+    },
+    /// A snapshot slot named by the head holds no record.
+    MissingSnapshot(u8),
+    /// A snapshot slot's bytes do not match the checksum (or tick) the head
+    /// recorded when it was promoted.
+    Checksum(u8),
     /// A section that passed the store's check but not voxel's (cannot happen
     /// unless the two disagree; kept so it can never be a panic).
     Section(DecodeError),
