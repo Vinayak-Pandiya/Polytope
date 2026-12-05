@@ -140,6 +140,19 @@ Gene values will be `FxSmall` (Q16.16) at M3 — keep gene ranges representable.
 volume stage must stay a sampled scalar field the resolution-agnostic mesher can consume.
 Genome serialization must be canonical for M3's content addressing.
 
+### 3.11 Aquatic and flying organisms, and capability traits — owner direction 2026-12-05
+
+The same engine will generate underwater and flying organisms, not only walkers
+(Vivarium PLAN phase 6). Engine consequences to keep open now, none built in M1:
+- the voxel world needs a fluid notion (a water material and per-voxel or per-region
+  water presence that the sim can query) — do not assume "air or solid" is the whole
+  material model; materials stay a table (MaterialId), never a boolean;
+- collision from the voxel field (3.2) must serve swimmers and flyers, not just
+  ground contact; the M2 kinematic scaffold must not bake in "always on the ground";
+- creature capabilities (max step, gap span, slope, swim depth, flight ceiling) are
+  explicit per-creature values derived from the genome and become racial abilities
+  and disabilities; navigation is capability-aware routing, not one path for all.
+
 ---
 
 ## 4. Decisions that look right locally and are wrong globally
