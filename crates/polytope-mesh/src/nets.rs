@@ -32,6 +32,21 @@ fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 /// Naive Surface Nets: one vertex per grid cell the surface crosses, one quad
 /// per sign-changing grid edge whose four cells all exist.
 pub fn surface_nets(f: &Field) -> MeshData {
+    nets(f, None)
+}
+
+/// [`surface_nets`] keeping only the quads whose sign-changing edge starts at
+/// a sample `p` with `own_min <= p < own_max` on every axis (sample indices),
+/// and only the vertices those quads use, in their original order. Cells and
+/// quads are computed exactly as in the whole-field mesh, so tiling a field
+/// with owned ranges that partition it yields the same triangles as meshing
+/// it whole: that is how neighbouring sections share a border without a gap
+/// or a double face.
+pub fn surface_nets_owned(f: &Field, own_min: [usize; 3], own_max: [usize; 3]) -> MeshData {
+    nets(f, Some((own_min, own_max)))
+}
+
+fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
     let [nx, ny, nz] = f.dims;
     let n = nx * ny * nz;
     assert!(f.density.len() == n && f.material.len() == n, "field size");
@@ -128,6 +143,9 @@ pub fn surface_nets(f: &Field) -> MeshData {
                 // lie at lower x/z/y). (u, v, axis) is a cyclic permutation,
                 // so c00, c10, c11, c01 is counter-clockwise seen from +axis.
                 let p = [x, y, z];
+                if own.is_some_and(|(lo, hi)| (0..3).any(|i| p[i] < lo[i] || p[i] >= hi[i])) {
+                    continue;
+                }
                 for axis in 0..3 {
                     let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
                     let lo = mask & 1 == 1;
@@ -171,7 +189,30 @@ pub fn surface_nets(f: &Field) -> MeshData {
             }
         }
     }
+    if own.is_some() {
+        drop_unused_vertices(&mut out);
+    }
     out
+}
+
+fn drop_unused_vertices(m: &mut MeshData) {
+    let mut new_id = vec![u32::MAX; m.positions.len()];
+    for &i in &m.indices {
+        new_id[i as usize] = 0;
+    }
+    for (keep, id) in new_id.iter_mut().filter(|id| **id == 0).enumerate() {
+        *id = keep as u32;
+    }
+    fn keep_used<T>(v: &mut Vec<T>, new_id: &[u32]) {
+        let mut ids = new_id.iter();
+        v.retain(|_| ids.next().is_some_and(|&id| id != u32::MAX));
+    }
+    keep_used(&mut m.positions, &new_id);
+    keep_used(&mut m.normals, &new_id);
+    keep_used(&mut m.materials, &new_id);
+    for ix in &mut m.indices {
+        *ix = new_id[*ix as usize];
+    }
 }
 
 #[cfg(test)]

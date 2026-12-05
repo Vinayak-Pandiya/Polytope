@@ -210,6 +210,26 @@ impl Section {
         self.get_index(pos.index())
     }
 
+    /// Calls `f(x, y, z, voxel)` for every voxel of the inclusive box
+    /// `min..=max`, in scan order (x fastest, then z, then y). The bulk read:
+    /// the representation is matched once, not per voxel as 32,768
+    /// [`Section::get`] calls would. An empty box (`min > max` on an axis)
+    /// visits nothing; `max` past the section is a bug and panics.
+    pub fn for_each_in_box(&self, min: [u8; 3], max: [u8; 3], f: impl FnMut(u8, u8, u8, Voxel)) {
+        assert!(
+            max.iter().all(|&m| m < SECTION_EDGE),
+            "box past the section"
+        );
+        match &self.repr {
+            Repr::Uniform(v) => walk_box(min, max, |_| *v, f),
+            Repr::Paletted { palette, words } => {
+                let bits = bits_for(palette.len());
+                walk_box(min, max, |i| palette[read(words, bits, i)], f);
+            }
+            Repr::Dense(voxels) => walk_box(min, max, |i| voxels[i], f),
+        }
+    }
+
     /// Writes one voxel. A write of the value already there changes nothing,
     /// representation included.
     pub fn set(&mut self, pos: LocalPos, voxel: Voxel) {
@@ -439,6 +459,22 @@ impl Section {
                 .map(|&n| palette[usize::from(n)])
                 .collect(),
             _ => (0..SECTION_VOLUME).map(|i| self.get_index(i)).collect(),
+        }
+    }
+}
+
+fn walk_box(
+    min: [u8; 3],
+    max: [u8; 3],
+    at: impl Fn(usize) -> Voxel,
+    mut f: impl FnMut(u8, u8, u8, Voxel),
+) {
+    for y in min[1]..=max[1] {
+        for z in min[2]..=max[2] {
+            let row = (usize::from(y) * 32 + usize::from(z)) * 32;
+            for x in min[0]..=max[0] {
+                f(x, y, z, at(row + usize::from(x)));
+            }
         }
     }
 }
