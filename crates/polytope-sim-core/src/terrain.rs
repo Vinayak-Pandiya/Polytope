@@ -168,6 +168,25 @@ impl Terrain {
         section.canonical().to_vec()
     }
 
+    /// Materialized (edited) section indices, ascending. What a snapshot
+    /// stores (`SPEC.md` 10.1).
+    pub fn materialized_indices(&self) -> Vec<SectionIndex> {
+        self.voxels.borrow().indices().collect()
+    }
+
+    /// Installs `section` as the materialized content of `index`: the load
+    /// path of a snapshot. The caller verifies the resulting root.
+    pub fn install_section(&mut self, index: SectionIndex, section: Section) {
+        self.voxels.get_mut().insert(index, section);
+    }
+
+    /// Every deposit counter, ascending id.
+    pub fn deposit_counters(&self) -> impl Iterator<Item = (DepositId, u32)> + '_ {
+        self.deposits
+            .iter()
+            .map(|(&id, &remaining)| (id, remaining))
+    }
+
     /// Remaining capacity of `id`, or `None` if it has never been mined.
     pub fn deposit(&self, id: DepositId) -> Option<u32> {
         self.deposits.get(&id).copied()

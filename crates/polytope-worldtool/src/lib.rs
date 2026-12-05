@@ -20,6 +20,8 @@ use polytope_sim_core::{Deposit, DepositId, SectionSource};
 use polytope_voxel::{LocalPos, Section, SectionIndex};
 use polytope_worldgen::{ChunkDescriptor, Generator};
 
+pub mod persist;
+
 /// Generated sections of one chunk, `worldgen(descriptor, section_index)`.
 ///
 /// `default_leaf` is the trait's naive one (hash of the generated canonical

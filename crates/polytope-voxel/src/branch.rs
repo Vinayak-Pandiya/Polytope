@@ -158,6 +158,19 @@ impl VoxelBranch {
         self.sections.get(&index)
     }
 
+    /// Materialized section indices, ascending: the declared order every
+    /// persisted sequence uses (`SPEC.md` 10).
+    pub fn indices(&self) -> impl Iterator<Item = SectionIndex> + '_ {
+        self.sections.keys().copied()
+    }
+
+    /// Installs `section` as the materialized content at `index` (loading a
+    /// snapshot), marking it dirty.
+    pub fn insert(&mut self, index: SectionIndex, section: Section) {
+        self.dirty.insert(index);
+        self.sections.insert(index, section);
+    }
+
     /// The section at `index` for editing, materialized from `generated` on
     /// first access. Marks it dirty whether or not it is then written.
     pub fn section_mut(

@@ -10,3 +10,11 @@
 //! derives on anything hashed or persisted as sim state (`SPEC.md` section
 //! 10.2). The backend holds opaque canonical bytes; sim state is rebuilt from
 //! them in declared key order, never in the backend's iteration order.
+
+mod record;
+
+pub use record::{
+    DELTA_VERSION, DEPOSIT_COUNTER_VERSION, DEPOSIT_SET_VERSION, DeltaRecord, DepositCounter,
+    DepositSet, KIND_DELTA, KIND_DEPOSIT_COUNTER, KIND_DEPOSIT_SET, KIND_SNAPSHOT, MAX_DELTA_BODY,
+    RecordError, SNAPSHOT_VERSION, Snapshot,
+};
