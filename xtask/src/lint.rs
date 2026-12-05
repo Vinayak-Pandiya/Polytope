@@ -149,6 +149,15 @@ const POLICY_OVERRIDES: &[(&str, Policy)] = &[
     // reproducible across all three platforms. See Policy::DeterminismRelevant
     // and AUDIT_DEFERRED below.
     ("crates/polytope-netsim", Policy::DeterminismRelevant),
+    // Presentation-side adapters in the bridge (PLAN.md E1): they sample sim
+    // sections into f32 fields for the mesher. The rest of the bridge keeps the
+    // float ban. DeterminismRelevant is the least permissive policy that
+    // allows `f32` (StrictF64 bans the type itself): floats legal, but
+    // HashMap, clocks, rng, threads and libm method names still rejected.
+    (
+        "crates/polytope-bridge/src/present",
+        Policy::DeterminismRelevant,
+    ),
 ];
 
 /// Crates excluded from the transitive dependency audit, with the deferral that
@@ -1176,6 +1185,12 @@ pub fn ",
             policy_for("crates/polytope-netsim/src/lib.rs"),
             Policy::DeterminismRelevant
         );
+        let present = policy_for("crates/polytope-bridge/src/present/mod.rs");
+        assert_eq!(present, Policy::DeterminismRelevant);
+        assert!(present.floats_permitted());
+        let lib = policy_for("crates/polytope-bridge/src/lib.rs");
+        assert_eq!(lib, Policy::Fixed);
+        assert!(!lib.floats_permitted());
     }
 
     fn graph(edges: &[(&str, &[&str])]) -> Graph {
