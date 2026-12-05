@@ -79,6 +79,9 @@ fn zero_area_report() {
     );
 }
 
+#[path = "lod_tests.rs"]
+mod lod_tests;
+
 // ---- E2: section borders ----
 
 use polytope_mesh::{Field as MeshField, surface_nets_owned};

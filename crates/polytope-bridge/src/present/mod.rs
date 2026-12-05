@@ -101,6 +101,9 @@ pub fn mesh_section_with_borders<'a>(
     )
 }
 
+pub use lod::mesh_region;
+mod lod;
+
 #[cfg(test)]
 mod region_tests;
 
