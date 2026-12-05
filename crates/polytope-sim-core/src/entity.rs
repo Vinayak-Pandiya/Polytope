@@ -94,6 +94,25 @@ impl Allocator {
         }
     }
 
+    /// Rebuilds the allocator from saved slot generations and the live ids
+    /// (ascending). A slot is free iff it is not live and not retired (`0`),
+    /// which is exactly the state `spawn`/`despawn` leave, so the next spawns
+    /// hand out the same ids as the saved world's would. `None` if a live id
+    /// does not match its slot.
+    pub(crate) fn restore(generations: Vec<u32>, live: &[EntityId]) -> Option<Allocator> {
+        let mut occupied = BTreeSet::new();
+        for id in live {
+            let g = generations.get(id.index() as usize)?;
+            if *g == 0 || *g != id.generation() || !occupied.insert(id.index()) {
+                return None;
+            }
+        }
+        let free = (0..generations.len() as u32)
+            .filter(|i| !occupied.contains(i) && generations[*i as usize] != 0)
+            .collect();
+        Some(Allocator { generations, free })
+    }
+
     /// The generation a slot would hand out next. Test and diagnostic use.
     pub(crate) fn generation_of(&self, index: u32) -> Option<u32> {
         self.generations.get(index as usize).copied()

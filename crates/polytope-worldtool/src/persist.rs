@@ -10,18 +10,31 @@
 //!
 //! # What a snapshot restores
 //!
-//! The voxel and deposit branches: the materialized sections and the deposit
-//! counters. Entities are not in a snapshot (SPEC 10.1 lists only sections and
-//! deposits), so [`restore_snapshot`] installs into a world the caller has
-//! already built with the right descriptor's source and entities, and the
-//! chunk-root check at the end is the proof the result is the saved chunk.
+//! Everything the chunk root covers: the materialized sections, the deposit
+//! counters, and (snapshot v2) the entities with their allocator slots, plus
+//! the tick. [`restore_snapshot`] installs into a *freshly constructed* world
+//! (no entities, tick 0, no materialized sections) built with the right
+//! descriptor's source; the chunk-root check at the end is the proof the result
+//! is the saved chunk. Components are stored as their canonical field bytes and
+//! rebuilt through [`Component::decode`].
+//!
+//! # The delta log is the full tick input
+//!
+//! A delta record's body is the exact `TickInput` bytes the sim consumed at
+//! `record.tick` (edits now; movement and anything else later), never a
+//! resolved edit (invariant 11). Ticks with an empty input have no record.
+//! `record.tick` is the world tick at which the input was consumed, i.e.
+//! `world.tick()` just before `advance_tick`; a snapshot at tick `T` is the
+//! state before tick `T`'s input, so replay starts at records `>= T`.
 //!
 //! # Class: sim
 //!
 //! As the rest of this crate: every source rule of the determinism lint applies.
 
-use polytope_sim_core::{CanonicalHash, DepositId, TickInput, World, decode_commands};
-use polytope_store::{DeltaRecord, DepositCounter, RecordError, Snapshot};
+use polytope_sim_core::{
+    CanonicalHash, DepositId, EntityId, RestoreError, TickInput, World, canonical_bytes,
+};
+use polytope_store::{DeltaRecord, DepositCounter, RecordError, Snapshot, StoreError};
 use polytope_voxel::{DecodeError, Section};
 use polytope_worldgen::ChunkDescriptor;
 
@@ -38,8 +51,28 @@ pub enum PersistError {
     /// A section that passed the store's check but not voxel's (cannot happen
     /// unless the two disagree; kept so it can never be a panic).
     Section(DecodeError),
-    /// The delta body is not a valid edit wire stream.
-    BadEditBody,
+    /// The store failed.
+    Store(StoreError),
+    /// A delta record whose tick disagrees with its key, or precedes the
+    /// world's tick.
+    BadLogOrder {
+        key: u64,
+        tick: u64,
+    },
+    /// `end_tick` is before the last replayed record.
+    EndBeforeLog {
+        end: u64,
+        at: u64,
+    },
+    /// A just-written snapshot did not read back as the live world's state
+    /// (the cause: decode or restore failure).
+    Verify(Box<PersistError>),
+    /// ... or restored to different roots.
+    VerifyMismatch,
+    /// `World::restore_state` refused (not fresh, or ids/slots inconsistent).
+    Restore(RestoreError),
+    /// A component's bytes did not decode (entity id).
+    BadComponent(u64),
     /// After installing everything, the chunk root is not the saved one.
     RootMismatch {
         saved: [u8; 32],
@@ -51,6 +84,13 @@ impl From<RecordError> for PersistError {
     fn from(e: RecordError) -> Self {
         PersistError::Record(e)
     }
+}
+
+/// A component that can be persisted: its canonical field bytes (the
+/// [`CanonicalHash`] fields, see [`canonical_bytes`]) decode back to it.
+/// `decode` must accept exactly what `canonical_bytes` produces.
+pub trait Component: CanonicalHash + Sized {
+    fn decode(bytes: &[u8]) -> Option<Self>;
 }
 
 /// The snapshot of `world`'s chunk at its current tick: every materialized
@@ -73,20 +113,28 @@ pub fn snapshot_world<C: CanonicalHash>(
             remaining,
         })
         .collect();
+    let slots = (0..world.slots() as u32)
+        .filter_map(|i| world.generation_of(i))
+        .collect();
+    let entities = world
+        .iter()
+        .map(|(id, c)| (id.to_bits(), canonical_bytes(c)))
+        .collect();
     Ok(Snapshot::new(
         world.tick(),
         world.chunk_root(),
         descriptor.hash(),
         sections,
         deposits,
-    )?)
+    )?
+    .with_entities(slots, entities)?)
 }
 
-/// Installs `snapshot` into a fresh `world` (built with `descriptor`'s source)
-/// and verifies the chunk root equals the saved one: the persistence gate
+/// Installs `snapshot` into a fresh `world` (built with `descriptor`'s source,
+/// no entities, tick 0), setting its tick to the snapshot's, and verifies the chunk root equals the saved one: the persistence gate
 /// (`SPEC.md` 10.1). On `RootMismatch` the world holds the loaded state and
 /// must be discarded.
-pub fn restore_snapshot<C: CanonicalHash>(
+pub fn restore_snapshot<C: Component>(
     world: &mut World<C>,
     descriptor: &ChunkDescriptor,
     snapshot: &Snapshot,
@@ -94,10 +142,23 @@ pub fn restore_snapshot<C: CanonicalHash>(
     if snapshot.descriptor_hash != descriptor.hash() {
         return Err(PersistError::DescriptorMismatch);
     }
-    let terrain = world.terrain_mut().ok_or(PersistError::NoTerrain)?;
+    let terrain = world.terrain().ok_or(PersistError::NoTerrain)?;
     if !terrain.materialized_indices().is_empty() || terrain.deposit_count() != 0 {
         return Err(PersistError::NotFresh);
     }
+    let mut entities = Vec::new();
+    for (id, bytes) in snapshot.entities() {
+        let c = C::decode(bytes).ok_or(PersistError::BadComponent(*id))?;
+        // Strict: the bytes must be what the component would re-encode to.
+        if canonical_bytes(&c) != *bytes {
+            return Err(PersistError::BadComponent(*id));
+        }
+        entities.push((EntityId::from_bits(*id), c));
+    }
+    world
+        .restore_state(snapshot.tick, snapshot.slots().to_vec(), entities)
+        .map_err(PersistError::Restore)?;
+    let terrain = world.terrain_mut().ok_or(PersistError::NoTerrain)?;
     for (index, bytes) in snapshot.sections() {
         let section = Section::from_canonical(bytes).map_err(PersistError::Section)?;
         terrain.install_section(*index, section);
@@ -115,18 +176,17 @@ pub fn restore_snapshot<C: CanonicalHash>(
     Ok(())
 }
 
-/// The delta record for tick `tick`'s edit input. An input with no commands
-/// has no record (an empty body is refused by the store).
+/// The delta record for the input consumed at `tick`. An empty input has no
+/// record (an empty body is refused by the store).
 pub fn delta_record(tick: u64, input: &TickInput) -> Result<DeltaRecord, PersistError> {
     Ok(DeltaRecord::new(tick, input.bytes().to_vec())?)
 }
 
-/// The tick input a delta record replays, checked to be a valid edit stream.
-pub fn delta_input(record: &DeltaRecord) -> Result<TickInput, PersistError> {
-    let input = TickInput::new(record.body().to_vec());
-    decode_commands(&input).map_err(|_| PersistError::BadEditBody)?;
-    Ok(input)
+/// The tick input a delta record replays: its bytes, uninterpreted (the sim's
+/// systems decode them, exactly as live).
+pub fn delta_input(record: &DeltaRecord) -> TickInput {
+    TickInput::new(record.body().to_vec())
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

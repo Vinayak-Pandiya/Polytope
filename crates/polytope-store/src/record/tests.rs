@@ -55,7 +55,21 @@ impl Rng {
         }
         let mut deposits = self.counters(4);
         deposits.dedup_by_key(|d| d.id);
-        Snapshot::new(self.next(), self.id(), self.id(), sections, deposits).unwrap()
+        let slots = (0..self.next() % 5).map(|_| self.next() as u32).collect();
+        let mut entities: Vec<(u64, Vec<u8>)> = (0..self.next() % 4)
+            .map(|_| {
+                (
+                    self.next(),
+                    (0..self.next() % 9).map(|_| self.next() as u8).collect(),
+                )
+            })
+            .collect();
+        entities.sort_by_key(|e| e.0);
+        entities.dedup_by_key(|e| e.0);
+        Snapshot::new(self.next(), self.id(), self.id(), sections, deposits)
+            .unwrap()
+            .with_entities(slots, entities)
+            .unwrap()
     }
 }
 
@@ -200,9 +214,9 @@ fn unknown_version_and_kind_are_refused_cleanly() {
         })
     );
     for (name, bytes) in samples() {
-        let mut v2 = bytes.clone();
-        v2[1] = 2;
-        assert!(!decodes(name, &v2), "{name} v2");
+        let mut v9 = bytes.clone();
+        v9[1] = 9;
+        assert!(!decodes(name, &v9), "{name} v9");
         let mut v0 = bytes.clone();
         v0[1] = 0;
         assert!(!decodes(name, &v0), "{name} v0");
@@ -277,7 +291,9 @@ fn snapshot_bytes(sections: &[(u16, &[u8])]) -> Vec<u8> {
         v.extend_from_slice(&(s.len() as u32).to_le_bytes());
         v.extend_from_slice(s);
     }
-    v.extend_from_slice(&0u32.to_le_bytes());
+    v.extend_from_slice(&0u32.to_le_bytes()); // deposits
+    v.extend_from_slice(&0u32.to_le_bytes()); // slots
+    v.extend_from_slice(&0u32.to_le_bytes()); // entities
     v
 }
 
@@ -398,13 +414,17 @@ fn golden_delta_record() {
 /// one deposit (32 x `AB`, 7).
 #[test]
 fn golden_snapshot() {
-    let mut want = vec![0x33, 0x01, 3, 0, 0, 0, 0, 0, 0, 0];
+    let mut want = vec![0x33, 0x02, 3, 0, 0, 0, 0, 0, 0, 0];
     want.extend_from_slice(&[0x01; 32]);
     want.extend_from_slice(&[0x02; 32]);
     want.extend_from_slice(&[1, 0, 0, 0, 0x02, 0x01, 5, 0, 0, 0, 1, 0, 1, 0, 255]);
     want.extend_from_slice(&[1, 0, 0, 0]);
     want.extend_from_slice(&[0xAB; 32]);
     want.extend_from_slice(&[7, 0, 0, 0]);
+    // Two allocator slots (generations 2 and 1), one entity: id 0x0000_0001_0000_0001,
+    // component bytes 9 8 7.
+    want.extend_from_slice(&[2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0]);
+    want.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 3, 0, 0, 0, 9, 8, 7]);
     let snap = Snapshot::new(
         3,
         [1; 32],
@@ -415,7 +435,55 @@ fn golden_snapshot() {
             remaining: 7,
         }],
     )
+    .unwrap()
+    .with_entities(vec![2, 1], vec![((1 << 32) | 1, vec![9, 8, 7])])
     .unwrap();
     assert_eq!(snap.encode(), want);
     assert_eq!(Snapshot::decode(&want), Ok(snap));
+}
+
+/// Snapshot v2: entity section round trips, keys must ascend, a v1 snapshot is
+/// refused by version, and truncation anywhere in the new section is refused.
+#[test]
+fn snapshot_v2_entity_section() {
+    let base = Snapshot::new(1, [1; 32], [2; 32], vec![], vec![]).unwrap();
+    let snap = base
+        .clone()
+        .with_entities(vec![1, 3, 0], vec![(9, vec![]), (2, vec![1, 2])])
+        .unwrap();
+    assert_eq!(snap.entities()[0].0, 2, "sorted by id");
+    assert_eq!(snap.slots(), &[1, 3, 0]);
+    let bytes = snap.encode();
+    assert_eq!(Snapshot::decode(&bytes), Ok(snap.clone()));
+    assert!(
+        base.clone()
+            .with_entities(vec![], vec![(2, vec![]), (2, vec![])])
+            .is_err()
+    );
+
+    // Hand-built unsorted entity ids.
+    let mut v = snapshot_bytes(&[]);
+    v.truncate(v.len() - 4);
+    v.extend_from_slice(&2u32.to_le_bytes());
+    for id in [5u64, 4] {
+        v.extend_from_slice(&id.to_le_bytes());
+        v.extend_from_slice(&0u32.to_le_bytes());
+    }
+    assert_eq!(Snapshot::decode(&v), Err(RecordError::NotAscending));
+
+    let mut v1 = bytes.clone();
+    v1[1] = 1;
+    assert_eq!(
+        Snapshot::decode(&v1),
+        Err(RecordError::UnknownVersion {
+            kind: KIND_SNAPSHOT,
+            version: 1
+        })
+    );
+    for cut in 1..bytes.len() {
+        assert!(Snapshot::decode(&bytes[..cut]).is_err(), "cut {cut}");
+    }
+    let mut trailing = bytes;
+    trailing.push(0);
+    assert_eq!(Snapshot::decode(&trailing), Err(RecordError::TrailingBytes));
 }

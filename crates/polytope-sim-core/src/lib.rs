@@ -63,7 +63,8 @@ pub use edit::{
 pub use entity::EntityId;
 pub use hash::{
     CHUNK_INDEX, CanonicalHash, DepositProof, FieldSink, Hash, InclusionProof, SectionProof,
-    chunk_node, chunk_root, deposit_branch_root, deposit_leaf_hash, leaf_hash, world_root,
+    canonical_bytes, chunk_node, chunk_root, deposit_branch_root, deposit_leaf_hash, leaf_hash,
+    world_root,
 };
 pub use polytope_hash_derive::CanonicalHash;
 // The voxel vocabulary an `InputCommand` is written in.
@@ -84,7 +85,7 @@ pub use tick::{
     Recording, ReplayError, Schedule, System, TICK_HZ, TickInput, advance_tick, replay, step,
     tick_to_nanos,
 };
-pub use world::{Roller, World};
+pub use world::{RestoreError, Roller, World};
 
 #[cfg(test)]
 mod tests;
