@@ -25,7 +25,10 @@ fn descriptor(params: ReferenceParams) -> ChunkDescriptor {
     .unwrap()
 }
 
-fn stats(name: &str, mut t: Vec<Duration>) -> Duration {
+/// Prints median, p90 and max; returns `(median, p90)`. The max is reported
+/// but never asserted: one scheduler hiccup under parallel tests (a 14 ms
+/// outlier) says nothing about the generator.
+fn stats(name: &str, mut t: Vec<Duration>) -> (Duration, Duration) {
     t.sort();
     let at = |q: usize| t[(t.len() - 1) * q / 100];
     println!(
@@ -35,10 +38,10 @@ fn stats(name: &str, mut t: Vec<Duration>) -> Duration {
         at(90),
         at(100)
     );
-    at(100)
+    (at(50), at(90))
 }
 
-fn time_sections(name: &str, d: &ChunkDescriptor) -> Duration {
+fn time_sections(name: &str, d: &ChunkDescriptor) -> (Duration, Duration) {
     // Which sections of a column sample are surface sections: those that do
     // not generate uniform.
     let warm = Generator::new(d);
@@ -69,15 +72,15 @@ fn time_sections(name: &str, d: &ChunkDescriptor) -> Duration {
         std::hint::black_box(warm.generate(i));
         flat.push(start.elapsed());
     }
-    let worst = stats(&format!("{name}: non-uniform section, cold column"), cold);
+    let timed = stats(&format!("{name}: non-uniform section, cold column"), cold);
     stats(&format!("{name}: uniform section, warm column"), flat);
-    worst
+    timed
 }
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "timing is meaningful in release only")]
 fn surface_section_under_budget() {
-    let worst = [
+    let timed = [
         time_sections("v1", &descriptor(ReferenceParams::reference([4096, 4096]))),
         time_sections(
             "v2",
@@ -88,11 +91,14 @@ fn surface_section_under_budget() {
             &descriptor(ReferenceParams::reference_v3([4096, 4096])),
         ),
     ];
-    // Generous: the budget is 2 ms on the reference machine; a shared CI
-    // runner gets 2.5x before this fails. The printed median is the number to
-    // compare against SPEC 15.
-    for w in worst {
-        assert!(w < Duration::from_millis(5), "worst section {w:?}");
+    // The budget is a 2 ms median on the reference machine (SPEC 15), and the
+    // printed numbers are what to compare against it. The asserts are a
+    // regression tripwire with 2.5x headroom for a shared or loaded runner:
+    // asserting the budget itself flaked under parallel load (D1 tester,
+    // medians 2.8-3.9 ms on a saturated machine). The max is printed only.
+    for (median, p90) in timed {
+        assert!(median < Duration::from_millis(5), "median {median:?}");
+        assert!(p90 < Duration::from_millis(10), "p90 {p90:?}");
     }
 }
 

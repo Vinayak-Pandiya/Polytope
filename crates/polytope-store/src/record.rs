@@ -1,0 +1,444 @@
+//! Persisted record encodings -- `SPEC.md` section 10.2, `PLAN.md` D1.
+//!
+//! Hand-written, little-endian, no serde (invariant 16). Every record starts
+//! with the same two-byte envelope and every sequence carries a `u32` count
+//! (or byte length) prefix:
+//!
+//! ```text
+//! byte 0   kind     (KIND_*)
+//! byte 1   version  (per-kind, starts at 1)
+//! ...      body
+//! ```
+//!
+//! SPEC 10.2 requires a version on every record and defines no envelope; the
+//! kind byte is this crate's choice, so a record found in the wrong place is a
+//! clean `UnknownKind` rather than a misread. Kinds `0x30..=0x33` are disjoint
+//! from every hash domain tag in the workspace.
+//!
+//! # What lives here and what does not
+//!
+//! The store never interprets sim state (SPEC 10.3), and `polytope-store` has
+//! no edge to sim-core or worldgen. So ids and roots are raw `[u8; 32]`, a
+//! delta record's body is the edit command wire stream as opaque bytes, and a
+//! descriptor is referenced by its hash. The one structure checked in depth is
+//! the canonical section form, which this crate already depends on voxel for.
+//! Interpreting the opaque parts is the caller's job (see
+//! `polytope-worldtool`'s `persist`).
+//!
+//! # Decoding
+//!
+//! Every `decode` accepts exactly the outputs of the matching `encode`:
+//! `decode(b)` succeeds only if `encode(decode(b)) == b` (the B2 rule). Keys
+//! must be strictly ascending, so unsorted and duplicate keys are distinct
+//! errors; truncation, trailing bytes, an unknown kind and an unknown version
+//! are refused without reading further.
+//!
+//! # Layouts (all integers little-endian)
+//!
+//! ```text
+//! DepositCounter  0x30 v1  id[32]  remaining:u32                          38 bytes
+//! DepositSet      0x31 v1  count:u32  count x (id[32] remaining:u32)      ids strictly ascending
+//! DeltaRecord     0x32 v1  tick:u64  body_len:u32  body                   body = edit wire stream
+//! Snapshot        0x33 v1  tick:u64  chunk_root[32]  descriptor_hash[32]
+//!                          section_count:u32
+//!                            section_count x (index:u16  len:u32  canonical section bytes)
+//!                          deposit_count:u32
+//!                            deposit_count x (id[32] remaining:u32)
+//! ```
+//!
+//! Snapshot sections are strictly ascending by index (`< 32768`) and each
+//! body must pass `Section::from_canonical`.
+
+use polytope_voxel::{DecodeError, Section, SectionIndex};
+
+pub const KIND_DEPOSIT_COUNTER: u8 = 0x30;
+pub const KIND_DEPOSIT_SET: u8 = 0x31;
+pub const KIND_DELTA: u8 = 0x32;
+pub const KIND_SNAPSHOT: u8 = 0x33;
+
+pub const DEPOSIT_COUNTER_VERSION: u8 = 1;
+pub const DEPOSIT_SET_VERSION: u8 = 1;
+pub const DELTA_VERSION: u8 = 1;
+pub const SNAPSHOT_VERSION: u8 = 1;
+
+/// Largest delta body, in bytes. SPEC 10 gives no bound; this one only keeps a
+/// corrupt length prefix from being believed. A tick's edits are tiny.
+pub const MAX_DELTA_BODY: usize = 1 << 24;
+
+/// One counter entry: id and remaining.
+const ENTRY_LEN: usize = 36;
+
+/// Why a record was refused. Every variant is a byte string that is not the
+/// encoding of any record of the requested type.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RecordError {
+    /// Ended before the field being read.
+    Truncated,
+    /// Bytes after the last field.
+    TrailingBytes,
+    /// Not the kind this decoder reads.
+    UnknownKind(u8),
+    UnknownVersion {
+        kind: u8,
+        version: u8,
+    },
+    /// A key is smaller than its predecessor.
+    NotAscending,
+    /// A key equals its predecessor.
+    DuplicateKey,
+    /// A snapshot section index of 32768 or more.
+    SectionIndexOutOfRange(u16),
+    /// A delta body of zero bytes (no edit) or over [`MAX_DELTA_BODY`].
+    BadBodyLength(usize),
+    /// A snapshot section that is not canonical.
+    BadSection {
+        index: u16,
+        error: DecodeError,
+    },
+    /// Parsed, but re-encoding gives different bytes.
+    NonCanonical,
+}
+
+struct Reader<'a> {
+    bytes: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    /// Checks the envelope, leaving the reader at the body.
+    fn open(bytes: &'a [u8], kind: u8, version: u8) -> Result<Self, RecordError> {
+        let [k, v, body @ ..] = bytes else {
+            return Err(RecordError::Truncated);
+        };
+        if *k != kind {
+            return Err(RecordError::UnknownKind(*k));
+        }
+        if *v != version {
+            return Err(RecordError::UnknownVersion { kind, version: *v });
+        }
+        Ok(Reader { bytes: body })
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], RecordError> {
+        if self.bytes.len() < n {
+            return Err(RecordError::Truncated);
+        }
+        let (head, rest) = self.bytes.split_at(n);
+        self.bytes = rest;
+        Ok(head)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], RecordError> {
+        let mut out = [0; N];
+        out.copy_from_slice(self.take(N)?);
+        Ok(out)
+    }
+
+    fn u16(&mut self) -> Result<u16, RecordError> {
+        self.array().map(u16::from_le_bytes)
+    }
+
+    fn u32(&mut self) -> Result<u32, RecordError> {
+        self.array().map(u32::from_le_bytes)
+    }
+
+    fn u64(&mut self) -> Result<u64, RecordError> {
+        self.array().map(u64::from_le_bytes)
+    }
+
+    fn finish(self) -> Result<(), RecordError> {
+        if self.bytes.is_empty() {
+            Ok(())
+        } else {
+            Err(RecordError::TrailingBytes)
+        }
+    }
+
+    /// A count of entries of at least `entry` bytes each, refused if the rest
+    /// of the input cannot hold them, so a corrupt count never drives an
+    /// allocation.
+    fn count(&mut self, entry: usize) -> Result<usize, RecordError> {
+        let n = self.u32()? as usize;
+        if n.checked_mul(entry).is_none_or(|b| b > self.bytes.len()) {
+            return Err(RecordError::Truncated);
+        }
+        Ok(n)
+    }
+}
+
+/// `Ok` if `next` strictly follows `prev`.
+fn ascending<K: Ord>(prev: Option<&K>, next: &K) -> Result<(), RecordError> {
+    match prev.map(|p| p.cmp(next)) {
+        None | Some(core::cmp::Ordering::Less) => Ok(()),
+        Some(core::cmp::Ordering::Equal) => Err(RecordError::DuplicateKey),
+        Some(core::cmp::Ordering::Greater) => Err(RecordError::NotAscending),
+    }
+}
+
+/// The B2 rule: the decoded value must encode back to the input.
+fn canonical(encoded: Vec<u8>, input: &[u8]) -> Result<(), RecordError> {
+    if encoded == input {
+        Ok(())
+    } else {
+        Err(RecordError::NonCanonical)
+    }
+}
+
+fn header(kind: u8, version: u8) -> Vec<u8> {
+    vec![kind, version]
+}
+
+/// One deposit's remaining capacity, keyed by its id (`SPEC.md` 6.4, 7.6).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DepositCounter {
+    pub id: [u8; 32],
+    pub remaining: u32,
+}
+
+impl DepositCounter {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = header(KIND_DEPOSIT_COUNTER, DEPOSIT_COUNTER_VERSION);
+        self.push(&mut out);
+        out
+    }
+
+    fn push(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.id);
+        out.extend_from_slice(&self.remaining.to_le_bytes());
+    }
+
+    fn read(r: &mut Reader<'_>) -> Result<Self, RecordError> {
+        Ok(Self {
+            id: r.array()?,
+            remaining: r.u32()?,
+        })
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = Reader::open(bytes, KIND_DEPOSIT_COUNTER, DEPOSIT_COUNTER_VERSION)?;
+        let out = Self::read(&mut r)?;
+        r.finish()?;
+        canonical(out.encode(), bytes)?;
+        Ok(out)
+    }
+}
+
+/// Sorts by id; a duplicate id is an error.
+fn sort_counters(entries: &mut [DepositCounter]) -> Result<(), RecordError> {
+    entries.sort_by_key(|e| e.id);
+    for w in entries.windows(2) {
+        ascending(Some(&w[0].id), &w[1].id)?;
+    }
+    Ok(())
+}
+
+fn read_counters(r: &mut Reader<'_>) -> Result<Vec<DepositCounter>, RecordError> {
+    let n = r.count(ENTRY_LEN)?;
+    let mut out: Vec<DepositCounter> = Vec::new();
+    for _ in 0..n {
+        let c = DepositCounter::read(r)?;
+        ascending(out.last().map(|p| &p.id), &c.id)?;
+        out.push(c);
+    }
+    Ok(out)
+}
+
+fn push_counters(out: &mut Vec<u8>, entries: &[DepositCounter]) {
+    out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for e in entries {
+        e.push(out);
+    }
+}
+
+/// Every deposit counter of a chunk, ascending by id.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DepositSet {
+    entries: Vec<DepositCounter>,
+}
+
+impl DepositSet {
+    /// Sorts `entries` by id; duplicate ids are an error.
+    pub fn new(mut entries: Vec<DepositCounter>) -> Result<Self, RecordError> {
+        sort_counters(&mut entries)?;
+        Ok(Self { entries })
+    }
+
+    /// The counters, ascending by id.
+    pub fn entries(&self) -> &[DepositCounter] {
+        &self.entries
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = header(KIND_DEPOSIT_SET, DEPOSIT_SET_VERSION);
+        push_counters(&mut out, &self.entries);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = Reader::open(bytes, KIND_DEPOSIT_SET, DEPOSIT_SET_VERSION)?;
+        let entries = read_counters(&mut r)?;
+        r.finish()?;
+        let out = Self { entries };
+        canonical(out.encode(), bytes)?;
+        Ok(out)
+    }
+}
+
+/// One delta-log record: the input of one tick that edited the chunk
+/// (`SPEC.md` 10.1, "one record per applied edit").
+///
+/// The body is the tick's edit wire stream (`polytope_sim_core::encode_commands`
+/// output, magic `0xC0`) as opaque bytes; replaying the whole tick input
+/// reproduces accepted and rejected commands alike. The key is `tick`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeltaRecord {
+    pub tick: u64,
+    body: Vec<u8>,
+}
+
+impl DeltaRecord {
+    pub fn new(tick: u64, body: Vec<u8>) -> Result<Self, RecordError> {
+        if body.is_empty() || body.len() > MAX_DELTA_BODY {
+            return Err(RecordError::BadBodyLength(body.len()));
+        }
+        Ok(Self { tick, body })
+    }
+
+    pub fn body(&self) -> &[u8] {
+        &self.body
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = header(KIND_DELTA, DELTA_VERSION);
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&(self.body.len() as u32).to_le_bytes());
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = Reader::open(bytes, KIND_DELTA, DELTA_VERSION)?;
+        let tick = r.u64()?;
+        let len = r.u32()? as usize;
+        if len == 0 || len > MAX_DELTA_BODY {
+            return Err(RecordError::BadBodyLength(len));
+        }
+        let body = r.take(len)?.to_vec();
+        r.finish()?;
+        let out = Self { tick, body };
+        canonical(out.encode(), bytes)?;
+        Ok(out)
+    }
+}
+
+/// A chunk snapshot: every materialized section and every deposit counter,
+/// plus the chunk root at `tick` (`SPEC.md` 10.1).
+///
+/// The descriptor is referenced by its hash, not copied: descriptors are
+/// stored once per chunk and immutable (invariant 14), so a snapshot that
+/// names a different one is refused by the loader rather than silently
+/// generating different terrain.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Snapshot {
+    pub tick: u64,
+    pub chunk_root: [u8; 32],
+    pub descriptor_hash: [u8; 32],
+    sections: Vec<(SectionIndex, Vec<u8>)>,
+    deposits: Vec<DepositCounter>,
+}
+
+fn check_section(index: SectionIndex, bytes: &[u8]) -> Result<(), RecordError> {
+    Section::from_canonical(bytes)
+        .map(drop)
+        .map_err(|error| RecordError::BadSection {
+            index: index.bits(),
+            error,
+        })
+}
+
+impl Snapshot {
+    /// Sorts sections and deposits into declared order. Each section's bytes
+    /// must be canonical (never a working encoding, invariant 10); duplicate
+    /// keys are an error.
+    pub fn new(
+        tick: u64,
+        chunk_root: [u8; 32],
+        descriptor_hash: [u8; 32],
+        mut sections: Vec<(SectionIndex, Vec<u8>)>,
+        mut deposits: Vec<DepositCounter>,
+    ) -> Result<Self, RecordError> {
+        sections.sort_by_key(|s| s.0);
+        for w in sections.windows(2) {
+            ascending(Some(&w[0].0), &w[1].0)?;
+        }
+        for (index, bytes) in &sections {
+            check_section(*index, bytes)?;
+        }
+        sort_counters(&mut deposits)?;
+        Ok(Self {
+            tick,
+            chunk_root,
+            descriptor_hash,
+            sections,
+            deposits,
+        })
+    }
+
+    /// Materialized sections, ascending by index, as canonical bytes.
+    pub fn sections(&self) -> &[(SectionIndex, Vec<u8>)] {
+        &self.sections
+    }
+
+    /// Deposit counters, ascending by id.
+    pub fn deposits(&self) -> &[DepositCounter] {
+        &self.deposits
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = header(KIND_SNAPSHOT, SNAPSHOT_VERSION);
+        out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&self.chunk_root);
+        out.extend_from_slice(&self.descriptor_hash);
+        out.extend_from_slice(&(self.sections.len() as u32).to_le_bytes());
+        for (index, bytes) in &self.sections {
+            out.extend_from_slice(&index.bits().to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        push_counters(&mut out, &self.deposits);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = Reader::open(bytes, KIND_SNAPSHOT, SNAPSHOT_VERSION)?;
+        let tick = r.u64()?;
+        let chunk_root = r.array()?;
+        let descriptor_hash = r.array()?;
+        // Smallest section entry: index u16 + len u32.
+        let n = r.count(6)?;
+        let mut sections: Vec<(SectionIndex, Vec<u8>)> = Vec::new();
+        for _ in 0..n {
+            let raw = r.u16()?;
+            let index =
+                SectionIndex::from_bits(raw).ok_or(RecordError::SectionIndexOutOfRange(raw))?;
+            ascending(sections.last().map(|p| &p.0), &index)?;
+            let len = r.u32()? as usize;
+            let body = r.take(len)?;
+            check_section(index, body)?;
+            sections.push((index, body.to_vec()));
+        }
+        let deposits = read_counters(&mut r)?;
+        r.finish()?;
+        let out = Self {
+            tick,
+            chunk_root,
+            descriptor_hash,
+            sections,
+            deposits,
+        };
+        canonical(out.encode(), bytes)?;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests;

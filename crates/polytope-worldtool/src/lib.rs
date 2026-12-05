@@ -20,6 +20,8 @@ use polytope_sim_core::{Deposit, DepositId, Hash, SectionSource};
 use polytope_voxel::{LocalPos, Section, SectionIndex};
 use polytope_worldgen::{ChunkDescriptor, Generator};
 
+pub mod persist;
+
 /// Generated sections of one chunk, `worldgen(descriptor, section_index)`.
 ///
 /// `default_leaf` is worldgen's on-demand path (C7): bit-identical to hashing

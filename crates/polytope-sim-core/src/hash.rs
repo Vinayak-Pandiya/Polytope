@@ -594,6 +594,12 @@ impl<C: CanonicalHash> World<C> {
         }
     }
 
+    /// The chunk root: entity, voxel and deposit branches joined. What a
+    /// snapshot records and a load must reproduce (`SPEC.md` 10.1).
+    pub fn chunk_root(&self) -> Hash {
+        self.chunk_hash(chunk_root(CHUNK_INDEX, &self.leaves()))
+    }
+
     /// The state root for the tick currently being computed.
     pub fn state_root(&self) -> Hash {
         let entity_branch = chunk_root(CHUNK_INDEX, &self.leaves());
