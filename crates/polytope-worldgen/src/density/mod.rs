@@ -200,7 +200,9 @@ use alloc::{boxed::Box, collections::BTreeMap, vec, vec::Vec};
 use core::cell::{Ref, RefCell};
 
 use polytope_rng::{Purpose, SimRng};
-use polytope_voxel::{LocalPos, MaterialId, SECTION_VOLUME, Section, SectionIndex, Voxel};
+use polytope_voxel::{
+    LocalPos, MaterialId, SECTION_VOLUME, Section, SectionIndex, Voxel, section_leaf_hash,
+};
 
 use crate::descriptor::{ChunkDescriptor, ChunkId, DescriptorError, StackId};
 use crate::noise::{Fractal, MAX_OCTAVES, Stack, StackError, StackSpec, Warp};
@@ -1307,19 +1309,28 @@ impl Generator {
     /// every solid voxel asks its own cell ([`DepositGen::at`]). The
     /// classification tests compare the two.
     fn section_at(&self, o: [i64; 3], column: &Column, classify: bool) -> Section {
+        match self.content_at(o, column, classify) {
+            Err(voxel) => Section::uniform(voxel),
+            Ok(section) => section,
+        }
+    }
+
+    /// [`Generator::section_at`], but a section that is one voxel is returned
+    /// as that voxel without materializing 32,768 of it (`Err`).
+    fn content_at(&self, o: [i64; 3], column: &Column, classify: bool) -> Result<Section, Voxel> {
         let base = self.base_at(o, column, classify);
         let Some(dg) = &self.deposits else {
-            return base.section();
+            return base.content();
         };
         if base == Base::Uniform(Voxel::EMPTY) {
             // No solid voxel, so no ore.
-            return base.section();
+            return base.content();
         }
         let mut voxels;
         if classify {
             let blobs = dg.touching(o);
             if blobs.is_empty() {
-                return base.section();
+                return base.content();
             }
             voxels = base.voxels();
             for blob in &blobs {
@@ -1346,8 +1357,21 @@ impl Generator {
             }
         }
         match Section::from_voxels(voxels) {
-            Some(section) => section,
+            Some(section) => Ok(section),
             None => unreachable!("exactly SECTION_VOLUME voxels"),
+        }
+    }
+
+    /// [`section_leaf_hash`] of section `index`'s canonical form, bit-identical
+    /// to hashing [`Generator::generate`]'s section (C7). A section the
+    /// classification settles as one voxel is hashed from that voxel, with no
+    /// voxel array and no palette.
+    pub fn default_leaf(&self, index: SectionIndex) -> [u8; 32] {
+        let origin = self.section_origin(index);
+        let column = self.column(index.x(), index.z(), origin[0], origin[2]);
+        match self.content_at(origin, &column, true) {
+            Err(voxel) => section_leaf_hash(Section::uniform(voxel).canonical()),
+            Ok(mut section) => section_leaf_hash(section.canonical()),
         }
     }
 
@@ -1481,11 +1505,11 @@ enum Base {
 }
 
 impl Base {
-    fn section(self) -> Section {
+    fn content(self) -> Result<Section, Voxel> {
         match self {
-            Base::Uniform(v) => Section::uniform(v),
+            Base::Uniform(v) => Err(v),
             Base::Voxels(v) => match Section::from_voxels(v) {
-                Some(section) => section,
+                Some(section) => Ok(section),
                 None => unreachable!("exactly SECTION_VOLUME voxels"),
             },
         }

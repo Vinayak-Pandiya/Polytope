@@ -16,14 +16,14 @@
 //!
 //! As the binary: every source rule of the determinism lint applies.
 
-use polytope_sim_core::{Deposit, DepositId, SectionSource};
+use polytope_sim_core::{Deposit, DepositId, Hash, SectionSource};
 use polytope_voxel::{LocalPos, Section, SectionIndex};
 use polytope_worldgen::{ChunkDescriptor, Generator};
 
 /// Generated sections of one chunk, `worldgen(descriptor, section_index)`.
 ///
-/// `default_leaf` is the trait's naive one (hash of the generated canonical
-/// bytes); C7 brings the fast on-demand path.
+/// `default_leaf` is worldgen's on-demand path (C7): bit-identical to hashing
+/// the generated canonical bytes, without building uniform sections.
 #[derive(Debug)]
 pub struct WorldgenSections {
     generator: Generator,
@@ -40,6 +40,10 @@ impl WorldgenSections {
 impl SectionSource for WorldgenSections {
     fn generate(&self, index: SectionIndex) -> Section {
         self.generator.generate(index)
+    }
+
+    fn default_leaf(&self, index: SectionIndex) -> Hash {
+        self.generator.default_leaf(index)
     }
 
     /// Worldgen's stage 5 membership (params v3; none below), id, ore and
@@ -277,5 +281,34 @@ mod deposit_tests {
         }
         assert_eq!(w.terrain().unwrap().deposit_count(), 0);
         assert_ne!(deposit.ore, MaterialId(1));
+    }
+}
+
+/// C7: the source's on-demand leaf is the hash of the generated section. The
+/// whole-chunk root equality and timing live in `polytope-benches` (the sim
+/// lint forbids a clock here).
+#[cfg(test)]
+mod c7_tests {
+    use super::WorldgenSections;
+    use polytope_sim_core::SectionSource;
+    use polytope_voxel::{SECTION_COUNT, SectionIndex, section_leaf_hash};
+    use polytope_worldgen::density::REFERENCE_STACK;
+    use polytope_worldgen::{ChunkDescriptor, ChunkId, ReferenceParams, generate_section};
+
+    /// Every 97th section's leaf (a stride coprime to the grid, so all
+    /// heights are visited), through the seam.
+    #[test]
+    fn sampled_leaves_agree() {
+        let params = ReferenceParams::reference_v3([4096, 4096]).encode();
+        let d =
+            ChunkDescriptor::new(ChunkId(9), [0, -512, 0], 42, REFERENCE_STACK, params).unwrap();
+        let source = WorldgenSections::new(&d);
+        for k in (0..SECTION_COUNT).step_by(97) {
+            let i = SectionIndex::from_bits(k as u16).unwrap();
+            assert_eq!(
+                source.default_leaf(i),
+                section_leaf_hash(generate_section(&d, i).canonical())
+            );
+        }
     }
 }
