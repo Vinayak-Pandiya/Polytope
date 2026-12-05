@@ -1220,8 +1220,8 @@ impl Generator {
     }
 
     /// [`Generator::generate`], with the uniform classification optionally
-    /// off (tests compare the two).
-    pub(crate) fn generate_inner(&self, index: SectionIndex, classify: bool) -> Section {
+    /// off: `false` is the per-voxel definition (tests and C7's timing baseline).
+    pub fn generate_inner(&self, index: SectionIndex, classify: bool) -> Section {
         let origin = self.section_origin(index);
         let column = self.column(index.x(), index.z(), origin[0], origin[2]);
         self.section_at(origin, &column, classify)

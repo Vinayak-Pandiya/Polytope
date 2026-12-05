@@ -166,11 +166,11 @@ mod deposit_tests {
         unreachable!("the v3 reference world has deposits")
     }
 
-    /// [`WorldgenSections`] with a stand-in default leaf: hashing a fresh
-    /// world's voxel branch generates all 32768 sections (seconds in
-    /// release, minutes in debug) until C7's on-demand path. Content and
-    /// deposits are worldgen's; only unedited leaves are a placeholder,
-    /// consistently, so roots still compare across runs.
+    /// [`WorldgenSections`] with a stand-in default leaf. The real on-demand
+    /// leaf (C7) still generates every non-uniform section: about 12 s per
+    /// world root in release for v3, far more in debug. So this test keeps
+    /// the placeholder. Content and deposits are worldgen's; only unedited
+    /// leaves are a placeholder, consistently, so roots still compare.
     #[derive(Debug)]
     struct Fast(WorldgenSections);
 
