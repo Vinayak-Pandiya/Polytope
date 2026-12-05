@@ -338,6 +338,9 @@ const ALLOWED_EXTERNAL_DEPS: &[(&str, &[&str])] = &[
     ("polytope-worldgen", &["blake3"]),
     // The CLI front end and nothing else.
     ("polytope-testsim", &["clap", "anyhow"]),
+    // The ChunkStore backend (SPEC.md 10.3, PLAN D2). Determinism-relevant, not sim:
+    // redb holds opaque bytes and never interprets sim state.
+    ("polytope-store", &["redb"]),
     ("polytope-worldtool", &[]),
 ];
 

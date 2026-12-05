@@ -8,7 +8,11 @@ publish.workspace = true
 
 # Determinism-relevant, not sim: it may use std, but the bytes it writes are
 # hashed and replayed, so they must be identical on every platform. redb
-# arrives in phase D.
+# is the ChunkStore backend (SPEC.md 10.3).
 [dependencies]
 # Persists the canonical section form (SPEC.md 6.3, 10.2).
 polytope-voxel.workspace = true
+redb.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
