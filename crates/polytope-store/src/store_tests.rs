@@ -64,7 +64,7 @@ fn conformance<S: ChunkStore>(mut s: S) {
     assert_eq!(s.chunks().unwrap(), [1, 7, 8]);
 
     // Out-of-order and duplicate appends fail the whole commit atomically.
-    for bad in [9u64, 70_000, 2] {
+    for bad in [9u64, 70_000, 2, 70_001] {
         s.append_delta(7, 70_001, b"ok");
         s.append_delta(7, bad, b"bad");
         let err = s.commit().unwrap_err();
@@ -217,7 +217,13 @@ fn backends_import_no_sim_crates() {
         ("memory_store.rs", include_str!("memory_store.rs")),
         ("redb_store.rs", include_str!("redb_store.rs")),
     ] {
-        for banned in ["polytope_voxel", "polytope_sim_core", "polytope_worldgen"] {
+        // `record` wraps the voxel decoders, so the backends must not reach it either.
+        for banned in [
+            "polytope_voxel",
+            "polytope_sim_core",
+            "polytope_worldgen",
+            "record::",
+        ] {
             assert!(!src.contains(banned), "{name} mentions {banned}");
         }
     }
