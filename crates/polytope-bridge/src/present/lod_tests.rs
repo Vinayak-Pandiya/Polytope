@@ -2,7 +2,7 @@
 //! ray casting through real worldgen terrain meshed at mixed LODs.
 
 use super::*;
-use polytope_mesh::{LodRegion, SectionBox, select_regions, skirt_depths};
+use polytope_mesh::{LodRegion, SectionBox, add_skirts, select_regions, skirt_depths};
 use polytope_voxel::Voxel;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -571,4 +571,585 @@ fn no_ray_passes_through_a_lod_seam() {
         miss == 0,
         "{miss} of {rays} rays through a seam, e.g. {worst:#?}"
     );
+}
+
+// ---- the downsampled field: block means at block centres, plurality material ----
+
+type Get<'a> = &'a dyn Fn([i64; 3]) -> Option<&'a Section>;
+
+/// The region field from the definition, reading voxels one by one: sample `j`
+/// (0 is the border) is the mean density of region-relative fine voxels
+/// `(j-1)*v .. j*v`, the material the plurality of the solid ones (lowest id on
+/// a tie).
+fn independent_field(r: &LodRegion, get: Get) -> (Vec<f32>, Vec<u16>) {
+    let v = 1i64 << r.level;
+    let (mut density, mut material) = (Vec::new(), Vec::new());
+    for jy in 0..35i64 {
+        for jz in 0..35i64 {
+            for jx in 0..35i64 {
+                let (mut sum, mut tally) = (0u32, BTreeMap::<u16, u32>::new());
+                for fy in (jy - 1) * v..jy * v {
+                    for fz in (jz - 1) * v..jz * v {
+                        for fx in (jx - 1) * v..jx * v {
+                            let g = [0, 1, 2].map(|i| r.min[i] * 32 + [fx, fy, fz][i]);
+                            let Some(s) = get(g.map(|c| c.div_euclid(32))) else {
+                                continue;
+                            };
+                            let l = g.map(|c| c.rem_euclid(32) as u8);
+                            let vx = s.get(LocalPos::new(l[0], l[1], l[2]).unwrap());
+                            sum += u32::from(vx.density());
+                            if vx.density() >= 128 {
+                                *tally.entry(vx.material().0).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                density.push(sum as f32 / (v * v * v) as f32);
+                material.push(
+                    tally
+                        .iter()
+                        .max_by_key(|&(&id, &n)| (n, std::cmp::Reverse(id)))
+                        .map_or(0, |(&id, _)| id),
+                );
+            }
+        }
+    }
+    (density, material)
+}
+
+/// On real terrain every level's field and mesh are bit-equal to the field
+/// built independently from the definition: kills point sampling, a shifted
+/// sample origin, a wrong block, and a wrong material vote.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "minutes in debug (worldgen and meshing); run with --release"
+)]
+fn region_field_equals_the_independent_mean_field() {
+    for r in [
+        LodRegion {
+            level: 1,
+            min: [4, 14, 4],
+        },
+        LodRegion {
+            level: 2,
+            min: [4, 12, 4],
+        },
+        LodRegion {
+            level: 3,
+            min: [8, 8, 8],
+        },
+    ] {
+        let (want_d, want_m) = independent_field(&r, &terrain_section);
+        let (d, m) = lod::region_field(&r, terrain_section);
+        assert!(d == want_d, "level {} density", r.level);
+        assert!(m == want_m, "level {} material", r.level);
+        let vs = r.voxel_size();
+        let want = surface_nets_owned(
+            &Field {
+                dims: [35; 3],
+                density: &want_d,
+                material: &want_m,
+                iso: 128.0,
+                voxel_size: vs,
+                origin: [-vs + (vs - 1.0) / 2.0; 3],
+            },
+            [1; 3],
+            [33; 3],
+        );
+        let got = mesh_region(&r, [[0.0; 3]; 2], terrain_section);
+        assert!(!got.positions.is_empty(), "level {} has a surface", r.level);
+        assert!(got == want, "level {} mesh", r.level);
+        let mats: std::collections::BTreeSet<_> = want_m.iter().collect();
+        println!("level {}: materials {}", r.level, mats.len());
+    }
+}
+
+/// A 40 / 30 / 30 block must give the 40 % material, whatever the order the
+/// voxels are visited in (Boyer-Moore can give a 30 % one); ties go to the
+/// lowest id.
+#[test]
+fn material_is_the_plurality_with_ties_to_the_lowest_id() {
+    let r = LodRegion {
+        level: 2,
+        min: [0, 0, 0],
+    };
+    // 64 voxels per block, residue k % 10 of the in-block index picks the
+    // material: 4 residues (28 voxels) for 7, 3 (18 each) for 9 and 5.
+    for (shift, flip) in (0..10).flat_map(|s| [(s, false), (s, true)]) {
+        let vox: Box<[Voxel]> = (0..SECTION_VOLUME)
+            .map(|i| {
+                let l = LocalPos::from_index(i).unwrap();
+                let k = usize::from(l.x() % 4 + 4 * (l.z() % 4) + 16 * (l.y() % 4));
+                let k = if flip { 63 - k } else { k };
+                let m = match (k + shift) % 10 {
+                    0..=3 => 7,
+                    4..=6 => 9,
+                    _ => 5,
+                };
+                Voxel::new(MaterialId(m), 255).unwrap()
+            })
+            .collect();
+        let s = Section::from_voxels(vox).unwrap();
+        let get = |p: [i64; 3]| (p == [0, 0, 0]).then_some(&s);
+        let (_, m) = lod::region_field(&r, get);
+        // Region-relative blocks 0..8 are field cells 1..=8.
+        assert_eq!(m[1 + 35 * (1 + 35)], 7, "shift {shift} flip {flip}");
+    }
+    // Two materials, 32 voxels each: the lower id.
+    let vox: Box<[Voxel]> = (0..SECTION_VOLUME)
+        .map(|i| {
+            let l = LocalPos::from_index(i).unwrap();
+            let m = if l.x().is_multiple_of(2) { 8 } else { 6 };
+            Voxel::new(MaterialId(m), 255).unwrap()
+        })
+        .collect();
+    let s = Section::from_voxels(vox).unwrap();
+    let (_, m) = lod::region_field(&r, |p| (p == [0, 0, 0]).then_some(&s));
+    assert_eq!(m[1 + 35 * (1 + 35)], 6);
+}
+
+/// Mean downsampling of a linear field keeps the iso-surface where it was:
+/// planes at several tilts, meshed at levels 1-3, stay within a tenth of a
+/// coarse voxel on average (an off-by-half-a-voxel sample origin moves them
+/// by `(v-1)/2` voxels).
+#[test]
+#[cfg_attr(debug_assertions, ignore = "slow in debug; run with --release")]
+fn tilted_planes_do_not_drift_at_any_level() {
+    for level in 1..=3u8 {
+        let r = LodRegion {
+            level,
+            min: [0, 0, 0],
+        };
+        let (v, ext) = (f64::from(1u32 << level), f64::from(r.extent()));
+        for tilt in [
+            [0.0, 1.0, 0.0],
+            [0.3, 1.0, 0.2],
+            [1.0, 1.0, 1.0],
+            [0.7, 0.2, 0.1],
+            [-0.5, 1.0, 0.4],
+        ] {
+            let len = (0..3).map(|i| sq(tilt[i])).sum::<f64>().sqrt();
+            let n = tilt.map(|t| t / len);
+            let c = (0..3).map(|i| n[i] * ext / 2.0).sum::<f64>() + 0.37;
+            // Solid below the plane `n . p = c`, 4 density per metre across it.
+            let mut secs = BTreeMap::new();
+            let hi = 1i64 << level;
+            for sy in -1..=hi {
+                for sz in -1..=hi {
+                    for sx in -1..=hi {
+                        let o = [sx, sy, sz].map(|q| q as f64 * 32.0);
+                        let (mut lo, mut up) = (0.0, 0.0);
+                        for i in 0..3 {
+                            let (a, b) = (n[i] * o[i], n[i] * (o[i] + 31.0));
+                            lo += a.min(b);
+                            up += a.max(b);
+                        }
+                        let s = if c - up > 33.0 {
+                            Section::uniform(Voxel::new(MaterialId(1), 255).unwrap())
+                        } else if c - lo < -33.0 {
+                            Section::uniform(Voxel::EMPTY)
+                        } else {
+                            let vox: Box<[Voxel]> = (0..SECTION_VOLUME)
+                                .map(|i| {
+                                    let l = LocalPos::from_index(i).unwrap();
+                                    let p = [l.x(), l.y(), l.z()];
+                                    let dist = c
+                                        - (0..3)
+                                            .map(|k| n[k] * (o[k] + f64::from(p[k])))
+                                            .sum::<f64>();
+                                    let d = (128.0 + 4.0 * dist).round().clamp(0.0, 255.0) as u8;
+                                    if d == 0 {
+                                        Voxel::EMPTY
+                                    } else {
+                                        Voxel::new(MaterialId(1), d).unwrap()
+                                    }
+                                })
+                                .collect();
+                            Section::from_voxels(vox).unwrap()
+                        };
+                        secs.insert([sx, sy, sz], s);
+                    }
+                }
+            }
+            let m = mesh_region(&r, [[0.0; 3]; 2], |p| secs.get(&p));
+            let errs: Vec<f64> = m
+                .positions
+                .iter()
+                .filter(|p| {
+                    p.iter()
+                        .all(|&q| f64::from(q) >= 2.0 * v && f64::from(q) <= ext - 2.0 * v)
+                })
+                .map(|p| (0..3).map(|k| n[k] * f64::from(p[k])).sum::<f64>() - c)
+                .collect();
+            assert!(
+                errs.len() > 100,
+                "level {level} {tilt:?}: {} vertices",
+                errs.len()
+            );
+            let mean = errs.iter().sum::<f64>() / errs.len() as f64;
+            let worst = errs.iter().fold(0.0f64, |a, e| a.max(e.abs()));
+            println!(
+                "level {level} {tilt:?}: mean {:.3} max {:.3} voxels",
+                mean / v,
+                worst / v
+            );
+            assert!(
+                mean.abs() <= 0.1 * v,
+                "level {level} {tilt:?}: mean error {mean} m"
+            );
+            assert!(
+                worst <= 0.25 * v,
+                "level {level} {tilt:?}: max error {worst} m"
+            );
+        }
+    }
+}
+
+// ---- regression: no ray through a seam, on real v3 terrain and a synthetic course ----
+//
+// Coordinates here are voxel metres of the generated world (section y 0..32,
+// the descriptor's -512 m origin is not applied), x and z wrap every 16
+// sections. The rays below are the two found by independent review (F-1: a
+// pit floor under a horizontal seam; F-2: a cliff lying in a seam).
+
+/// Sections made on demand; below the generated band is solid, above empty.
+struct World {
+    slots: Vec<OnceLock<Section>>,
+    make: Box<dyn Fn([i64; 3]) -> Section>,
+    solid: Section,
+    empty: Section,
+}
+
+const PERIOD: i64 = 16;
+const BAND: i64 = 32;
+
+impl World {
+    fn new(make: impl Fn([i64; 3]) -> Section + 'static) -> Self {
+        Self {
+            slots: (0..PERIOD * PERIOD * BAND)
+                .map(|_| OnceLock::new())
+                .collect(),
+            make: Box::new(make),
+            solid: Section::uniform(Voxel::new(MaterialId(1), 255).unwrap()),
+            empty: Section::uniform(Voxel::EMPTY),
+        }
+    }
+
+    fn terrain(seed: u64) -> Self {
+        let d = polytope_worldgen::ChunkDescriptor::new(
+            polytope_worldgen::ChunkId(1),
+            [0, -512, 0],
+            seed,
+            polytope_worldgen::density::REFERENCE_STACK,
+            polytope_worldgen::ReferenceParams::reference_v3([PERIOD * 32, PERIOD * 32]).encode(),
+        )
+        .unwrap();
+        let g = polytope_worldgen::Generator::new(&d);
+        Self::new(move |p| {
+            g.generate(
+                polytope_voxel::SectionIndex::new(p[0] as u8, p[1] as u8, p[2] as u8).unwrap(),
+            )
+        })
+    }
+
+    fn from_fn(f: fn([f64; 3]) -> (f64, u16)) -> Self {
+        Self::new(move |p| {
+            let vox: Box<[Voxel]> = (0..SECTION_VOLUME)
+                .map(|i| {
+                    let l = LocalPos::from_index(i).unwrap();
+                    let g = [
+                        p[0] * 32 + i64::from(l.x()),
+                        p[1] * 32 + i64::from(l.y()),
+                        p[2] * 32 + i64::from(l.z()),
+                    ];
+                    let (sd, m) = f(g.map(|c| c as f64));
+                    let d = (128.0 + 50.0 * sd).clamp(0.0, 255.0).round() as u8;
+                    if d == 0 {
+                        Voxel::EMPTY
+                    } else {
+                        Voxel::new(MaterialId(m.max(1)), d).unwrap()
+                    }
+                })
+                .collect();
+            Section::from_voxels(vox).unwrap()
+        })
+    }
+
+    fn section(&self, p: [i64; 3]) -> Option<&Section> {
+        if p[1] < 0 {
+            return Some(&self.solid);
+        }
+        if p[1] >= BAND {
+            return Some(&self.empty);
+        }
+        let (x, z) = (p[0].rem_euclid(PERIOD), p[2].rem_euclid(PERIOD));
+        let slot = ((p[1] * PERIOD + z) * PERIOD + x) as usize;
+        Some(self.slots[slot].get_or_init(|| (self.make)([x, p[1], z])))
+    }
+
+    fn density(&self, g: [i64; 3]) -> u8 {
+        let s = self.section(g.map(|c| c.div_euclid(32))).unwrap();
+        let l = g.map(|c| c.rem_euclid(32) as u8);
+        s.get(LocalPos::new(l[0], l[1], l[2]).unwrap()).density()
+    }
+
+    /// Height of the highest solid voxel in the column.
+    fn ground(&self, x: f64, z: f64) -> f64 {
+        let (x, z) = (x.floor() as i64, z.floor() as i64);
+        (0..BAND * 32)
+            .rev()
+            .find(|&y| self.density([x, y, z]) >= 128)
+            .map_or(0.0, |y| y as f64)
+    }
+}
+
+/// An obstacle course: terraces (30 m cliffs lying in LOD faces), a steep
+/// slope, thin walls, spheres, an overhang shelf, a tunnel.
+fn course(p: V3) -> (f64, u16) {
+    let (x, y, z) = (p[0].rem_euclid(512.0), p[1], p[2].rem_euclid(512.0));
+    let h = match (x < 256.0, z < 256.0) {
+        (true, true) => 300.0 + 6.0 * (x / 20.0).floor(),
+        (false, true) => 300.0 + ((x - 300.0) * 2.5).clamp(0.0, 150.0),
+        _ => 300.0,
+    };
+    let (mut sd, mut m) = (h - y, 1 + ((y / 7.0).floor() as i64).rem_euclid(3) as u16);
+    let mut un = |s: f64, mat: u16| {
+        if s > sd {
+            (sd, m) = (s, mat);
+        }
+    };
+    // Signed distance inside a box: positive inside.
+    let boxsd = |lo: V3, hi: V3| {
+        let q = [x, y, z];
+        (0..3)
+            .map(|i| (q[i] - lo[i]).min(hi[i] - q[i]))
+            .fold(f64::MAX, f64::min)
+    };
+    if x < 256.0 && z >= 256.0 {
+        for (i, t) in [0.6, 1.0, 1.5, 2.0, 3.0].iter().enumerate() {
+            let xc = 40.0 + 40.0 * i as f64;
+            un(
+                boxsd([xc - t / 2.0, 290.0, 280.0], [xc + t / 2.0, 340.0, 480.0]),
+                4,
+            );
+            let zc = 300.0 + 40.0 * i as f64;
+            un(
+                boxsd(
+                    [10.0, 290.0, zc - t / 2.0],
+                    [30.0, 330.0 + 5.0 * i as f64, zc + t / 2.0],
+                ),
+                4,
+            );
+        }
+    }
+    if x >= 256.0 && z >= 256.0 {
+        let sph = |c: V3, r: f64| r - (sq(x - c[0]) + sq(y - c[1]) + sq(z - c[2])).sqrt();
+        un(sph([330.0, 300.0, 330.0], 40.0), 5);
+        un(sph([420.0, 365.0, 400.0], 25.0), 5);
+        un(boxsd([300.0, 330.0, 440.0], [460.0, 336.0, 470.0]), 6);
+        un(boxsd([440.0, 290.0, 440.0], [460.0, 336.0, 470.0]), 6);
+    }
+    // A tunnel along x at y 292, z 128, inside the terraces' ground.
+    let tunnel = (sq(y - 292.0) + sq(z - 128.0)).sqrt() - 6.0;
+    (sd.min(tunnel), m)
+}
+
+/// Region meshes, kept across cameras: a region repeats with the period, so
+/// the key is (level, wrapped corner); the skirted copy also by depths.
+#[derive(Default)]
+struct RegionMeshes {
+    base: BTreeMap<(u8, [i64; 3]), MeshData>,
+    skirted: BTreeMap<(u8, [i64; 3], [u32; 6]), MeshData>,
+}
+
+impl RegionMeshes {
+    /// The skirted mesh and the vertex count before the skirts.
+    fn get(&mut self, w: &World, r: &LodRegion, depth: [[f32; 3]; 2]) -> (&MeshData, usize) {
+        let corner = [
+            r.min[0].rem_euclid(PERIOD),
+            r.min[1],
+            r.min[2].rem_euclid(PERIOD),
+        ];
+        let base = self.base.entry((r.level, corner)).or_insert_with(|| {
+            mesh_region(
+                &LodRegion {
+                    level: r.level,
+                    min: corner,
+                },
+                [[0.0; 3]; 2],
+                |p| w.section(p),
+            )
+        });
+        let n = base.positions.len();
+        let d = [0, 1].map(|s| depth[s].map(f32::to_bits));
+        let key = (r.level, corner, [d[0], d[1]].concat().try_into().unwrap());
+        let m = self.skirted.entry(key).or_insert_with(|| {
+            let mut m = base.clone();
+            add_skirts(&mut m, r.extent(), r.voxel_size(), depth);
+            m
+        });
+        (m, n)
+    }
+}
+
+/// `cams` x (camera, optional fixed target; without one the camera's y is its
+/// height above the ground) -> (rays, rays at seams, holes).
+/// Per camera: select, mesh with skirts, then rays from the camera to points
+/// two voxels (of the leaf there) under the true surface, at random and on
+/// skirted faces; the first thing hit must be a front face or a skirt.
+fn ray_holes(w: &World, cams: &[(V3, Option<V3>)], seed: u64) -> (usize, usize, Vec<String>) {
+    let open = SectionBox {
+        min: [-100_000, 0, -100_000],
+        max: [100_000, BAND, 100_000],
+    };
+    let (mut rng, mut meshes) = (Lcg(seed), RegionMeshes::default());
+    let (mut rays, mut seam_rays, mut holes) = (0, 0, Vec::new());
+    for &(mut cam, fixed) in cams {
+        if fixed.is_none() {
+            cam[1] += w.ground(cam[0], cam[2]); // y is the height above the ground
+        }
+        let leaves = select_regions(cam, VIEW, BASE, &open);
+        let mut tris = Vec::new();
+        for l in &leaves {
+            let (m, base) = meshes.get(w, l, skirt_depths(l, &leaves));
+            let o = l.min.map(|v| v as f64 * 32.0);
+            // Flap vertices are appended after the terrain ones.
+            for t in m.indices.chunks_exact(3) {
+                let p =
+                    |i: usize| [0, 1, 2].map(|k| f64::from(m.positions[t[i] as usize][k]) + o[k]);
+                tris.push(RTri {
+                    p: [p(0), p(1), p(2)],
+                    skirt: t.iter().any(|&i| i as usize >= base),
+                });
+            }
+        }
+        let sc = Scene::new(tris);
+        let inside = |p: V3| matches!(sc.cast(p, [0.0, 1.0, 0.0]), Hit::Back | Hit::Skirt);
+        while fixed.is_none() && inside(cam) {
+            cam[1] += 4.0;
+        }
+        let leaf_at = |p: V3| {
+            leaves.iter().find(|l| {
+                let (lo, hi) = l.bounds();
+                (0..3).all(|k| p[k] >= lo[k] && p[k] < hi[k])
+            })
+        };
+        let mut targets: Vec<(V3, bool)> = fixed.into_iter().map(|q| (q, true)).collect();
+        let mut tries = 0;
+        while targets.len() < 300 && tries < 20_000 {
+            tries += 1;
+            let seam = targets.len() % 2 == 1;
+            let (mut x, mut z) = (
+                cam[0] + (rng.next() * 2.0 - 1.0) * 1000.0,
+                cam[2] + (rng.next() * 2.0 - 1.0) * 1000.0,
+            );
+            if seam {
+                // A point on a skirted face of a random leaf (for a y face,
+                // only where the ground is within 16 m of it).
+                let l = &leaves[(rng.next() * leaves.len() as f64) as usize];
+                let d = skirt_depths(l, &leaves);
+                let (lo, hi) = l.bounds();
+                let faces: Vec<(usize, f64)> = (0..3)
+                    .flat_map(|a| [(a, 0usize), (a, 1)])
+                    .filter(|&(a, s)| d[s][a] > 0.0)
+                    .map(|(a, s)| (a, if s == 0 { lo[a] } else { hi[a] }))
+                    .collect();
+                if faces.is_empty() {
+                    continue;
+                }
+                let (a, plane) = faces[(rng.next() * faces.len() as f64) as usize];
+                let mut c = [0, 1, 2].map(|k| lo[k] + rng.next() * (hi[k] - lo[k]));
+                c[a] = plane;
+                (x, z) = (c[0], c[2]);
+                if a == 1 && (w.ground(x, z) - plane).abs() > 16.0 {
+                    continue;
+                }
+            }
+            let g = w.ground(x, z);
+            let Some(l) = leaf_at([x, g, z]) else {
+                continue;
+            };
+            let q = [x.floor(), g - 2.0 * f64::from(l.voxel_size()), z.floor()];
+            let dist = (0..3).map(|k| sq(q[k] - cam[k])).sum::<f64>().sqrt();
+            if !(5.0..=1000.0).contains(&dist) || !inside(q) {
+                continue;
+            }
+            targets.push((q, seam));
+        }
+        for (q, seam) in targets {
+            let dv = sub(q, cam);
+            let len = dot(dv, dv).sqrt();
+            let d = dv.map(|v| v / len);
+            rays += 1;
+            seam_rays += usize::from(seam);
+            if !matches!(sc.cast(cam, d), Hit::Front | Hit::Skirt) {
+                holes.push(format!("cam {cam:?} -> {q:?}"));
+            }
+        }
+    }
+    (rays, seam_rays, holes)
+}
+
+fn assert_no_holes(w: &World, cams: &[(V3, Option<V3>)], name: &str) {
+    let (rays, seam, holes) = ray_holes(w, cams, 5);
+    println!(
+        "{name}: {} cameras, {rays} rays ({seam} at seams), {} holes",
+        cams.len(),
+        holes.len()
+    );
+    assert!(
+        holes.is_empty(),
+        "{name}: {} of {rays} rays through a seam: {holes:#?}",
+        holes.len()
+    );
+}
+
+/// The review's pit-floor ray (F-1) plus random cameras, seed 7.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "minutes (worldgen and meshing); run with --release"
+)]
+fn terrain_seed_7_has_no_seam_holes() {
+    let w = World::terrain(7);
+    let cams = [
+        ([455.1, 800.7, 802.7], Some([511.63, 396.74, 1019.03])),
+        ([60.0, 3.0, 300.0], None),
+        ([700.0, 120.0, 900.0], None),
+        ([300.0, 40.0, 100.0], None),
+    ];
+    assert_no_holes(&w, &cams, "terrain seed 7");
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "minutes (worldgen and meshing); run with --release"
+)]
+fn terrain_seed_42_has_no_seam_holes() {
+    let w = World::terrain(42);
+    let cams = [
+        ([200.0, 150.0, 200.0], None),
+        ([900.0, 3.0, 400.0], None),
+        ([500.0, 60.0, 950.0], None),
+    ];
+    assert_no_holes(&w, &cams, "terrain seed 42");
+}
+
+/// The review's cliff-in-a-face ray (F-2) plus random cameras on the course.
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "minutes (worldgen and meshing); run with --release"
+)]
+fn course_has_no_seam_holes() {
+    let w = World::from_fn(course);
+    let cams = [
+        ([770.7, 453.7, 565.3], Some([631.5, 299.8, 251.5])),
+        ([100.0, 3.0, 200.0], None),
+        ([400.0, 60.0, 700.0], None),
+        ([850.0, 30.0, 300.0], None),
+    ];
+    assert_no_holes(&w, &cams, "course");
 }

@@ -8,7 +8,7 @@
 //! from these meshes (`SPEC.md` section 9.1).
 
 use crate::MeshData;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// The coarsest level: voxel size 32 m, region 1024 m.
 pub const MAX_LOD: u8 = 5;
@@ -150,13 +150,11 @@ pub fn select_regions(
 }
 
 /// Skirt depth in metres on each face of `r`, `[side][axis]` with side 0 the
-/// low face: four times the coarser voxel size of `r` and any touching region at a
-/// different level (the two surfaces can differ by more than one coarse voxel:
-/// mean-downsampling smoothing, the half-voxel sample shift, and a flap that
-/// runs along the normal rather than along the offset; one voxel left three
-/// of 4370 test rays through the seam, two left one of 14593, four leave
-/// none of 14616; the flap is hidden in the solid, so depth costs triangles
-/// only), else 0 (equal-level neighbours join without a seam).
+/// low face: four times the coarser voxel size of `r` and any touching region
+/// (face, edge or corner) at a different level, else 0 (equal-level
+/// neighbours join without a seam). The flaps of [`add_skirts`] are a
+/// quarter of this, one coarse voxel: the two surfaces can differ by that
+/// much (mean-downsampling smoothing, the half-voxel sample shift).
 pub fn skirt_depths(r: &LodRegion, leaves: &[LodRegion]) -> [[f32; 3]; 2] {
     let mut d = [[0.0f32; 3]; 2];
     for l in leaves.iter().filter(|l| l.level != r.level && r.touches(l)) {
@@ -175,58 +173,93 @@ pub fn skirt_depths(r: &LodRegion, leaves: &[LodRegion]) -> [[f32; 3]; 2] {
     d
 }
 
+/// Flap length as a fraction of the face's [`skirt_depths`] depth: one coarse
+/// voxel. Real terrain and the obstacle course close at a quarter; the
+/// regression test in `polytope-bridge` (`lod_tests.rs`) guards it.
+const FLAP: f32 = 0.25;
+
 /// Appends skirts to a region mesh in region-local metres (`0..extent` per
-/// axis): for each boundary edge (used by one triangle) lying within 1.5
-/// voxels of a face whose `depth` is non-zero, a flap from the edge to the
-/// same edge moved `depth` m against the vertex normals, i.e. into the solid.
-/// The flap is double-sided (both windings), since it is a patch over a gap
-/// seen from either side. The coarser mesh and the finer one each carry a
-/// flap deep enough ([`skirt_depths`]) to reach the other's surface, so
-/// whichever is higher at the seam, the flap of the other covers the gap.
+/// axis). For each boundary edge (used by one triangle) with both ends within
+/// 1.5 voxels of a face whose `depth` is non-zero, two flaps hang from it,
+/// each [`FLAP`] x `depth` long and double-sided (a patch over a gap seen from
+/// either side):
+///
+/// - **outward**, along the face normal into the neighbour, which bridges a
+///   gap that opens *across* the face (a surface running through the face);
+/// - **in-plane**, in the face plane, perpendicular to the edge and away from
+///   its triangle, which bridges a gap that opens *along* the face (a surface
+///   parallel to the face, a cliff lying in it, or a pit floor the finer
+///   neighbour owns but this field lost).
+///
+/// The earlier flap ran against the vertex normal, into the solid. Where the
+/// surface is nearly parallel to a horizontal seam, or a wall rises from the
+/// seam, that direction runs along the gap instead of across it, and rays
+/// passed through (`PLAN.md` E3 review F-1, F-2). These two directions depend
+/// on the face and the edge only, never on the surface orientation. Flaps are
+/// render-only (`CLAUDE.md` invariant 12).
 pub fn add_skirts(m: &mut MeshData, extent: f32, voxel_size: f32, depth: [[f32; 3]; 2]) {
     if depth.iter().flatten().all(|&d| d == 0.0) {
         return;
     }
-    let edges: HashSet<(u32, u32)> = m
-        .indices
-        .chunks_exact(3)
-        .flat_map(|t| [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])])
-        .collect();
+    // Directed edge -> the triangle's third vertex.
+    let mut edges: HashMap<(u32, u32), u32> = HashMap::new();
+    for t in m.indices.chunks_exact(3) {
+        for (a, b, c) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
+            edges.insert((a, b), c);
+        }
+    }
     let tol = 1.5 * voxel_size;
-    let edge_depth = |a: u32, b: u32| {
-        let (p, q) = (m.positions[a as usize], m.positions[b as usize]);
-        let mut best = 0.0f32;
+    let mut open: Vec<(u32, u32, u32)> = edges
+        .iter()
+        .filter(|&(&(a, b), _)| !edges.contains_key(&(b, a)))
+        .map(|(&(a, b), &c)| (a, b, c))
+        .collect();
+    open.sort(); // HashMap order is random; keep the output stable.
+    let mut moved: HashMap<(u32, [u32; 3]), u32> = HashMap::new();
+    for (a, b, c) in open {
+        let [pa, pb, pc] = [a, b, c].map(|v| m.positions[v as usize]);
+        let mut offsets: Vec<[f32; 3]> = Vec::new();
         for axis in 0..3 {
             for (side, plane) in [(0, 0.0), (1, extent)] {
-                if (p[axis] - plane).abs() <= tol && (q[axis] - plane).abs() <= tol {
-                    best = best.max(depth[side][axis]);
+                let len = depth[side][axis] * FLAP;
+                if len == 0.0 || (pa[axis] - plane).abs() > tol || (pb[axis] - plane).abs() > tol {
+                    continue;
                 }
+                let mut out = [0.0f32; 3];
+                out[axis] = if side == 1 { len } else { -len };
+                offsets.push(out);
+                // In the face plane, perpendicular to the edge, away from `c`.
+                let (i, j) = ((axis + 1) % 3, (axis + 2) % 3);
+                let e = [pb[i] - pa[i], pb[j] - pa[j]];
+                let l = (e[0] * e[0] + e[1] * e[1]).sqrt();
+                if l < 1e-6 {
+                    continue;
+                }
+                let u = [-e[1] / l, e[0] / l];
+                let away = if u[0] * (pc[i] - pa[i]) + u[1] * (pc[j] - pa[j]) > 0.0 {
+                    -len
+                } else {
+                    len
+                };
+                let mut flat = [0.0f32; 3];
+                (flat[i], flat[j]) = (u[0] * away, u[1] * away);
+                offsets.push(flat);
             }
         }
-        best
-    };
-    let open: Vec<(u32, u32, f32)> = edges
-        .iter()
-        .filter(|&&(a, b)| !edges.contains(&(b, a)))
-        .map(|&(a, b)| (a, b, edge_depth(a, b)))
-        .filter(|e| e.2 > 0.0)
-        .collect();
-    let mut open = open;
-    open.sort_by_key(|e| (e.0, e.1)); // HashSet order is random; keep the output stable.
-    let mut moved: HashMap<(u32, u32), u32> = HashMap::new();
-    for (a, b, d) in open {
-        let mut down = |v: u32| {
-            *moved.entry((v, d.to_bits())).or_insert_with(|| {
-                let (p, n) = (m.positions[v as usize], m.normals[v as usize]);
-                m.positions
-                    .push([p[0] - n[0] * d, p[1] - n[1] * d, p[2] - n[2] * d]);
-                m.normals.push(n);
-                m.materials.push(m.materials[v as usize]);
-                m.positions.len() as u32 - 1
-            })
-        };
-        let (a2, b2) = (down(a), down(b));
-        m.indices.extend([a, b, b2, a, b2, a2, b, a, b2, a, a2, b2]);
+        for off in offsets {
+            let mut shifted = |v: u32| {
+                *moved.entry((v, off.map(f32::to_bits))).or_insert_with(|| {
+                    let (p, n) = (m.positions[v as usize], m.normals[v as usize]);
+                    m.positions
+                        .push([p[0] + off[0], p[1] + off[1], p[2] + off[2]]);
+                    m.normals.push(n);
+                    m.materials.push(m.materials[v as usize]);
+                    m.positions.len() as u32 - 1
+                })
+            };
+            let (a2, b2) = (shifted(a), shifted(b));
+            m.indices.extend([a, b, b2, a, b2, a2, b, a, b2, a, a2, b2]);
+        }
     }
 }
 
@@ -360,7 +393,7 @@ mod tests {
     /// A flat open strip gets flaps on the edges near a skirted face and nowhere else.
     #[test]
     fn skirts_hang_from_boundary_edges_only() {
-        let mut m = MeshData {
+        let strip = || MeshData {
             positions: vec![
                 [0.0, 0.0, 0.0],
                 [8.0, 0.0, 0.0],
@@ -371,12 +404,60 @@ mod tests {
             materials: vec![1, 2, 3, 4],
             indices: vec![0, 2, 1, 1, 2, 3],
         };
-        let before = m.clone();
+        let mut m = strip();
         add_skirts(&mut m, 32.0, 1.0, [[0.0; 3]; 2]);
-        assert_eq!(m, before);
-        add_skirts(&mut m, 32.0, 1.0, [[2.0, 0.0, 0.0], [0.0; 3]]);
-        // The x = 0 edge (vertices 0, 2) only: two flaps' worth, double-sided.
-        assert_eq!(m.indices.len(), 6 + 12);
-        assert!(m.positions[4..].iter().all(|p| p[1] == -2.0 && p[0] == 0.0));
+        assert!(m == strip());
+        // Face x = 0, depth 8, flap 2: the x = 0 edge (vertices 0, 2) only. It
+        // gets an outward flap (to x = -2) and an in-plane one (along y; the
+        // edge's perpendicular in the x = 0 plane, here along y, away from
+        // the triangle which has no y extent: either sign), double-sided.
+        add_skirts(&mut m, 32.0, 1.0, [[8.0, 0.0, 0.0], [0.0; 3]]);
+        assert_eq!(m.indices.len(), 6 + 2 * 12);
+        assert!(m.positions[4..].iter().all(|p| p[0] == -2.0 || p[0] == 0.0));
+        assert!(m.positions[4..].iter().any(|p| p[0] == -2.0 && p[1] == 0.0));
+        assert!(
+            m.positions[4..]
+                .iter()
+                .any(|p| p[0] == 0.0 && p[1].abs() == 2.0)
+        );
+    }
+
+    /// A pit rim: a boundary edge on the low y face with the triangle to one side
+    /// gets an in-plane flap that reaches over the hole, away from the triangle.
+    #[test]
+    fn in_plane_flap_points_away_from_the_triangle() {
+        let mut m = MeshData {
+            positions: vec![[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [2.0, 1.0, 3.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            materials: vec![1; 3],
+            indices: vec![0, 1, 2],
+        };
+        // Face y = 0, depth 8: the edge 0-1 lies in it; the triangle is toward +z.
+        add_skirts(&mut m, 32.0, 1.0, [[0.0, 8.0, 0.0], [0.0; 3]]);
+        let reach = m.positions[3..]
+            .iter()
+            .map(|p| p[2])
+            .fold(f32::MAX, f32::min);
+        assert_eq!(reach, -2.0, "the shelf extends toward -z, over the hole");
+    }
+
+    /// Edge and corner neighbours at another level also skirt the faces they
+    /// lie beyond (a mutant that only reads face neighbours left holes).
+    #[test]
+    fn edge_and_corner_neighbours_skirt_their_faces() {
+        let a = LodRegion {
+            level: 0,
+            min: [0, 0, 0],
+        };
+        let edge = LodRegion {
+            level: 1,
+            min: [1, 1, 0],
+        };
+        assert_eq!(skirt_depths(&a, &[a, edge]), [[0.0; 3], [8.0, 8.0, 0.0]]);
+        let corner = LodRegion {
+            level: 1,
+            min: [-2, -2, -2],
+        };
+        assert_eq!(skirt_depths(&a, &[a, corner]), [[8.0; 3], [0.0; 3]]);
     }
 }
