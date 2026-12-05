@@ -16,6 +16,7 @@ use std::vec::Vec;
 
 mod c5;
 mod c6;
+mod c7;
 
 const SEED: u64 = 0x504F_4C59_544F_5045;
 /// A 4 x 4 chunk world.
