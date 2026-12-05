@@ -14,7 +14,10 @@
 //! # The clock
 //!
 //! The bridge reads no clock itself (the lint bans `Instant` here): the owner
-//! injects a [`Clock`]. The client supplies a real one, tests a fake. Tick `k`
+//! injects a [`Clock`]. The client supplies a real one, tests a fake. The
+//! origin is read on the calling thread inside [`Bridge::start`], before the
+//! sim thread exists, so a fake clock set after `start` returns cannot miss
+//! the first tick. Tick `k`
 //! (0-based) runs once `now - start >= tick_to_nanos(k + 1)`, an absolute
 //! deadline in exact integer nanoseconds, so there is no drift accumulation.
 //! Behind schedule, the thread runs up to [`MAX_CATCH_UP`] ticks per wake, then
@@ -25,11 +28,23 @@
 //! A `Mutex<VecDeque>` of at most [`OUTPUT_CAPACITY`] outputs. The sim never
 //! waits for the consumer: when full it folds the oldest output into the
 //! next (dirty sections: latest bytes win; rejections concatenated, capped at
-//! [`MAX_REJECTIONS`] with the overflow counted). Nothing is lost except
-//! per-tick roots of ticks older than the window, and memory is bounded. The
-//! lock is held for a push or a pop, never across a tick.
+//! [`MAX_REJECTIONS`] with the overflow counted; remesh hints unioned). Input
+//! records are never folded away: they are the replayable log. Nothing is lost
+//! except per-tick roots of ticks older than the window. Memory is bounded by
+//! the window plus the input records of command-bearing ticks (a few dozen
+//! bytes per command, nothing for idle ticks), which only grow while the
+//! consumer is stalled and the player is still editing. The lock is held for a
+//! push or a pop, never across a tick.
+//!
+//! # Health
+//!
+//! A panic on the sim thread (a bad `SectionSource`, a sim bug) is caught,
+//! recorded, and reported by [`Bridge::health`]; the sim is then stopped for
+//! good and presentation is expected to say so rather than render a frozen
+//! world.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -97,6 +112,19 @@ pub struct TickOutput {
     /// Sections changed by accepted commands, or requested with
     /// [`Bridge::request_sections`]: canonical bytes, ascending index.
     pub dirty_sections: Vec<(SectionIndex, Arc<[u8]>)>,
+    /// Sections whose render mesh may have changed: the changed sections, plus
+    /// every neighbour that reads one of their border voxels (the mesher
+    /// samples a one-voxel border, so an edit on a section's face, edge or
+    /// corner voxel changes the adjacent section's mesh too). Ascending,
+    /// unique, within the chunk. A section newly delivered by
+    /// [`Bridge::request_sections`] lists only itself: the client knows what it
+    /// has loaded and dirties the neighbours of an arrival itself.
+    pub remesh: Vec<SectionIndex>,
+    /// The exact `TickInput` bytes applied, as `(tick, bytes)`, ascending, for
+    /// this tick and any earlier ticks folded into it. Ticks with no commands
+    /// have the empty input and no record: replaying the records, with the
+    /// empty input elsewhere, reproduces every root.
+    pub inputs: Vec<(u64, Vec<u8>)>,
     pub entities: Vec<EntitySnapshot>,
     /// Earlier ticks folded into this output because the consumer fell more
     /// than [`OUTPUT_CAPACITY`] ticks behind. Zero normally.
@@ -141,6 +169,7 @@ pub struct Bridge {
     stop: Arc<AtomicBool>,
     actors: Vec<EntityId>,
     thread: Option<JoinHandle<()>>,
+    failure: Arc<Mutex<Option<String>>>,
 }
 
 impl Bridge {
@@ -151,20 +180,51 @@ impl Bridge {
         let (ready_tx, ready_rx) = channel();
         let outbox: Arc<Queue> = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let origin = config.clock.now_nanos();
         let thread = {
-            let (outbox, stop) = (outbox.clone(), stop.clone());
+            let (outbox, stop, failure) = (outbox.clone(), stop.clone(), failure.clone());
             std::thread::Builder::new()
                 .name("polytope-sim".into())
-                .spawn(move || run(config, rx, ready_tx, &outbox, &stop))
+                .spawn(move || {
+                    let caught = catch_unwind(AssertUnwindSafe(|| {
+                        run(config, origin, rx, ready_tx, &outbox, &stop)
+                    }));
+                    if let Err(payload) = caught {
+                        let message = payload
+                            .downcast_ref::<&str>()
+                            .map(|s| (*s).to_owned())
+                            .or_else(|| payload.downcast_ref::<String>().cloned())
+                            .unwrap_or_else(|| "sim thread panicked".into());
+                        *failure.lock().unwrap_or_else(|e| e.into_inner()) = Some(message);
+                    }
+                })
                 .expect("spawning the sim thread")
         };
-        let actors = ready_rx.recv().expect("sim thread died during start");
+        let (actors, thread) = match ready_rx.recv() {
+            Ok(actors) => (actors, Some(thread)),
+            // Died while building the world: join so `health` already knows.
+            Err(_) => {
+                let _ = thread.join();
+                (Vec::new(), None)
+            }
+        };
         Bridge {
             inbox,
             outbox,
             stop,
             actors,
-            thread: Some(thread),
+            thread,
+            failure,
+        }
+    }
+
+    /// `Err(message)` once the sim thread has panicked: no further ticks will
+    /// ever arrive. Outputs produced before the panic stay readable.
+    pub fn health(&self) -> Result<(), String> {
+        match &*self.failure.lock().unwrap_or_else(|e| e.into_inner()) {
+            Some(message) => Err(message.clone()),
+            None => Ok(()),
         }
     }
 
@@ -213,6 +273,7 @@ const SCHEDULE: Schedule<Avatar> = Schedule::new(&SYSTEMS);
 
 fn run(
     config: BridgeConfig,
+    start: u64,
     rx: Receiver<Message>,
     ready: Sender<Vec<EntityId>>,
     outbox: &Queue,
@@ -231,7 +292,6 @@ fn run(
         .collect();
     let _ = ready.send(ids);
 
-    let start = clock.now_nanos();
     let mut commands: Vec<InputCommand> = Vec::new();
     let mut requested: BTreeSet<SectionIndex> = BTreeSet::new();
     while !stop.load(Ordering::Acquire) {
@@ -267,6 +327,7 @@ fn step_once(
 
     let rejected: BTreeSet<u32> = rejections.iter().map(|r| r.index).collect();
     let mut touched = requested.clone();
+    let mut remesh = requested.clone();
     for (i, command) in commands.iter().enumerate() {
         if rejected.contains(&u32::try_from(i).unwrap_or(u32::MAX)) {
             continue;
@@ -274,13 +335,13 @@ fn step_once(
         match *command {
             InputCommand::SetVoxel { at, .. }
             | InputCommand::Mine { at, .. }
-            | InputCommand::Place { at, .. } => touched.extend(at.locate().map(|(s, _)| s)),
+            | InputCommand::Place { at, .. } => note_edit(at, &mut touched, &mut remesh),
             InputCommand::FillBox { min, max, .. } => {
                 // Accepted, so at most MAX_FILL_VOLUME voxels.
                 for x in min.x.min(max.x)..=min.x.max(max.x) {
                     for y in min.y.min(max.y)..=min.y.max(max.y) {
                         for z in min.z.min(max.z)..=min.z.max(max.z) {
-                            touched.extend(VoxelCoord::new(x, y, z).locate().map(|(s, _)| s));
+                            note_edit(VoxelCoord::new(x, y, z), &mut touched, &mut remesh);
                         }
                     }
                 }
@@ -294,6 +355,11 @@ fn step_once(
             .collect(),
         None => Vec::new(),
     };
+    let inputs = if commands.is_empty() {
+        Vec::new()
+    } else {
+        vec![(tick, encode_commands(commands).bytes().to_vec())]
+    };
     let entities = world
         .iter()
         .map(|(id, a)| EntitySnapshot { id, at: a.at })
@@ -303,9 +369,51 @@ fn step_once(
         world_root,
         rejections,
         dirty_sections,
+        remesh: remesh.into_iter().collect(),
+        inputs,
         entities,
         coalesced: 0,
         rejections_dropped: 0,
+    }
+}
+
+/// Records an edit at `at`: its section is dirty, and so is every neighbour
+/// whose bordered mesh reads that voxel. A neighbour at offset `e` from the
+/// edited section reads it iff, on each axis, `e` is 0, +1 with the voxel on
+/// that axis's last layer, or -1 with it on the first (`mesh_section_with_borders`
+/// never reads the `[-1, -1, -1]` neighbour's corner, so `e = [1, 1, 1]` is
+/// excluded).
+fn note_edit(
+    at: VoxelCoord,
+    touched: &mut BTreeSet<SectionIndex>,
+    remesh: &mut BTreeSet<SectionIndex>,
+) {
+    let Some((s, l)) = at.locate() else { return };
+    touched.insert(s);
+    remesh.insert(s);
+    let (base, local) = ([s.x(), s.y(), s.z()], [l.x(), l.y(), l.z()]);
+    let options = |a: usize| {
+        let mut o = vec![0i8];
+        if local[a] == 31 {
+            o.push(1);
+        }
+        if local[a] == 0 {
+            o.push(-1);
+        }
+        o
+    };
+    for &ex in &options(0) {
+        for &ey in &options(1) {
+            for &ez in &options(2) {
+                if [ex, ey, ez] == [0; 3] || [ex, ey, ez] == [1; 3] {
+                    continue;
+                }
+                let n = [0, 1, 2].map(|a| i16::from(base[a]) + i16::from([ex, ey, ez][a]));
+                if n.iter().all(|v| (0..32).contains(v)) {
+                    remesh.extend(SectionIndex::new(n[0] as u8, n[1] as u8, n[2] as u8).ok());
+                }
+            }
+        }
     }
 }
 
@@ -330,6 +438,17 @@ fn fold(old: TickOutput, next: &mut TickOutput) {
     let excess = rejections.len().saturating_sub(MAX_REJECTIONS);
     rejections.drain(..excess);
     next.rejections = rejections;
+
+    next.remesh = old
+        .remesh
+        .into_iter()
+        .chain(std::mem::take(&mut next.remesh))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut inputs = old.inputs;
+    inputs.append(&mut next.inputs);
+    next.inputs = inputs;
 
     next.coalesced += old.coalesced + 1;
     next.rejections_dropped += old.rejections_dropped + excess as u64;
