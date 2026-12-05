@@ -1,5 +1,5 @@
 //! The sim thread, input and output channels, and section snapshots --
-//! `SPEC.md` section 11.2. Empty until phase F.
+//! `SPEC.md` section 11.2.
 //!
 //! # Class: boundary
 //!
@@ -15,3 +15,13 @@
 //! never drives it.
 
 pub mod present;
+
+mod sim;
+
+pub use sim::{
+    Avatar, Bridge, BridgeConfig, Clock, EntitySnapshot, MAX_CATCH_UP, MAX_REJECTIONS,
+    OUTPUT_CAPACITY, TickOutput,
+};
+
+#[cfg(test)]
+mod tests;
