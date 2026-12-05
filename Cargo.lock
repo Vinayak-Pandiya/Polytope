@@ -4558,6 +4558,7 @@ dependencies = [
  "polytope-mesh",
  "polytope-sim-core",
  "polytope-voxel",
+ "polytope-worldgen",
 ]
 
 [[package]]

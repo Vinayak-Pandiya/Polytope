@@ -27,6 +27,9 @@ pub fn mesh_section(section: &Section) -> MeshData {
 }
 
 #[cfg(test)]
+mod region_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use polytope_voxel::{MaterialId, Voxel};

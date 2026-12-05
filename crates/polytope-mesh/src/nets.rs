@@ -3,7 +3,9 @@
 /// A sampled scalar field on a regular grid. Sample `(x, y, z)` is at
 /// `origin + (x, y, z) * voxel_size` metres and lives at index
 /// `x + nx * (z + nz * y)` (x fastest, then z, then y: the section scan order).
-/// A sample is solid when `density >= iso`.
+/// A sample is solid when it is finite and `density >= iso`: a NaN or infinite
+/// sample counts as outside (and is read as `iso - 1e6` where a crossing or a
+/// gradient needs a number), so bad input never yields a NaN position.
 pub struct Field<'a> {
     pub dims: [usize; 3],
     pub density: &'a [f32],
@@ -23,6 +25,10 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
+fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
 /// Naive Surface Nets: one vertex per grid cell the surface crosses, one quad
 /// per sign-changing grid edge whose four cells all exist.
 pub fn surface_nets(f: &Field) -> MeshData {
@@ -37,6 +43,10 @@ pub fn surface_nets(f: &Field) -> MeshData {
     let (cx, cy, cz) = (nx - 1, ny - 1, nz - 1);
     let cell = |x: usize, y: usize, z: usize| x + cx * (z + cz * y);
     let mut vert = vec![u32::MAX; cx * cy * cz];
+    // Each vertex relative to its own cell: the degenerate-triangle test
+    // below works on these, so its answer does not depend on the field's
+    // position or origin.
+    let mut rel: Vec<[f32; 3]> = Vec::new();
 
     for y in 0..cy {
         for z in 0..cz {
@@ -46,26 +56,26 @@ pub fn surface_nets(f: &Field) -> MeshData {
                 let mut cd = [0.0f32; 8];
                 for (k, d) in cd.iter_mut().enumerate() {
                     let (a, b, c) = corner(k);
-                    *d = f.density[at(a, b, c)];
+                    let raw = f.density[at(a, b, c)];
+                    *d = if raw.is_finite() { raw } else { f.iso - 1.0e6 };
                     mask |= u8::from(*d >= f.iso) << k;
                 }
                 if mask == 0 || mask == 255 {
                     continue;
                 }
-                // Mean of the edge crossings, in absolute sample units.
+                // Mean of the edge crossings, relative to the cell's corner 0
+                // (so it does not depend on where the cell sits in the field).
                 let (mut sum, mut cnt) = ([0.0f32; 3], 0.0f32);
                 for k in 0..8usize {
                     for bit in [1usize, 2, 4] {
                         if k & bit != 0 || ((mask >> k) ^ (mask >> (k | bit))) & 1 == 0 {
                             continue;
                         }
-                        let (a, b, c) = corner(k);
-                        let (a2, b2, c2) = corner(k | bit);
                         let (d0, d1) = (cd[k], cd[k | bit]);
                         let t = (f.iso - d0) / (d1 - d0);
-                        let (p0, p1) = ([a, b, c], [a2, b2, c2]);
-                        for i in 0..3 {
-                            sum[i] += p0[i] as f32 + t * (p1[i] as f32 - p0[i] as f32);
+                        for (i, si) in sum.iter_mut().enumerate() {
+                            let lo = (k >> i & 1) as f32;
+                            *si += lo + t * ((k | bit) >> i & 1) as f32 - t * lo;
                         }
                         cnt += 1.0;
                     }
@@ -103,10 +113,12 @@ pub fn surface_nets(f: &Field) -> MeshData {
                     [0.0, 1.0, 0.0]
                 };
                 vert[cell(x, y, z)] = out.positions.len() as u32;
+                let r = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+                rel.push(r);
                 out.positions.push([
-                    f.origin[0] + (sum[0] / cnt) * f.voxel_size,
-                    f.origin[1] + (sum[1] / cnt) * f.voxel_size,
-                    f.origin[2] + (sum[2] / cnt) * f.voxel_size,
+                    f.origin[0] + (x as f32 + r[0]) * f.voxel_size,
+                    f.origin[1] + (y as f32 + r[1]) * f.voxel_size,
+                    f.origin[2] + (z as f32 + r[2]) * f.voxel_size,
                 ]);
                 out.normals.push(normal);
                 out.materials.push(best.0);
@@ -128,11 +140,32 @@ pub fn surface_nets(f: &Field) -> MeshData {
                         c[v] -= dv;
                         vert[cell(c[0], c[1], c[2])]
                     };
-                    let (c00, c10, c11, c01) = (id(1, 1), id(0, 1), id(0, 0), id(1, 0));
-                    if lo {
-                        out.indices.extend([c00, c10, c11, c00, c11, c01]);
-                    } else {
-                        out.indices.extend([c00, c11, c10, c00, c01, c11]);
+                    let ids = [id(1, 1), id(0, 1), id(0, 0), id(1, 0)];
+                    // The quad's corners in cell units relative to this cell.
+                    let q: [[f32; 3]; 4] = std::array::from_fn(|k| {
+                        let mut r = rel[ids[k] as usize];
+                        r[u] -= [1.0, 0.0, 0.0, 1.0][k];
+                        r[v] -= [1.0, 1.0, 0.0, 0.0][k];
+                        r
+                    });
+                    let flat = |t: &[usize; 3]| {
+                        let (a, b) = (sub(q[t[1]], q[t[0]]), sub(q[t[2]], q[t[0]]));
+                        let c = [
+                            a[1] * b[2] - a[2] * b[1],
+                            a[2] * b[0] - a[0] * b[2],
+                            a[0] * b[1] - a[1] * b[0],
+                        ];
+                        c[0] * c[0] + c[1] * c[1] + c[2] * c[2] == 0.0
+                    };
+                    // Split along 0-2, unless that leaves a zero-area triangle
+                    // and 1-3 leaves fewer. When both diagonals do, the
+                    // triangle stays: dropping it would open the mesh.
+                    let (d02, d13) = ([[0, 1, 2], [0, 2, 3]], [[0, 1, 3], [1, 2, 3]]);
+                    let bad = |d: &[[usize; 3]; 2]| d.iter().filter(|t| flat(t)).count();
+                    let d = if bad(&d13) < bad(&d02) { d13 } else { d02 };
+                    for [a, b, c] in d {
+                        let (b, c) = if lo { (b, c) } else { (c, b) };
+                        out.indices.extend([ids[a], ids[b], ids[c]]);
                     }
                 }
             }
