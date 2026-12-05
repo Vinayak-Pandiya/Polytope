@@ -14,3 +14,6 @@
 //! The extractor takes a sampled scalar field and a voxel size, not a section,
 //! because the same code meshes creature fields at M3 and prefabs at M5
 //! (`SPEC.md` section 9.3). Meshing one 32 m section is one caller of it.
+
+pub use nets::{Field, MeshData, surface_nets};
+mod nets;
