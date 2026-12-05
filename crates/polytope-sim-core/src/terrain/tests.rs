@@ -400,6 +400,14 @@ fn section_proofs_compose_with_world_level_siblings() {
     let mut bad = proof.clone();
     bad.chunk_position = 0;
     assert_ne!(bad.world_root(&canonical), Some(root), "chunk position");
+    // Position and count are part of the claim: a position at or past the
+    // count, or a zero count, is no proof at all.
+    let mut bad = proof.clone();
+    bad.chunk_position = 3;
+    assert_eq!(bad.world_root(&canonical), None, "position past the count");
+    let mut bad = proof.clone();
+    bad.chunk_count = 0;
+    assert_eq!(bad.world_root(&canonical), None, "zero count");
 }
 
 #[test]

@@ -296,3 +296,86 @@ impl DepositGen {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::density::Layer;
+    use crate::noise::{Fractal, StackSpec};
+
+    /// A generator whose only use here is `member`: a deposit whose noise has
+    /// amplitude `a` (0 switches it off).
+    fn gen_with_amplitude(a: i64) -> DepositGen {
+        let spec = StackSpec {
+            fractal: Fractal::Fbm,
+            seed: 1,
+            octaves: 1,
+            wavelength_m: 8,
+            lacunarity: 2,
+            gain: 0.5,
+            period_m: [4096, 4096],
+        };
+        DepositGen {
+            p: Deposits {
+                noise: Layer {
+                    fractal: Fractal::Fbm,
+                    octaves: 1,
+                    wavelength_m: 8,
+                    lacunarity: 2,
+                    gain: 0.5,
+                    amplitude_m: a,
+                },
+                chance: 256,
+                radius_min_m: 1,
+                radius_max_m: 15,
+            },
+            noise: Stack::new(&spec).unwrap(),
+            origin: [0, 0, 0],
+            seed: 0,
+            period: [4096, 4096],
+        }
+    }
+
+    /// Membership exactly at the lumpy radius, radius 5 about the origin.
+    /// Member iff `d^2 <= 25` and `d^2 < r^2`, with `r = 5 - a/2 (1 + N)`.
+    #[test]
+    fn membership_is_strict_at_the_lumpy_radius() {
+        let blob = Blob {
+            centre: [0, 0, 0],
+            radius: 5,
+            ore: IRON_ORE,
+        };
+        // Noise off (a = 0): r = 5, so d^2 = 25 is the surface, and the noise
+        // closure must never be asked.
+        let off = gen_with_amplitude(0);
+        let never = || -> f64 { panic!("noise is off") };
+        assert!(off.member(&blob, [4, 0, 0], never), "d^2 = 16 < 25");
+        assert!(
+            !off.member(&blob, [5, 0, 0], never),
+            "d^2 = 25 is the surface"
+        );
+        assert!(
+            !off.member(&blob, [3, 4, 0], never),
+            "d^2 = 25 is the surface"
+        );
+        assert!(
+            !off.member(&blob, [6, 0, 0], never),
+            "d^2 = 36 outside the ball"
+        );
+        // Noise on, N = 0 (a = 4): r = 5 - 2 = 3, so d^2 = 9 is the surface.
+        let on = gen_with_amplitude(4);
+        let n0 = || 0.0;
+        assert!(on.member(&blob, [2, 0, 0], n0), "d^2 = 4 < 9");
+        assert!(on.member(&blob, [2, 2, 0], n0), "d^2 = 8 < 9");
+        assert!(!on.member(&blob, [3, 0, 0], n0), "d^2 = 9 is the surface");
+        assert!(!on.member(&blob, [2, 2, 1], n0), "d^2 = 9 is the surface");
+        assert!(!on.member(&blob, [4, 0, 0], n0), "d^2 = 16 past r");
+        // N = -1 (a = 4): r = 5, the whole ball, strict at its edge again.
+        let n_low = || -1.0;
+        assert!(on.member(&blob, [4, 0, 0], n_low), "d^2 = 16 < 25");
+        assert!(
+            !on.member(&blob, [5, 0, 0], n_low),
+            "d^2 = 25 is the surface"
+        );
+    }
+}

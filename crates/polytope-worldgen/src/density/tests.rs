@@ -375,7 +375,21 @@ fn check_classification(descriptors: u64, columns: u64) -> Tally {
             } else {
                 (dice.below(32) as i64, dice.below(32) as i64)
             };
-            let (x0, z0) = (origin[0] + 32 * sx, origin[2] + 32 * sz);
+            // Off-grid in x and/or z (a section spanning two deposit cells
+            // on that axis, `touching`'s general case): a quarter each way,
+            // the rest cell-aligned. The seam chunk stays aligned.
+            let mode = if c == 0 { 0 } else { dice.below(4) };
+            let ex = if mode & 1 != 0 {
+                1 + dice.below(31) as i64
+            } else {
+                0
+            };
+            let ez = if mode & 2 != 0 {
+                1 + dice.below(31) as i64
+            } else {
+                0
+            };
+            let (x0, z0) = (origin[0] + 32 * sx + ex, origin[2] + 32 * sz + ez);
             let column = g.column_at(x0, z0);
             // The 3D term's bound: perturbation plus overhang (caves only
             // ever lower the field).
