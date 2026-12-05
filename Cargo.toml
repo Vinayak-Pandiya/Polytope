@@ -42,6 +42,7 @@ polytope-testsim = { path = "crates/polytope-testsim" }
 polytope-voxel = { path = "crates/polytope-voxel" }
 polytope-worldgen = { path = "crates/polytope-worldgen" }
 polytope-store = { path = "crates/polytope-store" }
+polytope-worldtool = { path = "crates/polytope-worldtool" }
 polytope-mesh = { path = "crates/polytope-mesh" }
 polytope-ui = { path = "crates/polytope-ui" }
 polytope-bridge = { path = "crates/polytope-bridge" }

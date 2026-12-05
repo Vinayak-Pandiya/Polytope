@@ -7,9 +7,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use polytope_sim_core::{
-    EmptySections, InputCommand, MaterialId, RejectReason, VoxelCoord, tick_to_nanos,
+    EmptySections, InputCommand, MaterialId, RejectReason, SectionSource, VoxelCoord, tick_to_nanos,
 };
-use polytope_voxel::Section;
+use polytope_voxel::{Section, SectionIndex};
 
 use crate::{Bridge, BridgeConfig, Clock, OUTPUT_CAPACITY, TickOutput};
 
@@ -40,10 +40,14 @@ struct Rig {
 
 impl Rig {
     fn new() -> Rig {
+        Rig::with_source(Box::new(EmptySections::new()))
+    }
+
+    fn with_source(source: Box<dyn SectionSource>) -> Rig {
         let clock = Arc::new(FakeClock::default());
         let bridge = Bridge::start(BridgeConfig {
             seed: 7,
-            source: Box::new(EmptySections::new()),
+            source,
             actors: vec![VoxelCoord::new(10, 0, 10)],
             clock: clock.clone(),
         });
@@ -189,4 +193,138 @@ fn stalled_consumer_is_bounded_and_loses_no_edits() {
         total,
         "every tick accounted for"
     );
+}
+
+fn section_of(x: i32, y: i32, z: i32) -> SectionIndex {
+    VoxelCoord::new(x, y, z).locate().unwrap().0
+}
+
+fn set_at(rig: &Rig, at: VoxelCoord, material: u16) -> InputCommand {
+    InputCommand::SetVoxel {
+        actor: rig.bridge.actors()[0],
+        at,
+        material: MaterialId(material),
+        density: 255,
+    }
+}
+
+/// Two edits to one voxel in different ticks, consumer never reading: the
+/// folded output carries the later bytes, not the oldest.
+#[test]
+fn folding_keeps_the_latest_section_bytes() {
+    let rig = Rig::new();
+    let at = VoxelCoord::new(11, 0, 10);
+    rig.bridge.send_input(vec![set_at(&rig, at, 1)]);
+    rig.clock.set(tick_to_nanos(1));
+    std::thread::sleep(Duration::from_millis(200));
+    rig.bridge.send_input(vec![set_at(&rig, at, 2)]);
+    rig.clock.set(tick_to_nanos(OUTPUT_CAPACITY as u64 * 2));
+    std::thread::sleep(Duration::from_millis(500));
+    let out = rig.bridge.drain_outputs();
+    assert!(out[0].coalesced > 0, "the edits were folded");
+    let (_, bytes) = &out[0].dirty_sections[0];
+    let section = Section::from_canonical(bytes).unwrap();
+    assert_eq!(
+        section.get(at.locate().unwrap().1).material(),
+        MaterialId(2)
+    );
+    // The input log survives folding: both edits, in tick order.
+    let ticks: Vec<u64> = out.iter().flat_map(|o| &o.inputs).map(|i| i.0).collect();
+    assert_eq!(ticks.len(), 2);
+    assert!(ticks[0] < ticks[1]);
+}
+
+/// A FillBox across a section face reports every section it touched.
+#[test]
+fn fill_box_reports_all_its_sections() {
+    let mut rig = Rig::new();
+    rig.bridge.send_input(vec![InputCommand::FillBox {
+        actor: rig.bridge.actors()[0],
+        min: VoxelCoord::new(30, 5, 10),
+        max: VoxelCoord::new(34, 6, 11),
+        material: MaterialId(1),
+        density: 255,
+    }]);
+    let out = rig.run(1).pop().unwrap();
+    assert!(out.rejections.is_empty());
+    let a = section_of(30, 5, 10);
+    let b = section_of(34, 5, 10);
+    assert_ne!(a, b);
+    let got: Vec<_> = out.dirty_sections.iter().map(|d| d.0).collect();
+    assert_eq!(got, vec![a, b]);
+    assert!(out.remesh.contains(&a) && out.remesh.contains(&b));
+}
+
+#[test]
+fn remesh_adds_border_neighbours_only() {
+    let mut rig = Rig::new();
+    // Interior voxel: just its own section.
+    rig.bridge
+        .send_input(vec![set_at(&rig, VoxelCoord::new(11, 5, 10), 1)]);
+    let out = rig.run(1).pop().unwrap();
+    assert_eq!(out.remesh, vec![section_of(11, 5, 10)]);
+    // Local x = 31, y = 0 (the section's bottom layer): an edge voxel, so the
+    // +x, -y and +x-y neighbours read it; -x-y-z-style corners do not apply.
+    rig.bridge
+        .send_input(vec![set_at(&rig, VoxelCoord::new(31, 0, 10), 1)]);
+    let out = rig.run(1).pop().unwrap();
+    let mut want = vec![
+        section_of(31, 0, 10),
+        section_of(32, 0, 10),
+        section_of(31, -1, 10),
+        section_of(32, -1, 10),
+    ];
+    want.sort();
+    assert_eq!(out.remesh, want);
+    assert_eq!(out.dirty_sections.len(), 1, "neighbours are not resent");
+}
+
+#[test]
+fn input_records_carry_the_exact_bytes() {
+    let mut rig = Rig::new();
+    let cmds = vec![set(&rig, 11), set(&rig, 900)];
+    rig.bridge.send_input(cmds.clone());
+    let first = rig.run(1).pop().unwrap();
+    assert_eq!(
+        first.inputs,
+        vec![(
+            0,
+            polytope_sim_core::encode_commands(&cmds).bytes().to_vec()
+        )]
+    );
+    assert!(rig.run(1).pop().unwrap().inputs.is_empty());
+}
+
+/// The fake clock is set right after `start` returns; the first tick must
+/// still happen (the origin is read before the thread exists).
+#[test]
+fn clock_set_immediately_after_start_is_not_missed() {
+    for _ in 0..20 {
+        let mut rig = Rig::new();
+        assert_eq!(rig.run(1)[0].tick, 0);
+    }
+}
+
+#[derive(Debug)]
+struct Boom;
+
+impl SectionSource for Boom {
+    fn generate(&self, _: SectionIndex) -> Section {
+        panic!("boom from the source")
+    }
+}
+
+#[test]
+fn a_sim_thread_panic_is_reported() {
+    let rig = Rig::with_source(Box::new(Boom));
+    assert_eq!(rig.bridge.health(), Ok(()));
+    rig.bridge.request_sections(vec![section_of(40, 0, 40)]);
+    rig.clock.set(tick_to_nanos(1));
+    for _ in 0..2000 {
+        if rig.bridge.health().is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(rig.bridge.health().unwrap_err().contains("boom"));
 }

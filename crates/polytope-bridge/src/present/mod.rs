@@ -1,6 +1,9 @@
 //! Presentation-side adapters. Floats are permitted here (see `POLICY_OVERRIDES`
 //! in `xtask/src/lint.rs`); nothing in this subtree may flow back into sim state.
 
+mod render_world;
+pub use render_world::RenderWorld;
+
 use polytope_mesh::{Field, MeshData, surface_nets, surface_nets_owned};
 use polytope_voxel::{LocalPos, SECTION_EDGE, SECTION_VOLUME, Section};
 
