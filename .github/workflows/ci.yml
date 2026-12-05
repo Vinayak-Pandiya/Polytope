@@ -199,6 +199,61 @@ jobs:
           # (CLAUDE.md).
           retention-days: 7
 
+      # PLAN.md C8: this platform's chunk roots and leaves for the worldgen
+      # gate (about 30 s in release). Compared by the `worldgen-gate` job.
+      - name: Worldgen gate files (PLAN.md C8)
+        if: matrix.profile == 'release'
+        run: |
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            gate --out-dir worldgen-${{ matrix.triple }}
+
+      - name: Upload the worldgen gate files (PLAN.md C8)
+        if: matrix.profile == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: worldgen-${{ matrix.triple }}
+          path: worldgen-${{ matrix.triple }}/*.root
+          if-no-files-found: error
+          retention-days: 7
+
+  # ---------------------------------------------------------------------------
+  # PLAN.md C8 -- the worldgen gate. Same shape as the replay gate: every
+  # platform's release leg uploads its chunk-root files (the `test` job's
+  # "Worldgen gate files" steps), this job downloads all three and compares
+  # them with each other and with the committed golden roots. Blocking, like
+  # `crossplat`: it must also be a required status check in branch protection.
+  # ---------------------------------------------------------------------------
+  worldgen-gate:
+    name: worldgen gate
+    runs-on: ubuntu-24.04
+    needs: test
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      - name: Download every platform's worldgen files
+        uses: actions/download-artifact@v5
+        with:
+          pattern: worldgen-*
+          path: worldgen-artifacts
+
+      - name: Show what arrived
+        run: find worldgen-artifacts -type f -printf '%10s  %p\n' | sort -k2
+
+      - name: Guard -- every platform uploaded every chunk
+        run: |
+          count=$(find worldgen-artifacts -name '*.root' | wc -l)
+          echo "found $count chunk file(s)"
+          if [ "$count" -ne 9 ]; then
+            echo "expected 9 chunk files (3 platforms x 3 chunks), found $count." >&2
+            exit 1
+          fi
+
+      - name: Compare (PLAN.md C8)
+        run: |
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            verify --dir worldgen-artifacts --expect-platforms 3 --golden
+
   # ---------------------------------------------------------------------------
   # PLAN.md F2 and F3 -- the cross-platform replay gate.
   #
