@@ -4541,6 +4541,7 @@ name = "polytope-benches"
 version = "0.0.0"
 dependencies = [
  "criterion",
+ "polytope-bridge",
  "polytope-f64",
  "polytope-field",
  "polytope-fixed",
@@ -4558,6 +4559,7 @@ dependencies = [
  "polytope-mesh",
  "polytope-sim-core",
  "polytope-voxel",
+ "polytope-worldgen",
 ]
 
 [[package]]

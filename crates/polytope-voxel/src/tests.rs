@@ -307,3 +307,44 @@ fn from_voxels_matches_voxel_by_voxel_writes() {
         Section::from_voxels(vec![Voxel::EMPTY; SECTION_VOLUME - 1].into_boxed_slice()).is_none()
     );
 }
+
+/// The bulk box read gives what `get` gives, in scan order, for all three
+/// representations and for empty and single-voxel boxes.
+#[test]
+fn for_each_in_box_matches_get_in_every_representation() {
+    let (dense, _) = dense_section();
+    let mut paletted = Section::uniform(vox(1, 255));
+    for i in (0..SECTION_VOLUME).step_by(7) {
+        paletted.set(pos(i), vox(2, 100));
+    }
+    let uniform = Section::uniform(vox(3, 9));
+    assert_eq!(dense.representation(), Representation::Dense);
+    assert_eq!(paletted.representation(), Representation::Paletted);
+    assert_eq!(uniform.representation(), Representation::Uniform);
+    for s in [&dense, &paletted, &uniform] {
+        for (min, max) in [
+            ([0, 0, 0], [31, 31, 31]),
+            ([3, 30, 0], [31, 31, 5]),
+            ([31, 31, 31], [31, 31, 31]),
+        ] {
+            let mut want = Vec::new();
+            for y in min[1]..=max[1] {
+                for z in min[2]..=max[2] {
+                    for x in min[0]..=max[0] {
+                        want.push((x, y, z, s.get(LocalPos::new(x, y, z).unwrap())));
+                    }
+                }
+            }
+            let mut got = Vec::new();
+            s.for_each_in_box(min, max, |x, y, z, v| got.push((x, y, z, v)));
+            assert_eq!(got, want);
+        }
+        s.for_each_in_box([5, 0, 0], [4, 31, 31], |_, _, _, _| panic!("empty box"));
+    }
+}
+
+#[test]
+#[should_panic(expected = "box past the section")]
+fn for_each_in_box_rejects_a_box_past_the_section() {
+    Section::uniform(Voxel::EMPTY).for_each_in_box([0; 3], [32, 0, 0], |_, _, _, _| {});
+}

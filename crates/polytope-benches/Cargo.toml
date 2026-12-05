@@ -24,6 +24,8 @@ polytope-sim-core.workspace = true
 polytope-worldgen.workspace = true
 # M1 SPEC.md 15: rehash after a single-voxel edit.
 polytope-voxel.workspace = true
+# PLAN.md E2/E5: bordered section meshing time.
+polytope-bridge.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true

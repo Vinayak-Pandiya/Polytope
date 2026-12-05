@@ -274,3 +274,75 @@ fn section_timing() {
     }
     println!("surface_nets 32^3: {:?}, {tri} triangles", t.elapsed() / n);
 }
+
+/// Samples exactly at the iso level are solid (`>=`): a 2^3 box of 128s in
+/// zeros is a closed cube, crossings sitting on the box's own samples.
+#[test]
+fn samples_exactly_at_iso_are_solid() {
+    let m = mesh([6; 3], 1.0, [0.0; 3], |x, y, z| {
+        if (2..=3).contains(&x) && (2..=3).contains(&y) && (2..=3).contains(&z) {
+            (128.0, 5)
+        } else {
+            (0.0, 0)
+        }
+    });
+    // 27 cells touch the box; the middle one is all solid. one quad per outward sample edge: 6 faces of 2x2.
+    assert_eq!((m.positions.len(), m.indices.len() / 3), (26, 48));
+    assert_closed_manifold(&m);
+    assert_no_degenerate(&m);
+    assert!(m.materials.iter().all(|&m| m == 5));
+    // t is 0 or 1 on every crossing, so every vertex lies on the box.
+    for p in &m.positions {
+        assert!(p.iter().all(|c| (2.0..=3.0).contains(c)), "{p:?}");
+    }
+    assert!(m.positions.contains(&[2.0, 2.0, 2.0]) && m.positions.contains(&[3.0, 3.0, 3.0]));
+    assert!(area_volume(&m).1 > 0.0);
+}
+
+/// A random-search find: with the 0-2 diagonal this field has a zero-area
+/// triangle (two corners of a quad on the same sample, a third collinear);
+/// the other diagonal gives two proper ones.
+#[test]
+fn quad_takes_the_other_diagonal_to_avoid_a_zero_area_triangle() {
+    #[rustfmt::skip]
+    let vals: [f32; 64] = [
+        128., 0., 255., 255., 255., 0., 255., 128., 0., 0., 255., 0., 128., 128., 0., 128.,
+        128., 0., 0., 0., 255., 128., 0., 255., 0., 0., 0., 128., 0., 255., 0., 128.,
+        128., 0., 0., 0., 0., 0., 128., 0., 128., 0., 255., 0., 0., 255., 0., 255.,
+        0., 0., 0., 0., 0., 0., 0., 128., 128., 255., 0., 0., 255., 0., 255., 128.,
+    ];
+    let m = mesh([4; 3], 1.0, [0.0; 3], |x, y, z| {
+        (vals[x + 4 * (z + 4 * y)], 1)
+    });
+    assert!(!m.indices.is_empty());
+    assert_no_degenerate(&m);
+}
+
+#[test]
+fn non_finite_samples_are_outside() {
+    // A solid slab below y = 3 with one NaN, one +inf and one -inf sample.
+    let at = |bad: f32, p: (usize, usize, usize)| {
+        mesh([6; 3], 1.0, [0.0; 3], |x, y, z| {
+            if (x, y, z) == p {
+                (bad, 1)
+            } else {
+                (if y < 3 { 255.0 } else { 0.0 }, 1)
+            }
+        })
+    };
+    // Mid-slab, at its top layer, and off the surface entirely.
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for p in [(2, 1, 2), (2, 2, 2), (2, 5, 2)] {
+            let m = at(bad, p);
+            assert!(!m.indices.is_empty());
+            for v in m.positions.iter().chain(&m.normals).flatten() {
+                assert!(v.is_finite(), "{bad} at {p:?}: {v}");
+            }
+        }
+    }
+    // The NaN sample is treated exactly as a sample below iso.
+    assert_eq!(
+        at(f32::NAN, (2, 2, 2)).positions,
+        at(0.0 - 1.0e6 + 128.0, (2, 2, 2)).positions
+    );
+}
