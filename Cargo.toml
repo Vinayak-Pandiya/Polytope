@@ -57,6 +57,9 @@ blake3 = { version = "1.8", default-features = false }
 # ponytail: default features; trim to the used subset if build time hurts.
 bevy = "=0.19.1"
 
+# Embedded ACID key-value store: polytope-store only (SPEC.md 10.3). Exact pin.
+redb = "=5.0.1"
+
 # Test and tooling only. None of these may appear in a sim crate's
 # `[dependencies]` -- only in `[dev-dependencies]` or in xtask.
 proptest = "1.11"
