@@ -37,6 +37,7 @@ extern crate std;
 
 pub mod density;
 pub mod descriptor;
+pub mod layout;
 pub mod noise;
 
 pub use density::{Deposit, Deposits, Generator, ReferenceParams, Stages, deposit_id};

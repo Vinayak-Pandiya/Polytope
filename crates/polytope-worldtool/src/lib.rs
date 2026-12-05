@@ -16,6 +16,8 @@
 //!
 //! As the binary: every source rule of the determinism lint applies.
 
+pub mod gate;
+
 use polytope_sim_core::{Deposit, DepositId, Hash, SectionSource};
 use polytope_voxel::{LocalPos, Section, SectionIndex};
 use polytope_worldgen::{ChunkDescriptor, Generator};
