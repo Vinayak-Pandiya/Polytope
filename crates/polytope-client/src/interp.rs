@@ -37,7 +37,12 @@ impl Interpolator {
 
     /// The position at `now_ticks` (tick periods since the bridge origin).
     pub fn sample(&self, now_ticks: f64) -> Option<[f32; 3]> {
-        let r = now_ticks - DELAY_TICKS;
+        self.sample_delayed(now_ticks, DELAY_TICKS)
+    }
+
+    /// [`Interpolator::sample`] with an explicit render delay (tests).
+    pub fn sample_delayed(&self, now_ticks: f64, delay: f64) -> Option<[f32; 3]> {
+        let r = now_ticks - delay;
         let time = |tick: u64| (tick + 1) as f64;
         let first = self.snaps.front()?;
         if r <= time(first.0) {
@@ -93,9 +98,18 @@ mod tests {
         (h % 2001) as f64 / 1000.0 - 1.0
     }
 
+    /// Worst-case snapshot delivery latency in the model, in tick periods:
+    /// most of a period, so the render delay's slack (`delay - 1`) is what
+    /// stands between smooth motion and a stall.
+    const LATENCY: f64 = 0.9;
+
     /// A 30 Hz sim moving one metre per tick, a display at `hz` with 15% frame
-    /// time jitter, snapshots delivered up to 0.15 tick late.
+    /// time jitter, snapshots delivered up to [`LATENCY`] late.
     fn run(hz: f64, naive: bool) -> Stats {
+        run_with(hz, naive, DELAY_TICKS)
+    }
+
+    fn run_with(hz: f64, naive: bool, delay: f64) -> Stats {
         let frame = 30.0 / hz; // ticks per frame
         let mut interp = Interpolator::default();
         let (mut now, mut next_tick, mut i) = (0.0f64, 0u64, 0u64);
@@ -104,14 +118,16 @@ mod tests {
             now += frame * (1.0 + 0.15 * jitter(i));
             i += 1;
             // Tick `k` ends at k + 1 and arrives a little later.
-            while ((next_tick + 1) as f64) + 0.075 * (1.0 + jitter(next_tick + 7_000)) <= now {
+            while ((next_tick + 1) as f64) + LATENCY / 2.0 * (1.0 + jitter(next_tick + 7_000))
+                <= now
+            {
                 interp.push(next_tick, [next_tick as f32, 0.0, 0.0]);
                 next_tick += 1;
             }
             let p = if naive {
                 next_tick.checked_sub(1).map(|k| [k as f32, 0.0, 0.0])
             } else {
-                interp.sample(now)
+                interp.sample_delayed(now, delay)
             };
             if let (Some(p), true) = (p, now > 4.0) {
                 samples.push((now, p[0]));
@@ -132,6 +148,20 @@ mod tests {
                 s.mean
             );
             assert!(s.cv < 0.01, "{hz} Hz stutters: cv {}", s.cv);
+        }
+    }
+
+    /// The latency model is tight enough to matter: a render delay of 1.2
+    /// periods leaves 0.2 of slack against up to 0.9 of latency, and stalls.
+    #[test]
+    fn a_shorter_delay_would_stutter() {
+        for hz in [30.0, 60.0, 144.0] {
+            let s = run_with(hz, false, 1.2);
+            println!("{hz:>5} Hz at 1.2: {s:?}");
+            assert!(
+                s.cv > 0.05 || !s.monotonic,
+                "{hz} Hz: delay 1.2 passed {s:?}"
+            );
         }
     }
 

@@ -19,11 +19,13 @@
 //! `request_sections` streams the surface band around the camera,
 //! `remesh` meshes a bounded number of dirty sections, and
 //! `interpolate_entities` places entity markers by the sim's timeline
-//! ([`interp`]). No sim state lives in the ECS (invariant 9): meshes and
+//! ([`interp`]), and `follow_player` puts the camera behind the player.
+//! `player_input` turns keys into integer `Move` commands ([`input`]). No sim state lives in the ECS (invariant 9): meshes and
 //! snapshot histories are copies.
 
 mod camera;
 mod clock;
+mod input;
 mod interp;
 mod world;
 
@@ -33,18 +35,23 @@ use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use polytope_bridge::{Bridge, BridgeConfig, Clock, VoxelCoord, worldgen_source};
 
-use camera::FlyCamera;
+use camera::{CameraMode, FlyCamera};
 use clock::InstantClock;
 use world::{Sim, Streaming, ViewRadius};
 
 const USAGE: &str = "usage: polytope-client [--seed N] [--chunk K] [--radius SECTIONS] \
-     [--cam X,Y,Z,YAW_DEG,PITCH_DEG] [--screenshot FILE.png]";
+     [--cam X,Y,Z,YAW_DEG,PITCH_DEG] [--spawn X,Y,Z] [--demo-step]      [--after SECS] [--screenshot FILE.png]";
 
 struct Args {
     seed: u64,
     chunk: u32,
     radius: i32,
     cam: [f32; 5],
+    /// Where the player appears (voxel), dropping to the ground from there.
+    spawn: [i32; 3],
+    demo_step: bool,
+    /// Earliest screenshot, seconds after start.
+    after: f32,
     screenshot: Option<String>,
 }
 
@@ -55,6 +62,9 @@ fn parse_args() -> Result<Args, String> {
         radius: 8,
         // Mid-chunk, above the surface band, looking over the terrain.
         cam: [512.0, 140.0, 600.0, 0.0, -25.0],
+        spawn: [512, 150, 600],
+        demo_step: false,
+        after: 0.0,
         screenshot: None,
     };
     let mut it = std::env::args().skip(1);
@@ -65,6 +75,12 @@ fn parse_args() -> Result<Args, String> {
             "--seed" => a.seed = val()?.parse().map_err(|_| bad("seed"))?,
             "--chunk" => a.chunk = val()?.parse().map_err(|_| bad("chunk"))?,
             "--radius" => a.radius = val()?.parse().map_err(|_| bad("radius"))?,
+            "--demo-step" => a.demo_step = true,
+            "--after" => a.after = val()?.parse().map_err(|_| bad("seconds"))?,
+            "--spawn" => {
+                let v: Vec<i32> = val()?.split(',').filter_map(|s| s.parse().ok()).collect();
+                a.spawn = v.try_into().map_err(|_| bad("spawn (want 3 integers)"))?;
+            }
             "--screenshot" => a.screenshot = Some(val()?),
             "--cam" => {
                 let v: Vec<f32> = val()?.split(',').filter_map(|s| s.parse().ok()).collect();
@@ -80,6 +96,7 @@ fn parse_args() -> Result<Args, String> {
 #[derive(Resource)]
 struct ScreenshotTo {
     file: String,
+    after: f32,
     frame: u32,
     saved_at: Option<u32>,
 }
@@ -88,11 +105,14 @@ fn screenshot(
     mut commands: Commands,
     mut shot: ResMut<ScreenshotTo>,
     st: Res<Streaming>,
+    time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
 ) {
     shot.frame += 1;
     match shot.saved_at {
-        None if st.idle_frames >= 30 || shot.frame >= 3000 => {
+        None if time.elapsed_secs() >= shot.after
+            && (st.idle_frames >= 30 || shot.frame >= 3000) =>
+        {
             info!(
                 "screenshot after {} frames: {} sections, {} meshes",
                 shot.frame, st.sections_loaded, st.meshes_built
@@ -123,14 +143,19 @@ fn main() {
     };
     let clock = Arc::new(InstantClock::new());
     let origin = clock.now_nanos();
-    // Stand-in actor (F3 replaces it with the player), floating near the camera.
-    let [cx, _, cz, ..] = args.cam;
+    let [sx, sy, sz] = args.spawn;
     let bridge = Bridge::start(BridgeConfig {
         seed: args.seed,
         source,
-        actors: vec![VoxelCoord::new(cx as i32 + 6, 110, cz as i32 - 20)],
+        actors: vec![VoxelCoord::new(sx, sy, sz)],
         clock: clock.clone(),
     });
+    // A sim that died while starting has no actors; say so rather than index.
+    if let Err(why) = bridge.health() {
+        eprintln!("error: the sim failed to start: {why}");
+        std::process::exit(1);
+    }
+    let player = bridge.actors().first().copied();
 
     let [x, y, z, yaw, pitch] = args.cam;
     let mut app = App::new();
@@ -146,7 +171,10 @@ fn main() {
         bridge,
         clock,
         origin,
+        player,
     })
+    .init_resource::<CameraMode>()
+    .init_resource::<input::SentIntent>()
     .insert_resource(ViewRadius(args.radius))
     .init_resource::<Streaming>()
     .add_systems(
@@ -179,17 +207,25 @@ fn main() {
     .add_systems(
         Update,
         (
+            camera::look,
             camera::fly_camera,
+            input::player_input,
             world::pump_bridge,
             world::request_sections,
             world::remesh,
             world::interpolate_entities,
+            camera::follow_player,
         )
             .chain(),
     );
+    if args.demo_step {
+        app.init_resource::<input::DemoStep>()
+            .add_systems(Update, input::demo_step.after(world::pump_bridge));
+    }
     if let Some(file) = args.screenshot {
         app.insert_resource(ScreenshotTo {
             file,
+            after: args.after,
             frame: 0,
             saved_at: None,
         })

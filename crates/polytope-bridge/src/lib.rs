@@ -17,15 +17,20 @@
 pub mod present;
 
 mod sim;
+mod source;
 mod world;
 
-pub use polytope_sim_core::{EntityId, TICK_HZ, VoxelCoord, Y_MIN, tick_to_nanos};
+pub use polytope_sim_core::{
+    Control, EntityId, InputCommand, MaterialId, POS_FRAC_BITS, TICK_HZ, VoxelCoord, Y_MIN,
+    tick_to_nanos,
+};
 pub use polytope_voxel::SectionIndex;
+pub use source::SourceFactory;
 pub use world::worldgen_source;
 
 pub use sim::{
-    Avatar, Bridge, BridgeConfig, Clock, EntitySnapshot, MAX_CATCH_UP, MAX_REJECTIONS,
-    OUTPUT_CAPACITY, TickOutput,
+    Bridge, BridgeConfig, Clock, EntitySnapshot, MAX_CATCH_UP, MAX_REJECTIONS, OUTPUT_CAPACITY,
+    TickOutput,
 };
 
 #[cfg(test)]
