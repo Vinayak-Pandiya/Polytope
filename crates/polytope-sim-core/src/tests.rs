@@ -658,6 +658,20 @@ fn restore_state_reproduces_world_and_allocator() {
     assert!(d.is_empty());
 }
 
+/// Generation 0 is never handed out, so a live entity in a generation-0 slot is
+/// a corrupt save, even when the entity id's own generation (0) agrees with it.
+#[test]
+fn restore_state_rejects_a_generation_zero_live_slot() {
+    let mut w: World<Body> = World::new(3);
+    let ghost = (EntityId::from_bits(0), Body::new(1, 1));
+    assert_eq!(
+        w.restore_state(1, vec![0], vec![ghost]),
+        Err(RestoreError::BadEntities)
+    );
+    assert!(w.is_empty());
+    assert_eq!(w.slots(), 0);
+}
+
 #[test]
 fn canonical_bytes_are_the_hashed_fields() {
     let b = Body::new(2, 3);

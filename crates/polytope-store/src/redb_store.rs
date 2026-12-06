@@ -4,10 +4,14 @@ use std::path::Path;
 
 use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
 
-use crate::store::{ChunkKey, ChunkStore, LAYOUT_VERSION, Op, StoreError, delta_key, snapshot_key};
+use crate::store::{
+    ChunkKey, ChunkStore, LAYOUT_VERSION, Op, SNAPSHOT_SLOTS, StoreError, delta_key, head_key,
+    snapshot_key,
+};
 
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const SNAPSHOTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("snapshots");
+const HEADS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("heads");
 const DELTAS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("deltas");
 const LAYOUT_KEY: &[u8] = b"layout";
 
@@ -41,6 +45,7 @@ impl RedbStore {
                 Some(_) => {}
             }
             txn.open_table(SNAPSHOTS).map_err(be)?;
+            txn.open_table(HEADS).map_err(be)?;
             txn.open_table(DELTAS).map_err(be)?;
         }
         txn.commit().map_err(be)?;
@@ -60,8 +65,11 @@ fn chunk_of(k: &[u8]) -> u64 {
 }
 
 impl ChunkStore for RedbStore {
-    fn put_snapshot(&mut self, chunk: ChunkKey, bytes: &[u8]) {
-        self.pending.push(Op::Snapshot(chunk, bytes.to_vec()));
+    fn put_snapshot(&mut self, chunk: ChunkKey, slot: u8, bytes: &[u8]) {
+        self.pending.push(Op::Snapshot(chunk, slot, bytes.to_vec()));
+    }
+    fn put_head(&mut self, chunk: ChunkKey, bytes: &[u8]) {
+        self.pending.push(Op::Head(chunk, bytes.to_vec()));
     }
     fn append_delta(&mut self, chunk: ChunkKey, tick: u64, bytes: &[u8]) {
         self.pending.push(Op::Delta(chunk, tick, bytes.to_vec()));
@@ -75,12 +83,21 @@ impl ChunkStore for RedbStore {
         let txn = self.db.begin_write().map_err(be)?;
         {
             let mut snaps = txn.open_table(SNAPSHOTS).map_err(be)?;
+            let mut heads = txn.open_table(HEADS).map_err(be)?;
             let mut deltas = txn.open_table(DELTAS).map_err(be)?;
             for op in ops {
                 match op {
-                    Op::Snapshot(c, b) => {
+                    Op::Snapshot(c, s, b) => {
+                        if s >= SNAPSHOT_SLOTS {
+                            return Err(StoreError::BadSlot(s));
+                        }
                         snaps
-                            .insert(snapshot_key(c).as_slice(), b.as_slice())
+                            .insert(snapshot_key(c, s).as_slice(), b.as_slice())
+                            .map_err(be)?;
+                    }
+                    Op::Head(c, b) => {
+                        heads
+                            .insert(head_key(c).as_slice(), b.as_slice())
                             .map_err(be)?;
                     }
                     Op::Delta(c, t, b) => {
@@ -127,10 +144,19 @@ impl ChunkStore for RedbStore {
         self.pending.clear();
     }
 
-    fn get_snapshot(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+    fn get_snapshot(&self, chunk: ChunkKey, slot: u8) -> Result<Option<Vec<u8>>, StoreError> {
         let t = self.db.begin_read().map_err(be)?;
         let snaps = t.open_table(SNAPSHOTS).map_err(be)?;
-        let v = snaps.get(snapshot_key(chunk).as_slice()).map_err(be)?;
+        let v = snaps
+            .get(snapshot_key(chunk, slot).as_slice())
+            .map_err(be)?;
+        Ok(v.map(|v| v.value().to_vec()))
+    }
+
+    fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+        let t = self.db.begin_read().map_err(be)?;
+        let heads = t.open_table(HEADS).map_err(be)?;
+        let v = heads.get(head_key(chunk).as_slice()).map_err(be)?;
         Ok(v.map(|v| v.value().to_vec()))
     }
 
@@ -155,9 +181,13 @@ impl ChunkStore for RedbStore {
     fn chunks(&self) -> Result<Vec<ChunkKey>, StoreError> {
         let t = self.db.begin_read().map_err(be)?;
         let snaps = t.open_table(SNAPSHOTS).map_err(be)?;
+        let heads = t.open_table(HEADS).map_err(be)?;
         let deltas = t.open_table(DELTAS).map_err(be)?;
         let mut out = Vec::new();
         for e in snaps.iter().map_err(be)? {
+            out.push(chunk_of(e.map_err(be)?.0.value()));
+        }
+        for e in heads.iter().map_err(be)? {
             out.push(chunk_of(e.map_err(be)?.0.value()));
         }
         // Jump past each chunk's run instead of walking every delta.

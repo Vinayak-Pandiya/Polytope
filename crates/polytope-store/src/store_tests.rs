@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use proptest::prelude::*;
 
-use crate::{ChunkStore, InMemoryStore, RedbStore, StoreError, delta_key, snapshot_key};
+use crate::{ChunkStore, InMemoryStore, RedbStore, StoreError, delta_key, head_key, snapshot_key};
 
 /// A unique temp file removed on drop.
 struct TempFile(PathBuf);
@@ -29,24 +29,47 @@ impl Drop for TempFile {
 
 fn conformance<S: ChunkStore>(mut s: S) {
     // Empty store.
-    assert_eq!(s.get_snapshot(1).unwrap(), None);
+    assert_eq!(s.get_snapshot(1, 0).unwrap(), None);
     assert!(s.deltas_from(1, 0).unwrap().is_empty());
     assert!(s.chunks().unwrap().is_empty());
 
     // Writes are invisible until commit, and discard drops them.
-    s.put_snapshot(1, b"a");
-    assert_eq!(s.get_snapshot(1).unwrap(), None);
+    s.put_snapshot(1, 0, b"a");
+    assert_eq!(s.get_snapshot(1, 0).unwrap(), None);
     s.discard();
     s.commit().unwrap();
-    assert_eq!(s.get_snapshot(1).unwrap(), None);
+    assert_eq!(s.get_snapshot(1, 0).unwrap(), None);
 
     // put / get / overwrite.
-    s.put_snapshot(1, b"a");
+    s.put_snapshot(1, 0, b"a");
     s.commit().unwrap();
-    assert_eq!(s.get_snapshot(1).unwrap().as_deref(), Some(&b"a"[..]));
-    s.put_snapshot(1, b"bb");
+    assert_eq!(s.get_snapshot(1, 0).unwrap().as_deref(), Some(&b"a"[..]));
+    s.put_snapshot(1, 0, b"bb");
     s.commit().unwrap();
-    assert_eq!(s.get_snapshot(1).unwrap().as_deref(), Some(&b"bb"[..]));
+    assert_eq!(s.get_snapshot(1, 0).unwrap().as_deref(), Some(&b"bb"[..]));
+
+    // Two snapshot slots and a head, independent of each other; a bad slot
+    // fails the whole commit.
+    s.put_snapshot(1, 1, b"slot1");
+    s.put_head(1, b"h");
+    s.commit().unwrap();
+    assert_eq!(s.get_snapshot(1, 0).unwrap().as_deref(), Some(&b"bb"[..]));
+    assert_eq!(
+        s.get_snapshot(1, 1).unwrap().as_deref(),
+        Some(&b"slot1"[..])
+    );
+    assert_eq!(s.get_head(1).unwrap().as_deref(), Some(&b"h"[..]));
+    assert_eq!(s.get_head(2).unwrap(), None);
+    s.put_head(1, b"lost");
+    s.put_snapshot(1, 2, b"bad");
+    assert_eq!(s.commit(), Err(StoreError::BadSlot(2)));
+    assert_eq!(s.get_head(1).unwrap().as_deref(), Some(&b"h"[..]), "atomic");
+    // A head alone makes a chunk exist.
+    s.put_head(99, b"only");
+    s.commit().unwrap();
+    assert_eq!(s.chunks().unwrap(), [1, 99]);
+    s.put_head(99, b"only");
+    s.commit().unwrap();
 
     // Appends read back ascending, from a tick, per chunk.
     for t in [3u64, 5, 9, 256, 70_000] {
@@ -61,7 +84,7 @@ fn conformance<S: ChunkStore>(mut s: S) {
     assert_eq!(s.deltas_from(7, 9).unwrap()[0].1, 9u64.to_le_bytes());
     assert!(s.deltas_from(7, 70_001).unwrap().is_empty());
     assert_eq!(s.deltas_from(8, 0).unwrap().len(), 1);
-    assert_eq!(s.chunks().unwrap(), [1, 7, 8]);
+    assert_eq!(s.chunks().unwrap(), [1, 7, 8, 99]);
 
     // Out-of-order and duplicate appends fail the whole commit atomically.
     for bad in [9u64, 70_000, 2, 70_001] {
@@ -89,14 +112,14 @@ fn conformance<S: ChunkStore>(mut s: S) {
     s.delete_deltas_through(7, u64::MAX);
     s.commit().unwrap();
     assert!(s.deltas_from(7, 0).unwrap().is_empty());
-    assert_eq!(s.chunks().unwrap(), [1, 8]);
+    assert_eq!(s.chunks().unwrap(), [1, 8, 99]);
 
     // Extreme chunk ids sort by value, not by insertion.
-    s.put_snapshot(u64::MAX, b"max");
-    s.put_snapshot(0, b"zero");
-    s.put_snapshot(256, b"mid");
+    s.put_snapshot(u64::MAX, 0, b"max");
+    s.put_snapshot(0, 0, b"zero");
+    s.put_snapshot(256, 0, b"mid");
     s.commit().unwrap();
-    assert_eq!(s.chunks().unwrap(), [0, 1, 8, 256, u64::MAX]);
+    assert_eq!(s.chunks().unwrap(), [0, 1, 8, 99, 256, u64::MAX]);
 
     // A queued delete and append in one batch apply in order.
     s.append_delta(2, 10, b"a");
@@ -120,7 +143,9 @@ fn conformance_redb() {
 
 #[test]
 fn key_layout_is_big_endian_and_ordered() {
-    assert_eq!(snapshot_key(1), [0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(snapshot_key(1, 1), [0, 0, 0, 0, 0, 0, 0, 1, 1]);
+    assert_eq!(head_key(1), [0, 0, 0, 0, 0, 0, 0, 1]);
+    assert!(snapshot_key(1, 1) < snapshot_key(2, 0));
     assert_eq!(
         delta_key(0x0102, 0x0304),
         [0, 0, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 3, 4]
@@ -135,16 +160,19 @@ fn redb_reopen_reads_identical_bytes() {
     let snap: Vec<u8> = (0..5000u32).map(|i| (i * 31) as u8).collect();
     {
         let mut s = RedbStore::open(&f.0).unwrap();
-        s.put_snapshot(4, &snap);
+        s.put_snapshot(4, 1, &snap);
+        s.put_head(4, b"head");
         s.append_delta(4, 1, b"one");
         s.append_delta(4, 2, b"two");
         s.commit().unwrap();
         // An uncommitted write is lost on drop.
-        s.put_snapshot(5, b"never");
+        s.put_snapshot(5, 0, b"never");
     }
     let s = RedbStore::open(&f.0).unwrap();
-    assert_eq!(s.get_snapshot(4).unwrap().unwrap(), snap);
-    assert_eq!(s.get_snapshot(5).unwrap(), None);
+    assert_eq!(s.get_snapshot(4, 1).unwrap().unwrap(), snap);
+    assert_eq!(s.get_snapshot(4, 0).unwrap(), None);
+    assert_eq!(s.get_head(4).unwrap().unwrap(), b"head");
+    assert_eq!(s.get_snapshot(5, 0).unwrap(), None);
     assert_eq!(
         s.deltas_from(4, 0).unwrap(),
         [(1, b"one".to_vec()), (2, b"two".to_vec())]
@@ -182,10 +210,10 @@ fn large_value_16_mib_round_trips() {
     let mut m = InMemoryStore::new();
     for s in [&mut r as &mut dyn ChunkStore, &mut m] {
         s.append_delta(1, 1, &big);
-        s.put_snapshot(1, &big);
+        s.put_snapshot(1, 0, &big);
         s.commit().unwrap();
         assert!(s.deltas_from(1, 0).unwrap()[0].1 == big);
-        assert!(s.get_snapshot(1).unwrap().unwrap() == big);
+        assert!(s.get_snapshot(1, 0).unwrap().unwrap() == big);
     }
 }
 
@@ -198,7 +226,7 @@ fn many_keys_come_back_in_order() {
         for t in 0..20u64 {
             r.append_delta(c * 1000, t, &[c as u8, t as u8]);
         }
-        r.put_snapshot(c * 1000 + 1, &[1]);
+        r.put_snapshot(c * 1000 + 1, 0, &[1]);
     }
     r.commit().unwrap();
     let chunks = r.chunks().unwrap();
@@ -231,7 +259,8 @@ fn backends_import_no_sim_crates() {
 
 #[derive(Debug, Clone)]
 enum Step {
-    Snap(u64, Vec<u8>),
+    Snap(u64, u8, Vec<u8>),
+    Head(u64, Vec<u8>),
     Delta(u64, u64, Vec<u8>),
     Delete(u64, u64),
     Commit,
@@ -243,7 +272,8 @@ fn step() -> impl Strategy<Value = Step> {
     let tick = prop_oneof![0u64..40, Just(u64::MAX)];
     let bytes = prop::collection::vec(any::<u8>(), 0..32);
     prop_oneof![
-        1 => (chunk.clone(), bytes.clone()).prop_map(|(c, b)| Step::Snap(c, b)),
+        1 => (chunk.clone(), 0u8..3, bytes.clone()).prop_map(|(c, s, b)| Step::Snap(c, s, b)),
+        1 => (chunk.clone(), bytes.clone()).prop_map(|(c, b)| Step::Head(c, b)),
         4 => (chunk.clone(), tick.clone(), bytes).prop_map(|(c, t, b)| Step::Delta(c, t, b)),
         1 => (chunk, tick).prop_map(|(c, t)| Step::Delete(c, t)),
         3 => Just(Step::Commit),
@@ -254,7 +284,10 @@ fn step() -> impl Strategy<Value = Step> {
 fn observe<S: ChunkStore>(s: &S) -> Vec<String> {
     let mut out = vec![format!("{:?}", s.chunks())];
     for c in [0, 1, 2, u64::MAX, 3] {
-        out.push(format!("{:?}", s.get_snapshot(c)));
+        for slot in 0..3 {
+            out.push(format!("{:?}", s.get_snapshot(c, slot)));
+        }
+        out.push(format!("{:?}", s.get_head(c)));
         out.push(format!("{:?}", s.deltas_from(c, 0)));
         out.push(format!("{:?}", s.deltas_from(c, 17)));
     }
@@ -273,7 +306,8 @@ proptest! {
         let mut m = InMemoryStore::new();
         for st in steps {
             match st {
-                Step::Snap(c, b) => { r.put_snapshot(c, &b); m.put_snapshot(c, &b); }
+                Step::Snap(c, s, b) => { r.put_snapshot(c, s, &b); m.put_snapshot(c, s, &b); }
+                Step::Head(c, b) => { r.put_head(c, &b); m.put_head(c, &b); }
                 Step::Delta(c, t, b) => { r.append_delta(c, t, &b); m.append_delta(c, t, &b); }
                 Step::Delete(c, t) => { r.delete_deltas_through(c, t); m.delete_deltas_through(c, t); }
                 Step::Discard => { r.discard(); m.discard(); }

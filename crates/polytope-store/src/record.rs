@@ -48,7 +48,17 @@
 //!                            slot_count x generation:u32       (entity allocator slots)
 //!                          entity_count:u32
 //!                            entity_count x (id:u64  len:u32  canonical component bytes)
+//! Head            0x34 v1  slot:u8  seed:u64  descriptor_hash[32]
+//!                          cur_tick:u64  cur_checksum[32]
+//!                          has_prev:u8   (0 or 1)
+//!                            if 1: prev_tick:u64  prev_checksum[32]
 //! ```
+//!
+//! A [`Head`] says which snapshot slot is current (`slot`, 0 or 1), the world
+//! seed and descriptor hash the chunk was saved under, and a checksum of each
+//! verified slot's *whole encoded bytes* (the loader's choice of hash; opaque
+//! here). The previous slot, always `1 - slot`, is present once a second
+//! snapshot has been promoted, and is the load fallback.
 //!
 //! Snapshot sections are strictly ascending by index (`< 32768`) and each
 //! body must pass `Section::from_canonical`. Entities are strictly ascending by
@@ -61,10 +71,12 @@ pub const KIND_DEPOSIT_COUNTER: u8 = 0x30;
 pub const KIND_DEPOSIT_SET: u8 = 0x31;
 pub const KIND_DELTA: u8 = 0x32;
 pub const KIND_SNAPSHOT: u8 = 0x33;
+pub const KIND_HEAD: u8 = 0x34;
 
 pub const DEPOSIT_COUNTER_VERSION: u8 = 1;
 pub const DEPOSIT_SET_VERSION: u8 = 1;
 pub const DELTA_VERSION: u8 = 1;
+pub const HEAD_VERSION: u8 = 1;
 /// Version 2 added the entity section. Version 1 (no entities) is rejected as
 /// `UnknownVersion`: no v1 snapshot was ever written outside tests, and a
 /// silent upgrade would restore a world without its entities.
@@ -106,6 +118,8 @@ pub enum RecordError {
     },
     /// Parsed, but re-encoding gives different bytes.
     NonCanonical,
+    /// A head slot other than 0 or 1.
+    BadSlot(u8),
 }
 
 struct Reader<'a> {
@@ -501,6 +515,97 @@ impl Snapshot {
             slots,
             entities,
         };
+        canonical(out.encode(), bytes)?;
+        Ok(out)
+    }
+}
+
+/// One verified snapshot slot: its tick and the checksum of its encoded bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct SlotRef {
+    pub tick: u64,
+    pub checksum: [u8; 32],
+}
+
+/// The chunk's pointer record: current slot, seed, descriptor, checksums.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Head {
+    slot: u8,
+    pub seed: u64,
+    pub descriptor_hash: [u8; 32],
+    pub current: SlotRef,
+    /// The other slot, as it was when last current.
+    pub previous: Option<SlotRef>,
+}
+
+impl Head {
+    /// `slot` is the current slot (0 or 1); the previous one is `1 - slot`.
+    pub fn new(
+        slot: u8,
+        seed: u64,
+        descriptor_hash: [u8; 32],
+        current: SlotRef,
+        previous: Option<SlotRef>,
+    ) -> Result<Self, RecordError> {
+        if slot > 1 {
+            return Err(RecordError::BadSlot(slot));
+        }
+        Ok(Self {
+            slot,
+            seed,
+            descriptor_hash,
+            current,
+            previous,
+        })
+    }
+
+    pub fn slot(&self) -> u8 {
+        self.slot
+    }
+
+    /// The slot holding [`previous`](Self::previous).
+    pub fn previous_slot(&self) -> u8 {
+        1 - self.slot
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = header(KIND_HEAD, HEAD_VERSION);
+        out.push(self.slot);
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.descriptor_hash);
+        out.extend_from_slice(&self.current.tick.to_le_bytes());
+        out.extend_from_slice(&self.current.checksum);
+        match &self.previous {
+            None => out.push(0),
+            Some(p) => {
+                out.push(1);
+                out.extend_from_slice(&p.tick.to_le_bytes());
+                out.extend_from_slice(&p.checksum);
+            }
+        }
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
+        let mut r = Reader::open(bytes, KIND_HEAD, HEAD_VERSION)?;
+        let [slot] = r.array()?;
+        let seed = r.u64()?;
+        let descriptor_hash = r.array()?;
+        let current = SlotRef {
+            tick: r.u64()?,
+            checksum: r.array()?,
+        };
+        let [flag] = r.array()?;
+        let previous = match flag {
+            0 => None,
+            1 => Some(SlotRef {
+                tick: r.u64()?,
+                checksum: r.array()?,
+            }),
+            _ => return Err(RecordError::NonCanonical),
+        };
+        r.finish()?;
+        let out = Self::new(slot, seed, descriptor_hash, current, previous)?;
         canonical(out.encode(), bytes)?;
         Ok(out)
     }

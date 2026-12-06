@@ -150,6 +150,39 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
         ("set", set.encode()),
         ("delta", delta(&mut rng).encode()),
         ("snapshot", snap.encode()),
+        (
+            "head",
+            Head::new(
+                1,
+                42,
+                [5; 32],
+                SlotRef {
+                    tick: 9,
+                    checksum: [6; 32],
+                },
+                Some(SlotRef {
+                    tick: 4,
+                    checksum: [7; 32],
+                }),
+            )
+            .unwrap()
+            .encode(),
+        ),
+        (
+            "head",
+            Head::new(
+                0,
+                1,
+                [0; 32],
+                SlotRef {
+                    tick: 0,
+                    checksum: [0; 32],
+                },
+                None,
+            )
+            .unwrap()
+            .encode(),
+        ),
     ]
 }
 
@@ -159,6 +192,7 @@ fn reencode(name: &str, b: &[u8]) -> Option<Vec<u8>> {
         "counter" => DepositCounter::decode(b).ok().map(|x| x.encode()),
         "set" => DepositSet::decode(b).ok().map(|x| x.encode()),
         "delta" => DeltaRecord::decode(b).ok().map(|x| x.encode()),
+        "head" => Head::decode(b).ok().map(|x| x.encode()),
         _ => Snapshot::decode(b).ok().map(|x| x.encode()),
     }
 }
@@ -440,6 +474,42 @@ fn golden_snapshot() {
     .unwrap();
     assert_eq!(snap.encode(), want);
     assert_eq!(Snapshot::decode(&want), Ok(snap));
+}
+
+/// `34 01`; slot 1; seed 2 as u64; descriptor hash 32 x `03`; current tick 5 and
+/// checksum 32 x `04`; previous present (`01`), tick 3, checksum 32 x `05`.
+#[test]
+fn golden_head() {
+    let mut want = vec![0x34, 0x01, 1, 2, 0, 0, 0, 0, 0, 0, 0];
+    want.extend_from_slice(&[3; 32]);
+    want.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
+    want.extend_from_slice(&[4; 32]);
+    want.push(1);
+    want.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
+    want.extend_from_slice(&[5; 32]);
+    let cur = SlotRef {
+        tick: 5,
+        checksum: [4; 32],
+    };
+    let prev = SlotRef {
+        tick: 3,
+        checksum: [5; 32],
+    };
+    let head = Head::new(1, 2, [3; 32], cur, Some(prev)).unwrap();
+    assert_eq!(head.encode(), want);
+    assert_eq!(Head::decode(&want), Ok(head));
+    assert_eq!(head.previous_slot(), 0);
+    // Slot 2 and a has-prev flag of 2 are refused.
+    assert_eq!(
+        Head::new(2, 2, [3; 32], cur, None),
+        Err(RecordError::BadSlot(2))
+    );
+    let mut bad = want.clone();
+    bad[2] = 2;
+    assert_eq!(Head::decode(&bad), Err(RecordError::BadSlot(2)));
+    let mut bad = want;
+    bad[2 + 1 + 8 + 32 + 8 + 32] = 2;
+    assert_eq!(Head::decode(&bad), Err(RecordError::NonCanonical));
 }
 
 /// Snapshot v2: entity section round trips, keys must ascend, a v1 snapshot is
