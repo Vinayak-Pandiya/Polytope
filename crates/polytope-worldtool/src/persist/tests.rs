@@ -154,7 +154,7 @@ fn snapshot_rebuilds_the_identical_world_and_log_replays_the_rest() {
             root_at_snapshot = a.state_root();
         }
         if t >= cut && !input.bytes().is_empty() {
-            let r = delta_record(t as u64, input).unwrap();
+            let r = delta_record(t as u64, [0; 32], input).unwrap();
             log.insert(r.tick, r.encode());
         }
         roots_a.push(advance_tick(&mut a, EDITS, input));
@@ -235,12 +235,15 @@ fn delta_body_is_the_input_bytes_verbatim() {
     let ore = ore_voxels(&descriptor());
     let actor = EntityId::from_bits(1);
     let input = encode_commands(&[InputCommand::Mine { actor, at: ore[0] }]);
-    let r = delta_record(3, &input).unwrap();
+    let r = delta_record(3, [0; 32], &input).unwrap();
     assert_eq!(delta_input(&r), input);
-    assert!(delta_record(3, &TickInput::empty()).is_err());
+    assert!(delta_record(3, [0; 32], &TickInput::empty()).is_err());
     // Not interpreted at this layer: movement and other inputs pass through.
     let other = TickInput::new(vec![0xAA, 1, 2, 3]);
-    assert_eq!(delta_input(&delta_record(4, &other).unwrap()), other);
+    assert_eq!(
+        delta_input(&delta_record(4, [0; 32], &other).unwrap()),
+        other
+    );
 }
 
 #[test]

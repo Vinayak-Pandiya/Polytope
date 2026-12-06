@@ -28,5 +28,5 @@ pub use store::{
 pub use record::{
     DELTA_VERSION, DEPOSIT_COUNTER_VERSION, DEPOSIT_SET_VERSION, DeltaRecord, DepositCounter,
     DepositSet, HEAD_VERSION, Head, KIND_DELTA, KIND_DEPOSIT_COUNTER, KIND_DEPOSIT_SET, KIND_HEAD,
-    KIND_SNAPSHOT, MAX_DELTA_BODY, RecordError, SNAPSHOT_VERSION, SlotRef, Snapshot,
+    KIND_SNAPSHOT, LastCommit, MAX_DELTA_BODY, RecordError, SNAPSHOT_VERSION, SlotRef, Snapshot,
 };

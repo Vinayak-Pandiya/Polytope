@@ -70,7 +70,7 @@ impl Rng {
 }
 
 /// `n` inputs: mining and voxel writes around `ore[0]` about half the time.
-fn inputs(seed: u64, ore: &[VoxelCoord], n: usize) -> Vec<TickInput> {
+pub(crate) fn inputs(seed: u64, ore: &[VoxelCoord], n: usize) -> Vec<TickInput> {
     let mut rng = Rng(seed);
     (0..n)
         .map(|t| {
@@ -273,14 +273,18 @@ impl<S: ChunkStore> ChunkStore for Faulty<S> {
     }
 }
 
-fn head_of<S: ChunkStore>(s: &S) -> Option<Head> {
+pub(crate) fn head_of<S: ChunkStore>(s: &S) -> Option<Head> {
     s.get_head(CHUNK)
         .unwrap()
         .map(|b| Head::decode(&b).unwrap())
 }
 
 /// Ticks `ins[..n]` through a persister, no automatic checkpoints.
-fn run<S: ChunkStore>(p: &mut Persister<S, Miner>, live: &mut World<Miner>, ins: &[TickInput]) {
+pub(crate) fn run<S: ChunkStore>(
+    p: &mut Persister<S, Miner>,
+    live: &mut World<Miner>,
+    ins: &[TickInput],
+) {
     for input in ins {
         p.tick(live, input).unwrap();
     }
@@ -305,12 +309,17 @@ fn compaction_keeps_the_log_back_to_the_previous_snapshot() {
         nonempty(0, 10),
         "log holds every non-empty tick"
     );
-    assert!(head_of(p.store()).is_none());
+    // Deltas were flushed, so a head exists, with no snapshot yet.
+    let h = head_of(p.store()).unwrap();
+    assert!(h.current.is_none() && h.previous.is_none());
     // First checkpoint: no previous snapshot, so nothing is superseded yet.
     p.checkpoint(&live).unwrap();
     assert_eq!(ticks(p.store()), nonempty(0, 10));
     let h = head_of(p.store()).unwrap();
-    assert_eq!((h.slot(), h.current.tick, h.previous), (0, 10, None));
+    assert_eq!(
+        (h.slot(), h.current.unwrap().tick, h.previous),
+        (0, 10, None)
+    );
     assert_eq!(roots(&p.load(Some(10)).unwrap()), roots(&live));
     run(&mut p, &mut live, &ins[10..20]);
     // Second: the log is trimmed to the first snapshot's tick (10), which is
@@ -318,7 +327,7 @@ fn compaction_keeps_the_log_back_to_the_previous_snapshot() {
     p.checkpoint(&live).unwrap();
     assert_eq!(ticks(p.store()), nonempty(10, 20));
     let h = head_of(p.store()).unwrap();
-    assert_eq!((h.slot(), h.current.tick), (1, 20));
+    assert_eq!((h.slot(), h.current.unwrap().tick), (1, 20));
     assert_eq!(h.previous.unwrap().tick, 10);
     assert_eq!(h.previous_slot(), 0);
     run(&mut p, &mut live, &ins[20..30]);
@@ -328,7 +337,7 @@ fn compaction_keeps_the_log_back_to_the_previous_snapshot() {
     assert_eq!(ticks(p.store()), nonempty(20, 30));
     let h = head_of(p.store()).unwrap();
     assert_eq!(
-        (h.slot(), h.current.tick, h.previous.unwrap().tick),
+        (h.slot(), h.current.unwrap().tick, h.previous.unwrap().tick),
         (0, 30, 20)
     );
     run(&mut p, &mut live, &ins[30..]);
@@ -422,7 +431,7 @@ fn a_corrupted_snapshot_fails_verification_and_changes_nothing_visible() {
             head,
             "offset {at}: head"
         );
-        if let Some(h) = head_of(p.store()) {
+        if let Some(h) = head_of(p.store()).filter(|h| h.current.is_some()) {
             let cur = usize::from(h.slot());
             assert_eq!(
                 p.store().get_snapshot(CHUNK, h.slot()).unwrap(),
@@ -444,7 +453,7 @@ fn a_corrupted_snapshot_fails_verification_and_changes_nothing_visible() {
 /// Setup shared by the tests below: a persister over `store` that has run 24
 /// ticks and taken checkpoints at 8 and 16 (so both slots are populated and
 /// the log runs back to tick 8), then 4 more ticks.
-fn two_checkpoints<S: ChunkStore>(store: S) -> (Persister<S, Miner>, World<Miner>) {
+pub(crate) fn two_checkpoints<S: ChunkStore>(store: S) -> (Persister<S, Miner>, World<Miner>) {
     let d = descriptor();
     let ore = ore_voxels(&d);
     let ins = inputs(3, &ore, 28);
@@ -458,7 +467,7 @@ fn two_checkpoints<S: ChunkStore>(store: S) -> (Persister<S, Miner>, World<Miner
     (p, live)
 }
 
-fn overwrite<S: ChunkStore>(p: &mut Persister<S, Miner>, slot: u8, bytes: &[u8]) {
+pub(crate) fn overwrite<S: ChunkStore>(p: &mut Persister<S, Miner>, slot: u8, bytes: &[u8]) {
     p.store.put_snapshot(CHUNK, slot, bytes);
     p.store.commit().unwrap();
 }
