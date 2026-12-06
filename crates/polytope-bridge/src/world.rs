@@ -1,6 +1,6 @@
 //! The generated world the sim thread is built on.
 
-use polytope_sim_core::SectionSource;
+use crate::SourceFactory;
 use polytope_worldgen::layout::initial_chunk;
 use polytope_worldtool::WorldgenSections;
 
@@ -9,9 +9,11 @@ use polytope_worldtool::WorldgenSections;
 /// last chunk. Pass it as `BridgeConfig::source`. Presentation callers use this
 /// instead of depending on worldgen: the bridge owns the sim side (`SPEC.md`
 /// 11.2).
-pub fn worldgen_source(seed: u64, chunk: u32) -> Option<Box<dyn SectionSource>> {
+pub fn worldgen_source(seed: u64, chunk: u32) -> Option<SourceFactory> {
     let descriptor = initial_chunk(seed, chunk)?;
-    Some(Box::new(WorldgenSections::new(&descriptor)))
+    Some(std::sync::Arc::new(move || {
+        Box::new(WorldgenSections::new(&descriptor))
+    }))
 }
 
 #[cfg(test)]
@@ -22,7 +24,7 @@ mod tests {
     #[test]
     fn builds_sources_for_valid_chunks_only() {
         let source = worldgen_source(42, 0).unwrap();
-        let _ = source.generate(SectionIndex::new(16, 16, 16).unwrap());
+        let _ = source().generate(SectionIndex::new(16, 16, 16).unwrap());
         assert!(worldgen_source(42, 16).is_none());
     }
 }

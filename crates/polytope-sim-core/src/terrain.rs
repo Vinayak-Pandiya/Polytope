@@ -124,7 +124,15 @@ pub struct Terrain {
     deposits: BTreeMap<DepositId, u32>,
     deposit_root: Cell<Option<Hash>>,
     deposit_rehashes: Cell<u64>,
+    /// Recently generated unedited sections, so a run of single-voxel reads
+    /// (collision, validation) generates each section once. A pure cache of
+    /// `source.generate`: never consulted for a materialized section.
+    read_cache: RefCell<Vec<(SectionIndex, Section)>>,
+    read_next: Cell<usize>,
 }
+
+/// Sections `Terrain::voxel` keeps generated.
+const READ_CACHE: usize = 8;
 
 impl Terrain {
     pub fn new(source: Box<dyn SectionSource>) -> Terrain {
@@ -134,7 +142,14 @@ impl Terrain {
             deposits: BTreeMap::new(),
             deposit_root: Cell::new(None),
             deposit_rehashes: Cell::new(0),
+            read_cache: RefCell::new(Vec::new()),
+            read_next: Cell::new(0),
         }
+    }
+
+    /// Whether `index` has been edited (is materialized).
+    pub fn is_materialized(&self, index: SectionIndex) -> bool {
+        self.voxels.borrow().get(index).is_some()
     }
 
     /// Section `index` for editing, materialized from the source on first
@@ -147,15 +162,25 @@ impl Terrain {
     }
 
     /// The current voxel at `local` in section `index`, without materializing
-    /// it.
-    // ponytail: generates the whole section to read one voxel of an unedited
-    // one, and an accepted edit then generates it again in `section_mut`.
-    // Free for EmptySections; one cached generation if worldgen makes it hot.
+    /// it. An unedited section is generated once and kept in a small cache.
     pub fn voxel(&self, index: SectionIndex, local: LocalPos) -> Voxel {
-        match self.voxels.borrow().get(index) {
-            Some(section) => section.get(local),
-            None => self.source.generate(index).get(local),
+        if let Some(section) = self.voxels.borrow().get(index) {
+            return section.get(local);
         }
+        let mut cache = self.read_cache.borrow_mut();
+        if let Some((_, section)) = cache.iter().find(|(i, _)| *i == index) {
+            return section.get(local);
+        }
+        let section = self.source.generate(index);
+        let voxel = section.get(local);
+        if cache.len() < READ_CACHE {
+            cache.push((index, section));
+        } else {
+            let at = self.read_next.get() % READ_CACHE;
+            cache[at] = (index, section);
+            self.read_next.set(at + 1);
+        }
+        voxel
     }
 
     /// Section `index`'s current canonical encoding: its materialized content

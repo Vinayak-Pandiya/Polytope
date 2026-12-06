@@ -14,7 +14,7 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use polytope_bridge::present::RenderWorld;
-use polytope_bridge::{Bridge, SectionIndex, TICK_HZ, Y_MIN};
+use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, Y_MIN};
 use polytope_mesh::MeshData;
 
 use crate::camera::FlyCamera;
@@ -38,6 +38,8 @@ pub struct Sim {
     pub clock: Arc<InstantClock>,
     /// The clock reading the bridge's schedule starts from.
     pub origin: u64,
+    /// The local player's entity id, if the sim started.
+    pub player: Option<polytope_bridge::EntityId>,
 }
 
 impl Sim {
@@ -62,6 +64,10 @@ pub struct Streaming {
     column: Option<(i32, i32)>,
     last_request_tick: f64,
     markers: HashMap<u64, Entity>,
+    /// The local player's last snapshot flag (the demo script waits on it).
+    pub player_on_ground: bool,
+    /// The voxel containing the local player.
+    pub player_at: [i32; 3],
     reported_failure: bool,
     /// Consecutive frames with nothing left to request, receive or mesh.
     pub idle_frames: u32,
@@ -76,6 +82,10 @@ pub struct Palette {
     marker: Handle<StandardMaterial>,
     marker_mesh: Handle<Mesh>,
 }
+
+/// Marks the local player's render copy (the camera follows it).
+#[derive(Component)]
+pub struct PlayerMarker;
 
 /// A copy of one sim entity, for rendering.
 #[derive(Component)]
@@ -114,7 +124,7 @@ pub fn setup_palette(
             unlit: true,
             ..default()
         }),
-        marker_mesh: meshes.add(Cuboid::new(1.0, 2.0, 1.0)),
+        marker_mesh: meshes.add(Cuboid::new(0.6, 1.8, 0.6)),
     });
 }
 
@@ -159,11 +169,10 @@ pub fn pump_bridge(
             }
         }
         for e in &out.entities {
-            let pos = [
-                e.at.x as f32 + 0.5,
-                e.at.y as f32 + 1.0,
-                e.at.z as f32 + 0.5,
-            ];
+            // Exact sub-voxel position from the sim's integers; the marker's
+            // origin is the box centre, 0.9 m above the feet.
+            let f = |v: i32| v as f32 / (1u32 << POS_FRAC_BITS) as f32;
+            let pos = [f(e.pos[0]), f(e.pos[1]) + 0.9, f(e.pos[2])];
             let id = e.id.to_bits();
             if let Some(&entity) = st.markers.get(&id) {
                 if let Ok(mut v) = views.get_mut(entity) {
@@ -180,7 +189,14 @@ pub fn pump_bridge(
                         Transform::from_xyz(pos[0], pos[1], pos[2]),
                     ))
                     .id();
+                if sim.player == Some(e.id) {
+                    commands.entity(entity).insert(PlayerMarker);
+                }
                 st.markers.insert(id, entity);
+            }
+            if sim.player == Some(e.id) {
+                st.player_on_ground = e.on_ground;
+                st.player_at = [e.at.x, e.at.y, e.at.z];
             }
         }
     }

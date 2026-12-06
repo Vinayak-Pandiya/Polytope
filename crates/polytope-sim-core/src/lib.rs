@@ -51,12 +51,13 @@ extern crate std;
 mod edit;
 mod entity;
 mod hash;
+mod player;
 mod terrain;
 mod tick;
 mod world;
 
 pub use edit::{
-    Actor, CHUNK_EDGE, INPUT_VERSION, InputCommand, MAX_FILL_VOLUME, PLACE_DENSITY, REACH,
+    Actor, CHUNK_EDGE, Control, INPUT_VERSION, InputCommand, MAX_FILL_VOLUME, PLACE_DENSITY, REACH,
     RejectReason, Rejection, VoxelCoord, Y_MIN, apply_command, apply_edits, decode_commands,
     encode_commands, within_reach,
 };
@@ -66,6 +67,7 @@ pub use hash::{
     canonical_bytes, chunk_node, chunk_root, deposit_branch_root, deposit_leaf_hash, leaf_hash,
     world_root,
 };
+pub use player::{POS_FRAC_BITS, Player, step_players};
 pub use polytope_hash_derive::CanonicalHash;
 // The voxel vocabulary an `InputCommand` is written in.
 pub use polytope_voxel::{MaterialId, Voxel};

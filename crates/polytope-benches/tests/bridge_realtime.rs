@@ -8,8 +8,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use polytope_bridge::{Bridge, BridgeConfig, Clock, OUTPUT_CAPACITY, TickOutput};
-use polytope_sim_core::{EmptySections, VoxelCoord};
+use polytope_bridge::{
+    Bridge, BridgeConfig, Clock, OUTPUT_CAPACITY, SectionIndex, TickOutput, worldgen_source,
+};
+use polytope_sim_core::{EmptySections, VoxelCoord, tick_to_nanos};
 
 struct RealClock(Instant);
 
@@ -27,7 +29,7 @@ fn start() -> (Bridge, Instant) {
     let t0 = Instant::now();
     let bridge = Bridge::start(BridgeConfig {
         seed: 1,
-        source: Box::new(EmptySections::new()),
+        source: Arc::new(|| Box::new(EmptySections::new())),
         actors: vec![VoxelCoord::new(0, 0, 0)],
         clock: Arc::new(RealClock(t0)),
     });
@@ -98,4 +100,99 @@ fn stalled_consumer_does_not_slow_the_sim() {
         }
     }
     seen.check_rate();
+}
+
+fn real_world(seed: u64, spawn: VoxelCoord) -> (Bridge, Instant) {
+    let t0 = Instant::now();
+    let bridge = Bridge::start(BridgeConfig {
+        seed,
+        source: worldgen_source(seed, 0).unwrap(),
+        actors: vec![spawn],
+        clock: Arc::new(RealClock(t0)),
+    });
+    (bridge, t0)
+}
+
+/// Ticks the sim is behind its schedule at `now`.
+fn lag(t0: Instant, last_tick: u64) -> u64 {
+    let now = u64::try_from(t0.elapsed().as_nanos()).unwrap();
+    let due = (0..).find(|&k| tick_to_nanos(k + 1) > now).unwrap();
+    due.saturating_sub(last_tick + 1)
+}
+
+/// F2 finding F-2: cold start to the first output, to terrain on screen, and
+/// to a standing player (SPEC 15: < 10 s to walkable). The "sequential" line
+/// is what the first root cost before the leaf hashes were parallelised.
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn cold_start_to_walkable() {
+    let spawn = VoxelCoord::new(512, 150, 600);
+    let (bridge, t0) = real_world(42, spawn);
+    let column = |x: u8, z: u8| (8..24u8).filter_map(move |y| SectionIndex::new(x, y, z).ok());
+    let want: Vec<SectionIndex> = (14..18u8)
+        .flat_map(|x| (17..21u8).flat_map(move |z| column(x, z)))
+        .collect();
+    bridge.request_sections(want.clone());
+    let (mut first, mut terrain, mut walkable, mut got) = (None, None, None, 0usize);
+    while t0.elapsed() < Duration::from_secs(60) && walkable.is_none() | terrain.is_none() {
+        std::thread::sleep(Duration::from_millis(2));
+        for o in bridge.drain_outputs() {
+            first.get_or_insert(t0.elapsed());
+            got += o.dirty_sections.len();
+            if got >= want.len() {
+                terrain.get_or_insert(t0.elapsed());
+            }
+            if o.entities.iter().any(|e| e.on_ground) {
+                walkable.get_or_insert(t0.elapsed());
+            }
+        }
+    }
+    println!("first output {first:?}, requested terrain {terrain:?}, walkable {walkable:?}");
+    assert!(walkable.unwrap() < Duration::from_secs(10), "{walkable:?}");
+    assert_eq!(bridge.health(), Ok(()));
+}
+
+/// F2 finding F-1: streaming the surface band at the client's 48 sections per
+/// tick must not make the sim fall behind (generation is off the sim thread).
+#[test]
+#[cfg_attr(debug_assertions, ignore)]
+fn streaming_does_not_slow_the_sim() {
+    let (bridge, t0) = real_world(42, VoxelCoord::new(512, 150, 600));
+    // Past the cold start: the first tick comes only after the leaf table, and
+    // the sim then catches up the ticks it owes.
+    let mut last = 0;
+    while last == 0 || lag(t0, last) > 1 {
+        std::thread::sleep(Duration::from_millis(5));
+        last = bridge.drain_outputs().last().map_or(last, |o| o.tick);
+    }
+    let band: Vec<SectionIndex> = (0..32u8)
+        .flat_map(|x| {
+            (0..32u8)
+                .flat_map(move |z| (10..20u8).filter_map(move |y| SectionIndex::new(x, y, z).ok()))
+        })
+        .collect();
+    let (mut sent, mut max_lag, mut delivered) = (0, 0, 0usize);
+    let begin = Instant::now();
+    while delivered < band.len() && begin.elapsed() < Duration::from_secs(120) {
+        std::thread::sleep(Duration::from_millis(3));
+        if sent < band.len() {
+            let end = (sent + 48).min(band.len());
+            bridge.request_sections(band[sent..end].to_vec());
+            sent = end;
+        }
+        for o in bridge.drain_outputs() {
+            last = o.tick;
+            delivered += o.dirty_sections.len();
+            assert_eq!(o.coalesced, 0);
+        }
+        max_lag = max_lag.max(lag(t0, last));
+    }
+    println!(
+        "streamed {delivered}/{} sections in {:?}, max sim lag {max_lag} ticks",
+        band.len(),
+        begin.elapsed()
+    );
+    assert_eq!(delivered, band.len());
+    assert!(max_lag <= 2, "sim fell {max_lag} ticks behind");
+    assert_eq!(bridge.health(), Ok(()));
 }

@@ -144,6 +144,9 @@ const POLICY_OVERRIDES: &[(&str, Policy)] = &[
     // u8 density and MaterialId, so it has to see floats. Descriptors and
     // everything else in worldgen keep the float ban.
     ("crates/polytope-worldgen/src/density", Policy::StrictF64),
+    // The F3 kinematic player scaffold (SPEC.md 12): strict f64 against the
+    // voxel density field. A directory, so the prefix cannot match a sibling.
+    ("crates/polytope-sim-core/src/player", Policy::StrictF64),
     // The network harness. Not a sim crate: it may use std and floats, because
     // turmoil and tokio require both, but its transcripts must still be
     // reproducible across all three platforms. See Policy::DeterminismRelevant
@@ -1187,6 +1190,14 @@ pub fn ",
         );
         assert_eq!(
             policy_for("crates/polytope-worldgen/src/lib.rs"),
+            Policy::Fixed
+        );
+        assert_eq!(
+            policy_for("crates/polytope-sim-core/src/player/mod.rs"),
+            Policy::StrictF64
+        );
+        assert_eq!(
+            policy_for("crates/polytope-sim-core/src/world.rs"),
             Policy::Fixed
         );
         // A sibling file sharing the prefix is not inside the override.

@@ -104,6 +104,23 @@ impl VoxelCoord {
 /// the voxel is the one whose `[v, v + 1)` span holds the point.
 pub trait Actor {
     fn voxel_position(&self) -> VoxelCoord;
+
+    /// Receives a movement [`Control`]. Components that do not move ignore it.
+    fn control(&mut self, _control: Control) {}
+}
+
+/// Movement intent, integers only (invariant 11). Persistent: it holds until
+/// the next `Move`, so a client sends on change, not every tick.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Control {
+    /// Desired direction as signed bytes per world axis (`x`, `y`, `z`; `y`
+    /// only matters while flying), 127 = full speed; a longer vector is
+    /// scaled down by the sim. `jump` is held state.
+    Move {
+        dir: [i8; 3],
+        jump: bool,
+    },
+    ToggleFly,
 }
 
 /// One edit, as it travels in the input log (`SPEC.md` 8.1). Integers only.
@@ -138,6 +155,14 @@ pub enum InputCommand {
         material: MaterialId,
         density: u8,
     },
+    /// Set the actor's movement intent (F3 scaffold; replaced at M2).
+    Move {
+        actor: EntityId,
+        dir: [i8; 3],
+        jump: bool,
+    },
+    /// Toggle the actor's fly mode.
+    ToggleFly { actor: EntityId },
 }
 
 impl InputCommand {
@@ -146,7 +171,9 @@ impl InputCommand {
             InputCommand::SetVoxel { actor, .. }
             | InputCommand::Mine { actor, .. }
             | InputCommand::Place { actor, .. }
-            | InputCommand::FillBox { actor, .. } => actor,
+            | InputCommand::FillBox { actor, .. }
+            | InputCommand::Move { actor, .. }
+            | InputCommand::ToggleFly { actor } => actor,
         }
     }
 }
@@ -207,6 +234,8 @@ pub struct Rejection {
 //   0x02 Mine        actor u64, at i32 x3
 //   0x03 Place       actor u64, at i32 x3, material u16
 //   0x04 FillBox     actor u64, min i32 x3, max i32 x3, material u16, density u8
+//   0x10 Move        actor u64, dir i8 x3, flags u8 (bit 0 = jump; others must be 0)
+//   0x11 ToggleFly   actor u64
 // ```
 //
 // A header must be followed by at least one record: `0xC0, 0x01` alone is
@@ -230,6 +259,8 @@ const KIND_SET: u8 = 0x01;
 const KIND_MINE: u8 = 0x02;
 const KIND_PLACE: u8 = 0x03;
 const KIND_FILL: u8 = 0x04;
+const KIND_MOVE: u8 = 0x10;
+const KIND_FLY: u8 = 0x11;
 
 /// Packs commands into one tick's input. No commands is the empty input.
 pub fn encode_commands(commands: &[InputCommand]) -> TickInput {
@@ -248,6 +279,8 @@ pub fn encode_commands(commands: &[InputCommand]) -> TickInput {
             InputCommand::Mine { .. } => KIND_MINE,
             InputCommand::Place { .. } => KIND_PLACE,
             InputCommand::FillBox { .. } => KIND_FILL,
+            InputCommand::Move { .. } => KIND_MOVE,
+            InputCommand::ToggleFly { .. } => KIND_FLY,
         };
         out.push(kind);
         out.extend_from_slice(&command.actor().to_bits().to_le_bytes());
@@ -279,6 +312,11 @@ pub fn encode_commands(commands: &[InputCommand]) -> TickInput {
                 out.extend_from_slice(&material.0.to_le_bytes());
                 out.push(density);
             }
+            InputCommand::Move { dir, jump, .. } => {
+                out.extend(dir.map(|d| d as u8));
+                out.push(u8::from(jump));
+            }
+            InputCommand::ToggleFly { .. } => {}
         }
     }
     TickInput::new(out)
@@ -365,6 +403,18 @@ impl Reader<'_> {
                 material: self.material()?,
                 density: self.take::<1>()?[0],
             },
+            KIND_MOVE => {
+                let [x, y, z, flags] = self.take()?;
+                if flags > 1 {
+                    return None;
+                }
+                InputCommand::Move {
+                    actor,
+                    dir: [x as i8, y as i8, z as i8],
+                    jump: flags == 1,
+                }
+            }
+            KIND_FLY => InputCommand::ToggleFly { actor },
             _ => return None,
         })
     }
@@ -409,6 +459,19 @@ pub fn apply_command<C: Actor>(
     if world.terrain().is_none() {
         return Err(RejectReason::NoTerrain);
     }
+    match *command {
+        InputCommand::Move { actor, dir, jump } => {
+            let a = world.get_mut(actor).ok_or(RejectReason::UnknownActor)?;
+            a.control(Control::Move { dir, jump });
+            return Ok(());
+        }
+        InputCommand::ToggleFly { actor } => {
+            let a = world.get_mut(actor).ok_or(RejectReason::UnknownActor)?;
+            a.control(Control::ToggleFly);
+            return Ok(());
+        }
+        _ => {}
+    }
     let from = world
         .get(command.actor())
         .ok_or(RejectReason::UnknownActor)?
@@ -416,6 +479,7 @@ pub fn apply_command<C: Actor>(
     let terrain = world.terrain_mut().ok_or(RejectReason::NoTerrain)?;
 
     match *command {
+        InputCommand::Move { .. } | InputCommand::ToggleFly { .. } => {}
         InputCommand::SetVoxel {
             at,
             material,
