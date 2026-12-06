@@ -79,6 +79,9 @@ fn zero_area_report() {
     );
 }
 
+#[path = "lod_tests.rs"]
+mod lod_tests;
+
 // ---- E2: section borders ----
 
 use polytope_mesh::{Field as MeshField, surface_nets_owned};
@@ -418,4 +421,100 @@ fn border_only_adds_geometry() {
     let bordered = w.tris(&[(bordered, [0.0; 3])]);
     assert!(!plain.is_empty() && bordered.len() > plain.len());
     assert!(plain.iter().all(|t| bordered.binary_search(t).is_ok()));
+}
+
+// ---- E2 follow-up: synthetic corners ----
+
+/// A synthetic region from a per-voxel density function of region voxel
+/// coordinates (material 1 where solid).
+fn synthetic(n: [usize; 3], f: impl Fn([usize; 3]) -> u8) -> Region {
+    let mut secs = Vec::new();
+    for sy in 0..n[1] {
+        for sz in 0..n[2] {
+            for sx in 0..n[0] {
+                let mut s = Section::uniform(Voxel::EMPTY);
+                for i in 0..SECTION_VOLUME {
+                    let l = LocalPos::from_index(i).unwrap();
+                    let v = f([
+                        sx * 32 + usize::from(l.x()),
+                        sy * 32 + usize::from(l.y()),
+                        sz * 32 + usize::from(l.z()),
+                    ]);
+                    if v != 0 {
+                        s.set(l, Voxel::new(MaterialId(1), v).unwrap());
+                    }
+                }
+                secs.push(s);
+            }
+        }
+    }
+    Region { n, secs }
+}
+
+fn assert_union_is_whole(r: &Region) {
+    let mut w = Weld::default();
+    let got = w.tris(&r.meshes());
+    let want = w.tris(&[(r.whole(), [0.0; 3])]);
+    assert!(!want.is_empty());
+    assert!(
+        got == want,
+        "union of section meshes differs from whole-field mesh"
+    );
+}
+
+/// Blocks of 0 or 255 aligned to the section grid (and to 4 m inside it), so
+/// mixed cells sit on every section corner, edge and face.
+#[test]
+fn random_blocks_union_is_whole() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut bits = Vec::new();
+    for _ in 0..16 * 16 * 16 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        bits.push(seed >> 63 == 1);
+    }
+    let r = synthetic([2, 2, 2], |p| {
+        let b = p.map(|v| v / 4);
+        if bits[b[0] + 16 * (b[2] + 16 * b[1])] {
+            255
+        } else {
+            0
+        }
+    });
+    assert_union_is_whole(&r);
+}
+
+/// Only the corner neighbour [1,1,1] of section [0,0,0] differs between the
+/// two worlds, and it is the only thing separating them at the corner: the
+/// far corner sample (33,33,33) of that section's field must be read.
+#[test]
+fn corner_neighbour_sample_matters() {
+    // Solid in sections [1,0,0] and [1,1,1]: the cell at the section-0 corner
+    // has solid corners (33,32,32) and (33,33,33) only.
+    let solid = |p: [usize; 3]| {
+        let s = p.map(|v| v / 32);
+        if s == [1, 0, 0] || s == [1, 1, 1] {
+            255
+        } else {
+            0
+        }
+    };
+    assert_union_is_whole(&synthetic([2, 2, 2], solid));
+    // Same, with the corner neighbour as the only solid block.
+    let only = |p: [usize; 3]| {
+        if p.map(|v| v / 32) == [1, 1, 1] {
+            255
+        } else {
+            0
+        }
+    };
+    assert_union_is_whole(&synthetic([2, 2, 2], only));
+    // And partial density in the corner block moves the vertex, not just flips it.
+    let soft = |p: [usize; 3]| match p.map(|v| v / 32) {
+        [1, 0, 0] => 255,
+        [1, 1, 1] => 200,
+        _ => 0,
+    };
+    assert_union_is_whole(&synthetic([2, 2, 2], soft));
 }

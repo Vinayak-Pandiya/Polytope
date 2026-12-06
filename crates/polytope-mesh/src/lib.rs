@@ -15,5 +15,7 @@
 //! because the same code meshes creature fields at M3 and prefabs at M5
 //! (`SPEC.md` section 9.3). Meshing one 32 m section is one caller of it.
 
+pub use lod::{LodRegion, MAX_LOD, SectionBox, add_skirts, distance, select_regions, skirt_depths};
 pub use nets::{Field, MeshData, surface_nets, surface_nets_owned};
+mod lod;
 mod nets;
