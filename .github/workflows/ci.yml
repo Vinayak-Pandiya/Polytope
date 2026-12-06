@@ -216,6 +216,25 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # PLAN.md D5: this platform's save of the fixed session (about 10 s in
+      # release): the canonical export and the per-tick root report. Every
+      # platform loads every platform's save in the `save-gate` job.
+      - name: Save gate files (PLAN.md D5)
+        if: matrix.profile == 'release'
+        run: |
+          cargo run --locked --release --quiet -p polytope-worldtool --             save-gate --out-dir save-${{ matrix.triple }}
+
+      - name: Upload the save gate files (PLAN.md D5)
+        if: matrix.profile == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: save-${{ matrix.triple }}
+          path: |
+            save-${{ matrix.triple }}/save.ptsave
+            save-${{ matrix.triple }}/save-report.txt
+          if-no-files-found: error
+          retention-days: 7
+
   # ---------------------------------------------------------------------------
   # PLAN.md C8 -- the worldgen gate. Same shape as the replay gate: every
   # platform's release leg uploads its chunk-root files (the `test` job's
@@ -253,6 +272,52 @@ jobs:
         run: |
           cargo run --locked --release --quiet -p polytope-worldtool -- \
             verify --dir worldgen-artifacts --expect-platforms 3 --golden
+
+  # ---------------------------------------------------------------------------
+  # PLAN.md D5 -- the save/load gate. Each platform's release leg saved the same
+  # fixed session (the `test` job's "Save gate files" steps). This job runs on
+  # all three platforms: each downloads all three saves, requires the reports
+  # (per-tick roots) and the canonical exports to be identical, loads every
+  # platform's export into a fresh redb on THIS platform, and requires the
+  # recorded roots, and the committed golden. So every save is loaded on every
+  # platform. Blocking, like the other gates: also a required status check.
+  # ---------------------------------------------------------------------------
+  save-gate:
+    name: save/load gate / ${{ matrix.os }}
+    needs: test
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      - name: Download every platform's save
+        uses: actions/download-artifact@v5
+        with:
+          pattern: save-*
+          path: save-artifacts
+
+      - name: Show what arrived
+        run: find save-artifacts -type f | sort
+
+      - name: Guard -- every platform uploaded its save
+        run: |
+          count=$(find save-artifacts -name 'save.ptsave' | wc -l)
+          echo "found $count save(s)"
+          if [ "$count" -ne 3 ]; then
+            echo "expected 3 saves (one per platform), found $count." >&2
+            exit 1
+          fi
+
+      - name: Load every save here and compare (PLAN.md D5)
+        run: |
+          cargo run --locked --release --quiet -p polytope-worldtool --             save-verify --dir save-artifacts --expect-platforms 3 --golden
 
   # ---------------------------------------------------------------------------
   # PLAN.md F2 and F3 -- the cross-platform replay gate.
