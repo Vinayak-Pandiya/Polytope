@@ -34,3 +34,35 @@ that is a determinism bug, not a stale golden.
 2. Run it a second time into another directory and `verify` the two as 2 platforms.
 3. Commit `golden/roots.txt` with the change that caused it; the commit message says why.
    CI then cross-checks all three platforms against it.
+
+## The save/load gate (PLAN.md D5)
+
+```bash
+worldtool save-gate   --out-dir DIR [--golden-out FILE]   # run the fixed session, write save.ptsave + save-report.txt
+worldtool save-verify --dir DIR --expect-platforms 3 --golden
+```
+
+`save-gate` runs a fixed session (seed 42, chunk 0, 240 ticks, mining and voxel edits plus
+entity churn, checkpoints every 64 ticks, so the save has both snapshot slots, a trimmed
+log and an un-checkpointed tail) through the real persister into redb, then exports the
+store's records as a canonical file (`save.ptsave`: opaque records in declared key order;
+format in `src/save_gate.rs`) and writes the per-tick roots. A redb file is not used as the
+artifact because its bytes are the engine's private page layout, not defined by the
+records; the records are canonical, so the export is byte-identical for identical
+sessions. It takes about 10 s in release.
+
+CI: each platform's release leg uploads `save-<triple>`; the `save-gate` job then runs on
+all three platforms, each downloading all three saves and running `save-verify`, which
+requires identical reports (naming the first divergent tick), identical export bytes, and
+for every platform's export: import into a fresh redb on the verifying platform, `load`
+to the last tick without falling back, and the recorded chunk and state roots. With
+`--golden` the report must equal `golden/save.txt`.
+
+### Regenerating `golden/save.txt`
+
+Only when the session's roots are *meant* to change (worldgen or sim change, record format
+version bump, session edited). Never to turn a red gate green.
+
+1. On the reference platform, from a clean tree: `cargo run --release --locked -p polytope-worldtool -- save-gate --out-dir <tmp> --golden-out crates/polytope-worldtool/golden/save.txt`
+2. Run it again into another directory; `save-verify --dir <parent> --expect-platforms 2` must pass (it compares both runs).
+3. Commit `golden/save.txt` with the causing change and say why. Rebuild first: the golden is compiled in.

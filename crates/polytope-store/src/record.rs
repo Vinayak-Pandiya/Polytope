@@ -38,7 +38,7 @@
 //! ```text
 //! DepositCounter  0x30 v1  id[32]  remaining:u32                          38 bytes
 //! DepositSet      0x31 v1  count:u32  count x (id[32] remaining:u32)      ids strictly ascending
-//! DeltaRecord     0x32 v1  tick:u64  body_len:u32  body                   body = edit wire stream
+//! DeltaRecord     0x32 v2  tick:u64  root[32]  body_len:u32  body          body = tick input; root = state root after applying it
 //! Snapshot        0x33 v2  tick:u64  chunk_root[32]  descriptor_hash[32]
 //!                          section_count:u32
 //!                            section_count x (index:u16  len:u32  canonical section bytes)
@@ -48,17 +48,23 @@
 //!                            slot_count x generation:u32       (entity allocator slots)
 //!                          entity_count:u32
 //!                            entity_count x (id:u64  len:u32  canonical component bytes)
-//! Head            0x34 v1  slot:u8  seed:u64  descriptor_hash[32]
-//!                          cur_tick:u64  cur_checksum[32]
-//!                          has_prev:u8   (0 or 1)
+//! Head            0x34 v2  slot:u8  seed:u64  descriptor_hash[32]
+//!                          has_cur:u8   (0 or 1)
+//!                            if 1: cur_tick:u64  cur_checksum[32]
+//!                          has_prev:u8  (0 or 1; 1 only if has_cur = 1)
 //!                            if 1: prev_tick:u64  prev_checksum[32]
+//!                          last_tick:u64  last_root[32]   (last committed state)
 //! ```
 //!
 //! A [`Head`] says which snapshot slot is current (`slot`, 0 or 1), the world
 //! seed and descriptor hash the chunk was saved under, and a checksum of each
 //! verified slot's *whole encoded bytes* (the loader's choice of hash; opaque
 //! here). The previous slot, always `1 - slot`, is present once a second
-//! snapshot has been promoted, and is the load fallback.
+//! snapshot has been promoted, and is the load fallback. Before the first
+//! snapshot the head has no current slot (`slot` = 0, the slot the first
+//! snapshot will use). `last_tick`/`last_root` are the world tick and state
+//! root after the latest committed tick (updated in the same commit as the
+//! deltas, and by every promotion): the loader must replay to exactly that.
 //!
 //! Snapshot sections are strictly ascending by index (`< 32768`) and each
 //! body must pass `Section::from_canonical`. Entities are strictly ascending by
@@ -75,8 +81,8 @@ pub const KIND_HEAD: u8 = 0x34;
 
 pub const DEPOSIT_COUNTER_VERSION: u8 = 1;
 pub const DEPOSIT_SET_VERSION: u8 = 1;
-pub const DELTA_VERSION: u8 = 1;
-pub const HEAD_VERSION: u8 = 1;
+pub const DELTA_VERSION: u8 = 2;
+pub const HEAD_VERSION: u8 = 2;
 /// Version 2 added the entity section. Version 1 (no entities) is rejected as
 /// `UnknownVersion`: no v1 snapshot was ever written outside tests, and a
 /// silent upgrade would restore a world without its entities.
@@ -315,15 +321,17 @@ impl DepositSet {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct DeltaRecord {
     pub tick: u64,
+    /// The world's state root after the tick's input was applied.
+    pub root: [u8; 32],
     body: Vec<u8>,
 }
 
 impl DeltaRecord {
-    pub fn new(tick: u64, body: Vec<u8>) -> Result<Self, RecordError> {
+    pub fn new(tick: u64, root: [u8; 32], body: Vec<u8>) -> Result<Self, RecordError> {
         if body.is_empty() || body.len() > MAX_DELTA_BODY {
             return Err(RecordError::BadBodyLength(body.len()));
         }
-        Ok(Self { tick, body })
+        Ok(Self { tick, root, body })
     }
 
     pub fn body(&self) -> &[u8] {
@@ -333,6 +341,7 @@ impl DeltaRecord {
     pub fn encode(&self) -> Vec<u8> {
         let mut out = header(KIND_DELTA, DELTA_VERSION);
         out.extend_from_slice(&self.tick.to_le_bytes());
+        out.extend_from_slice(&self.root);
         out.extend_from_slice(&(self.body.len() as u32).to_le_bytes());
         out.extend_from_slice(&self.body);
         out
@@ -341,13 +350,14 @@ impl DeltaRecord {
     pub fn decode(bytes: &[u8]) -> Result<Self, RecordError> {
         let mut r = Reader::open(bytes, KIND_DELTA, DELTA_VERSION)?;
         let tick = r.u64()?;
+        let root = r.array()?;
         let len = r.u32()? as usize;
         if len == 0 || len > MAX_DELTA_BODY {
             return Err(RecordError::BadBodyLength(len));
         }
         let body = r.take(len)?.to_vec();
         r.finish()?;
-        let out = Self { tick, body };
+        let out = Self { tick, root, body };
         canonical(out.encode(), bytes)?;
         Ok(out)
     }
@@ -527,28 +537,44 @@ pub struct SlotRef {
     pub checksum: [u8; 32],
 }
 
-/// The chunk's pointer record: current slot, seed, descriptor, checksums.
+/// The last committed state: world tick and state root after the latest
+/// committed tick.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct LastCommit {
+    pub tick: u64,
+    pub root: [u8; 32],
+}
+
+/// The chunk's pointer record: current slot, seed, descriptor, checksums and
+/// the last committed state.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Head {
     slot: u8,
     pub seed: u64,
     pub descriptor_hash: [u8; 32],
-    pub current: SlotRef,
+    /// `None` until the first snapshot is promoted.
+    pub current: Option<SlotRef>,
     /// The other slot, as it was when last current.
     pub previous: Option<SlotRef>,
+    pub last: LastCommit,
 }
 
 impl Head {
-    /// `slot` is the current slot (0 or 1); the previous one is `1 - slot`.
+    /// `slot` is the current slot (0 or 1; must be 0 with no current); the
+    /// previous one is `1 - slot`. A previous needs a current.
     pub fn new(
         slot: u8,
         seed: u64,
         descriptor_hash: [u8; 32],
-        current: SlotRef,
+        current: Option<SlotRef>,
         previous: Option<SlotRef>,
+        last: LastCommit,
     ) -> Result<Self, RecordError> {
-        if slot > 1 {
+        if slot > 1 || (current.is_none() && slot != 0) {
             return Err(RecordError::BadSlot(slot));
+        }
+        if current.is_none() && previous.is_some() {
+            return Err(RecordError::NonCanonical);
         }
         Ok(Self {
             slot,
@@ -556,6 +582,7 @@ impl Head {
             descriptor_hash,
             current,
             previous,
+            last,
         })
     }
 
@@ -568,14 +595,17 @@ impl Head {
         1 - self.slot
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        let mut out = header(KIND_HEAD, HEAD_VERSION);
-        out.push(self.slot);
-        out.extend_from_slice(&self.seed.to_le_bytes());
-        out.extend_from_slice(&self.descriptor_hash);
-        out.extend_from_slice(&self.current.tick.to_le_bytes());
-        out.extend_from_slice(&self.current.checksum);
-        match &self.previous {
+    /// The slot a new snapshot goes to without touching the current one.
+    pub fn spare_slot(&self) -> u8 {
+        if self.current.is_some() {
+            1 - self.slot
+        } else {
+            0
+        }
+    }
+
+    fn put_ref(out: &mut Vec<u8>, r: &Option<SlotRef>) {
+        match r {
             None => out.push(0),
             Some(p) => {
                 out.push(1);
@@ -583,6 +613,29 @@ impl Head {
                 out.extend_from_slice(&p.checksum);
             }
         }
+    }
+
+    fn get_ref(r: &mut Reader<'_>) -> Result<Option<SlotRef>, RecordError> {
+        let [flag] = r.array()?;
+        match flag {
+            0 => Ok(None),
+            1 => Ok(Some(SlotRef {
+                tick: r.u64()?,
+                checksum: r.array()?,
+            })),
+            _ => Err(RecordError::NonCanonical),
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = header(KIND_HEAD, HEAD_VERSION);
+        out.push(self.slot);
+        out.extend_from_slice(&self.seed.to_le_bytes());
+        out.extend_from_slice(&self.descriptor_hash);
+        Self::put_ref(&mut out, &self.current);
+        Self::put_ref(&mut out, &self.previous);
+        out.extend_from_slice(&self.last.tick.to_le_bytes());
+        out.extend_from_slice(&self.last.root);
         out
     }
 
@@ -591,21 +644,14 @@ impl Head {
         let [slot] = r.array()?;
         let seed = r.u64()?;
         let descriptor_hash = r.array()?;
-        let current = SlotRef {
+        let current = Self::get_ref(&mut r)?;
+        let previous = Self::get_ref(&mut r)?;
+        let last = LastCommit {
             tick: r.u64()?,
-            checksum: r.array()?,
-        };
-        let [flag] = r.array()?;
-        let previous = match flag {
-            0 => None,
-            1 => Some(SlotRef {
-                tick: r.u64()?,
-                checksum: r.array()?,
-            }),
-            _ => return Err(RecordError::NonCanonical),
+            root: r.array()?,
         };
         r.finish()?;
-        let out = Self::new(slot, seed, descriptor_hash, current, previous)?;
+        let out = Self::new(slot, seed, descriptor_hash, current, previous, last)?;
         canonical(out.encode(), bytes)?;
         Ok(out)
     }

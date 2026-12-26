@@ -7,6 +7,10 @@
 //!   `TickInput` bytes the sim consumed (invariant 11: the input log is the
 //!   replay source). Empty ticks are not stored; replay advances through them
 //!   with empty input. Key = `world.tick()` before `advance_tick`.
+//! * Each record carries the state root after its tick; the head carries the
+//!   last committed tick and root, updated in the same commit as the deltas
+//!   (and by each promotion), so the loader can detect a missing, reordered or
+//!   damaged record, or a lost head.
 //! * A snapshot at tick `T` is the state before tick `T`'s input. Replay after
 //!   it starts at records with tick `>= T`.
 //!
@@ -38,19 +42,31 @@
 //! The head's seed and descriptor must match the caller's. Then: the current
 //! slot, if its bytes match the head's checksum and restore to the saved chunk
 //! root; otherwise the previous slot under the same rules (a corrupt current
-//! snapshot costs one checkpoint interval of replay, not the chunk); then the
-//! deltas `>=` that snapshot's tick. If both fail the current slot's error is
-//! returned. A store with no head (nothing ever checkpointed) loads the initial
-//! world plus the whole log. Trailing empty ticks after the last record are not
-//! in the log, so [`load_world`] takes the tick to end at; a
-//! [`Persister::checkpoint`] at shutdown makes the saved tick explicit.
+//! snapshot costs one checkpoint interval of replay, not the chunk; the
+//! [`LoadReport`] says so); then the deltas `>=` that snapshot's tick, each
+//! checked against its recorded state root. After the log the world is advanced
+//! through empty ticks to the head's last tick, which the log must not exceed,
+//! and its state root must equal the head's. A head with no snapshot replays
+//! the whole log from the initial world. No head is "fresh" only if the store is
+//! entirely empty: any snapshot or delta without a head is
+//! [`PersistError::HeadMissing`]. If both slots fail the current slot's error is
+//! returned. Trailing empty ticks after the head's last tick are not in the
+//! log, so [`load_world`] takes the tick to end at; a [`Persister::checkpoint`]
+//! at shutdown makes the saved tick explicit.
+//!
+//! A checkpoint whose current slot no longer matches its checksum writes into
+//! that slot and keeps the good previous slot as previous, so a corrupt slot is
+//! never kept as the fallback.
 //!
 //! # Class: sim
 //!
 //! As the rest of this crate. The store sees opaque bytes only.
 
 use polytope_sim_core::{Hash, Schedule, TickInput, World, advance_tick};
-use polytope_store::{ChunkKey, ChunkStore, DeltaRecord, Head, SlotRef, Snapshot, StoreError};
+use polytope_store::{
+    ChunkKey, ChunkStore, DeltaRecord, Head, LastCommit, SNAPSHOT_SLOTS, SlotRef, Snapshot,
+    StoreError,
+};
 use polytope_voxel::section_leaf_hash;
 use polytope_worldgen::ChunkDescriptor;
 
@@ -114,11 +130,15 @@ fn read_head<S: ChunkStore>(store: &S, chunk: ChunkKey) -> Result<Option<Head>, 
         .transpose()
 }
 
-/// Loads the chunk: the head's snapshot (falling back to the previous slot, else
-/// the initial world when there is no head) plus the delta
-/// records at or after its tick, replayed with the same inputs on the same
-/// ticks. `end_tick` advances through trailing empty ticks; it must not be
-/// before the last replayed tick.
+/// What a load had to do.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct LoadReport {
+    /// The head's current snapshot was unusable and the previous one was used.
+    pub fell_back: bool,
+}
+
+/// Loads the chunk (see the module docs); [`load_world_report`] without the
+/// report.
 pub fn load_world<S: ChunkStore, C: Component + 'static>(
     store: &S,
     chunk: ChunkKey,
@@ -126,8 +146,35 @@ pub fn load_world<S: ChunkStore, C: Component + 'static>(
     setup: &Setup<C>,
     end_tick: Option<u64>,
 ) -> Result<World<C>, PersistError> {
-    let mut world = match read_head(store, chunk)? {
+    load_world_report(store, chunk, descriptor, setup, end_tick).map(|(w, _)| w)
+}
+
+/// Loads the chunk: the head's snapshot (falling back to the previous slot, else
+/// the initial world when the head has no snapshot yet) plus the delta
+/// records at or after its tick, replayed with the same inputs on the same
+/// ticks, each verified against its recorded root, and the end state against
+/// the head's last commit. `end_tick` advances through trailing empty ticks; it
+/// must not be before the last replayed tick.
+pub fn load_world_report<S: ChunkStore, C: Component + 'static>(
+    store: &S,
+    chunk: ChunkKey,
+    descriptor: &ChunkDescriptor,
+    setup: &Setup<C>,
+    end_tick: Option<u64>,
+) -> Result<(World<C>, LoadReport), PersistError> {
+    let mut report = LoadReport::default();
+    let head = read_head(store, chunk)?;
+    let mut world = match &head {
         None => {
+            let any_snapshot = (0..SNAPSHOT_SLOTS).try_fold(false, |acc, s| {
+                store
+                    .get_snapshot(chunk, s)
+                    .map(|b| acc || b.is_some())
+                    .map_err(store_err)
+            })?;
+            if any_snapshot || !store.deltas_from(chunk, 0).map_err(store_err)?.is_empty() {
+                return Err(PersistError::HeadMissing);
+            }
             let mut w = (setup.fresh)();
             (setup.initial)(&mut w);
             w
@@ -143,13 +190,23 @@ pub fn load_world<S: ChunkStore, C: Component + 'static>(
             if head.descriptor_hash != descriptor.hash() {
                 return Err(PersistError::DescriptorMismatch);
             }
-            let cur = load_slot(store, chunk, head.slot(), &head.current, descriptor, setup);
-            match (cur, &head.previous) {
-                (Ok(w), _) => w,
-                (Err(e), None) => return Err(e),
-                (Err(e), Some(prev)) => {
-                    let slot = head.previous_slot();
-                    load_slot(store, chunk, slot, prev, descriptor, setup).map_err(|_| e)?
+            match &head.current {
+                None => {
+                    let mut w = (setup.fresh)();
+                    (setup.initial)(&mut w);
+                    w
+                }
+                Some(cur) => {
+                    let first = load_slot(store, chunk, head.slot(), cur, descriptor, setup);
+                    match (first, &head.previous) {
+                        (Ok(w), _) => w,
+                        (Err(e), None) => return Err(e),
+                        (Err(e), Some(prev)) => {
+                            let slot = head.previous_slot();
+                            report.fell_back = true;
+                            load_slot(store, chunk, slot, prev, descriptor, setup).map_err(|_| e)?
+                        }
+                    }
                 }
             }
         }
@@ -167,6 +224,24 @@ pub fn load_world<S: ChunkStore, C: Component + 'static>(
             advance_tick(&mut world, setup.schedule, &empty);
         }
         advance_tick(&mut world, setup.schedule, &delta_input(&record));
+        if world.state_root() != record.root {
+            return Err(PersistError::DeltaRoot { tick: record.tick });
+        }
+    }
+    if let Some(head) = &head {
+        let last = head.last;
+        if world.tick() > last.tick {
+            return Err(PersistError::HeadBehindLog {
+                last: last.tick,
+                at: world.tick(),
+            });
+        }
+        while world.tick() < last.tick {
+            advance_tick(&mut world, setup.schedule, &empty);
+        }
+        if world.state_root() != last.root {
+            return Err(PersistError::HeadRoot { tick: last.tick });
+        }
     }
     if let Some(end) = end_tick {
         if end < world.tick() {
@@ -179,7 +254,7 @@ pub fn load_world<S: ChunkStore, C: Component + 'static>(
             advance_tick(&mut world, setup.schedule, &empty);
         }
     }
-    Ok(world)
+    Ok((world, report))
 }
 
 /// Drives a world's ticks and persists them to one chunk of a store.
@@ -190,6 +265,8 @@ pub struct Persister<S: ChunkStore, C: Component + 'static> {
     setup: Setup<C>,
     /// Checkpoint every this many ticks; `0` = only on explicit `checkpoint`.
     snapshot_every: u64,
+    /// The seed and last state after the deltas queued since the last flush.
+    pending: Option<(u64, LastCommit)>,
 }
 
 impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
@@ -206,6 +283,7 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
             descriptor,
             setup,
             snapshot_every,
+            pending: None,
         }
     }
 
@@ -217,48 +295,112 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
         self.store
     }
 
-    /// Runs one tick of `world`, queueing its input as a delta record if
-    /// non-empty. The queue is committed by [`flush`](Self::flush) or by the
-    /// next checkpoint; checkpoints happen when the new tick is a multiple of
-    /// `snapshot_every`. Returns the tick's state root.
+    /// Runs one tick of `world`, queueing its input as a delta record (with the
+    /// state root after it) if non-empty. The queue is committed by
+    /// [`flush`](Self::flush) or by the next checkpoint; checkpoints happen when
+    /// the new tick is a multiple of `snapshot_every`. Returns the tick's state
+    /// root.
     pub fn tick(&mut self, world: &mut World<C>, input: &TickInput) -> Result<Hash, PersistError> {
-        if !input.bytes().is_empty() {
-            let r = delta_record(world.tick(), input)?;
-            self.store.append_delta(self.chunk, r.tick, &r.encode());
-        }
+        let at = world.tick();
         let root = advance_tick(world, self.setup.schedule, input);
+        if !input.bytes().is_empty() {
+            let r = delta_record(at, world.state_root(), input)?;
+            self.store.append_delta(self.chunk, r.tick, &r.encode());
+            let last = LastCommit {
+                tick: world.tick(),
+                root: r.root,
+            };
+            self.pending = Some((world.seed(), last));
+        }
         if self.snapshot_every != 0 && world.tick().is_multiple_of(self.snapshot_every) {
             self.checkpoint(world)?;
         }
         Ok(root)
     }
 
-    /// Commits queued deltas.
-    pub fn flush(&mut self) -> Result<(), PersistError> {
-        self.store.commit().map_err(store_err)
-    }
-
-    /// Snapshot into the spare slot, verify, promote, then compact (see the
-    /// module docs).
-    pub fn checkpoint(&mut self, world: &World<C>) -> Result<(), PersistError> {
-        self.flush()?;
-        let old = read_head(&self.store, self.chunk)?;
-        if let Some(h) = &old {
-            if h.seed != world.seed() {
+    /// The committed head, checked against this persister's seed and descriptor.
+    fn checked_head(&self, seed: u64) -> Result<Option<Head>, PersistError> {
+        let head = read_head(&self.store, self.chunk)?;
+        if let Some(h) = &head {
+            if h.seed != seed {
                 return Err(PersistError::SeedMismatch {
                     saved: h.seed,
-                    given: world.seed(),
+                    given: seed,
                 });
             }
             if h.descriptor_hash != self.descriptor.hash() {
                 return Err(PersistError::DescriptorMismatch);
             }
         }
+        Ok(head)
+    }
+
+    /// The head to build on: the committed one, or (nothing committed yet) a
+    /// snapshotless head at the initial world.
+    fn base_head(&self, seed: u64) -> Result<Head, PersistError> {
+        if let Some(h) = self.checked_head(seed)? {
+            return Ok(h);
+        }
+        let mut w = (self.setup.fresh)();
+        (self.setup.initial)(&mut w);
+        let genesis = LastCommit {
+            tick: w.tick(),
+            root: w.state_root(),
+        };
+        Ok(Head::new(
+            0,
+            seed,
+            self.descriptor.hash(),
+            None,
+            None,
+            genesis,
+        )?)
+    }
+
+    /// Commits queued deltas, and in the same commit the head's last committed
+    /// tick and root.
+    pub fn flush(&mut self) -> Result<(), PersistError> {
+        if let Some((seed, last)) = self.pending {
+            let h = self.base_head(seed)?;
+            let head = Head::new(
+                h.slot(),
+                seed,
+                h.descriptor_hash,
+                h.current,
+                h.previous,
+                last,
+            )?;
+            self.store.put_head(self.chunk, &head.encode());
+        }
+        self.store.commit().map_err(store_err)?;
+        self.pending = None;
+        Ok(())
+    }
+
+    /// Whether `slot`'s stored bytes still match what the head recorded.
+    fn slot_intact(&self, slot: u8, want: &SlotRef) -> bool {
+        matches!(self.store.get_snapshot(self.chunk, slot),
+            Ok(Some(b)) if checksum(&b) == want.checksum)
+    }
+
+    /// Snapshot into the spare slot, verify, promote, then compact (see the
+    /// module docs). If the current slot no longer matches its checksum, the
+    /// snapshot replaces it and the good previous slot stays previous.
+    pub fn checkpoint(&mut self, world: &World<C>) -> Result<(), PersistError> {
+        self.flush()?;
+        let old = self.base_head(world.seed())?;
         let tick = world.tick();
         let (chunk_root, state_root) = (world.chunk_root(), world.state_root());
-        let slot = old.map_or(0, |h| h.previous_slot());
+        let (slot, keep) = match &old.current {
+            Some(cur) if !self.slot_intact(old.slot(), cur) => (old.slot(), old.previous),
+            cur => (old.spare_slot(), *cur),
+        };
         let written = snapshot_world(world, &self.descriptor)?.encode();
         self.store.put_snapshot(self.chunk, slot, &written);
+        if old.current.is_none() {
+            // The first commit of a chunk with no deltas: the head goes with it.
+            self.store.put_head(self.chunk, &old.encode());
+        }
         self.store.commit().map_err(store_err)?;
         // A failure leaves the head, the other slot and every delta untouched.
         self.verify(slot, &written, chunk_root, state_root)?;
@@ -267,17 +409,22 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
             tick,
             checksum: checksum(&written),
         };
+        let last = LastCommit {
+            tick,
+            root: state_root,
+        };
         let head = Head::new(
             slot,
             world.seed(),
             self.descriptor.hash(),
-            now,
-            old.map(|h| h.current),
+            Some(now),
+            keep,
+            last,
         )?;
         self.store.put_head(self.chunk, &head.encode());
         self.store.commit().map_err(store_err)?;
         // Keep the log back to the previous snapshot, the load fallback.
-        if let Some(prev) = old.map(|h| h.current)
+        if let Some(prev) = keep
             && prev.tick > 0
         {
             self.store.delete_deltas_through(self.chunk, prev.tick - 1);
@@ -311,6 +458,20 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
         Ok(())
     }
 
+    /// [`load_world_report`] over this persister's store.
+    pub fn load_report(
+        &self,
+        end_tick: Option<u64>,
+    ) -> Result<(World<C>, LoadReport), PersistError> {
+        load_world_report(
+            &self.store,
+            self.chunk,
+            &self.descriptor,
+            &self.setup,
+            end_tick,
+        )
+    }
+
     /// [`load_world`] over this persister's store.
     pub fn load(&self, end_tick: Option<u64>) -> Result<World<C>, PersistError> {
         load_world(
@@ -325,5 +486,7 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
 
 #[cfg(test)]
 mod crash_tests;
+#[cfg(test)]
+mod integrity_tests;
 #[cfg(test)]
 mod tests;

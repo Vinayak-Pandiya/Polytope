@@ -75,7 +75,7 @@ impl Rng {
 
 fn delta(rng: &mut Rng) -> DeltaRecord {
     let body: Vec<u8> = (0..1 + rng.next() % 64).map(|_| rng.next() as u8).collect();
-    DeltaRecord::new(rng.next(), body).unwrap()
+    DeltaRecord::new(rng.next(), [rng.next() as u8; 32], body).unwrap()
 }
 
 #[test]
@@ -156,14 +156,18 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
                 1,
                 42,
                 [5; 32],
-                SlotRef {
+                Some(SlotRef {
                     tick: 9,
                     checksum: [6; 32],
-                },
+                }),
                 Some(SlotRef {
                     tick: 4,
                     checksum: [7; 32],
                 }),
+                LastCommit {
+                    tick: 12,
+                    root: [8; 32],
+                },
             )
             .unwrap()
             .encode(),
@@ -174,11 +178,12 @@ fn samples() -> Vec<(&'static str, Vec<u8>)> {
                 0,
                 1,
                 [0; 32],
-                SlotRef {
-                    tick: 0,
-                    checksum: [0; 32],
-                },
                 None,
+                None,
+                LastCommit {
+                    tick: 0,
+                    root: [0; 32],
+                },
             )
             .unwrap()
             .encode(),
@@ -377,14 +382,15 @@ fn snapshot_rejects_bad_sections_and_keys() {
 #[test]
 fn delta_rejects_empty_and_oversized_bodies() {
     assert_eq!(
-        DeltaRecord::new(0, vec![]),
+        DeltaRecord::new(0, [0; 32], vec![]),
         Err(RecordError::BadBodyLength(0))
     );
     let mut v = vec![KIND_DELTA, DELTA_VERSION];
     v.extend_from_slice(&0u64.to_le_bytes());
+    v.extend_from_slice(&[0; 32]);
     v.extend_from_slice(&0u32.to_le_bytes());
     assert_eq!(DeltaRecord::decode(&v), Err(RecordError::BadBodyLength(0)));
-    v[10..14].copy_from_slice(&u32::MAX.to_le_bytes());
+    v[42..46].copy_from_slice(&u32::MAX.to_le_bytes());
     assert!(matches!(
         DeltaRecord::decode(&v),
         Err(RecordError::BadBodyLength(_))
@@ -431,13 +437,14 @@ fn golden_deposit_set() {
     assert_eq!(DepositSet::decode(&want), Ok(set));
 }
 
-/// `32 01`, tick 5 as u64, body length 3 as u32, body `C0 01 02` (opaque).
+/// `32 02`, tick 5 as u64, root 32 x `09`, body length 3 as u32, body `C0 01 02`
+/// (opaque).
 #[test]
 fn golden_delta_record() {
-    let want = [
-        0x32, 0x01, 5, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0xC0, 0x01, 0x02,
-    ];
-    let d = DeltaRecord::new(5, vec![0xC0, 1, 2]).unwrap();
+    let mut want = vec![0x32, 0x02, 5, 0, 0, 0, 0, 0, 0, 0];
+    want.extend_from_slice(&[9; 32]);
+    want.extend_from_slice(&[3, 0, 0, 0, 0xC0, 0x01, 0x02]);
+    let d = DeltaRecord::new(5, [9; 32], vec![0xC0, 1, 2]).unwrap();
     assert_eq!(d.encode(), want);
     assert_eq!(DeltaRecord::decode(&want), Ok(d));
 }
@@ -476,17 +483,21 @@ fn golden_snapshot() {
     assert_eq!(Snapshot::decode(&want), Ok(snap));
 }
 
-/// `34 01`; slot 1; seed 2 as u64; descriptor hash 32 x `03`; current tick 5 and
-/// checksum 32 x `04`; previous present (`01`), tick 3, checksum 32 x `05`.
+/// `34 02`; slot 1; seed 2 as u64; descriptor hash 32 x `03`; current present
+/// (`01`), tick 5, checksum 32 x `04`; previous present (`01`), tick 3, checksum
+/// 32 x `05`; last tick 7, root 32 x `06`.
 #[test]
 fn golden_head() {
-    let mut want = vec![0x34, 0x01, 1, 2, 0, 0, 0, 0, 0, 0, 0];
+    let mut want = vec![0x34, 0x02, 1, 2, 0, 0, 0, 0, 0, 0, 0];
     want.extend_from_slice(&[3; 32]);
+    want.push(1);
     want.extend_from_slice(&[5, 0, 0, 0, 0, 0, 0, 0]);
     want.extend_from_slice(&[4; 32]);
     want.push(1);
     want.extend_from_slice(&[3, 0, 0, 0, 0, 0, 0, 0]);
     want.extend_from_slice(&[5; 32]);
+    want.extend_from_slice(&[7, 0, 0, 0, 0, 0, 0, 0]);
+    want.extend_from_slice(&[6; 32]);
     let cur = SlotRef {
         tick: 5,
         checksum: [4; 32],
@@ -495,21 +506,39 @@ fn golden_head() {
         tick: 3,
         checksum: [5; 32],
     };
-    let head = Head::new(1, 2, [3; 32], cur, Some(prev)).unwrap();
+    let last = LastCommit {
+        tick: 7,
+        root: [6; 32],
+    };
+    let head = Head::new(1, 2, [3; 32], Some(cur), Some(prev), last).unwrap();
     assert_eq!(head.encode(), want);
     assert_eq!(Head::decode(&want), Ok(head));
     assert_eq!(head.previous_slot(), 0);
-    // Slot 2 and a has-prev flag of 2 are refused.
+    assert_eq!(head.spare_slot(), 0);
+    // Slot 2, a flag of 2, a previous without a current, and a slot-1 head with
+    // no current are refused.
     assert_eq!(
-        Head::new(2, 2, [3; 32], cur, None),
+        Head::new(2, 2, [3; 32], Some(cur), None, last),
         Err(RecordError::BadSlot(2))
+    );
+    assert_eq!(
+        Head::new(1, 2, [3; 32], None, None, last),
+        Err(RecordError::BadSlot(1))
+    );
+    assert_eq!(
+        Head::new(0, 2, [3; 32], None, Some(prev), last),
+        Err(RecordError::NonCanonical)
     );
     let mut bad = want.clone();
     bad[2] = 2;
     assert_eq!(Head::decode(&bad), Err(RecordError::BadSlot(2)));
     let mut bad = want;
-    bad[2 + 1 + 8 + 32 + 8 + 32] = 2;
+    bad[2 + 1 + 8 + 32 + 1 + 8 + 32] = 2;
     assert_eq!(Head::decode(&bad), Err(RecordError::NonCanonical));
+    // No snapshot yet: 0 slot, spare slot 0.
+    let fresh = Head::new(0, 2, [3; 32], None, None, last).unwrap();
+    assert_eq!(fresh.spare_slot(), 0);
+    assert_eq!(Head::decode(&fresh.encode()), Ok(fresh));
 }
 
 /// Snapshot v2: entity section round trips, keys must ascend, a v1 snapshot is

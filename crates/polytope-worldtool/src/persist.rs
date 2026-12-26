@@ -32,7 +32,7 @@
 //! As the rest of this crate: every source rule of the determinism lint applies.
 
 use polytope_sim_core::{
-    CanonicalHash, DepositId, EntityId, RestoreError, TickInput, World, canonical_bytes,
+    CanonicalHash, DepositId, EntityId, Hash, RestoreError, TickInput, World, canonical_bytes,
 };
 use polytope_store::{DeltaRecord, DepositCounter, RecordError, Snapshot, StoreError};
 use polytope_voxel::{DecodeError, Section};
@@ -67,6 +67,24 @@ pub enum PersistError {
     /// world's tick.
     BadLogOrder {
         key: u64,
+        tick: u64,
+    },
+    /// No head, but the store holds a snapshot or delta: the head was lost.
+    HeadMissing,
+    /// After applying the delta at `tick`, the state root is not the one the
+    /// record carries (a missing earlier record or a damaged body).
+    DeltaRoot {
+        tick: u64,
+    },
+    /// The log runs past the head's last committed tick (`last`, `at` = the
+    /// world tick reached): the head is stale.
+    HeadBehindLog {
+        last: u64,
+        at: u64,
+    },
+    /// Replay ended at the head's last tick with a different state root (a
+    /// missing trailing record or a damaged one).
+    HeadRoot {
         tick: u64,
     },
     /// `end_tick` is before the last replayed record.
@@ -188,8 +206,9 @@ pub fn restore_snapshot<C: Component>(
 
 /// The delta record for the input consumed at `tick`. An empty input has no
 /// record (an empty body is refused by the store).
-pub fn delta_record(tick: u64, input: &TickInput) -> Result<DeltaRecord, PersistError> {
-    Ok(DeltaRecord::new(tick, input.bytes().to_vec())?)
+/// `root` is the state root after the input was applied.
+pub fn delta_record(tick: u64, root: Hash, input: &TickInput) -> Result<DeltaRecord, PersistError> {
+    Ok(DeltaRecord::new(tick, root, input.bytes().to_vec())?)
 }
 
 /// The tick input a delta record replays: its bytes, uninterpreted (the sim's

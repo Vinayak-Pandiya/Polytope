@@ -5,6 +5,8 @@
 //! worldtool gen    --seed N --chunk K --out FILE     one chunk's gate file
 //! worldtool gate   --out-dir DIR [--golden-out FILE] the fixed gate set
 //! worldtool verify --dir DIR [--expect-platforms N] [--golden]
+//! worldtool save-gate   --out-dir DIR [--golden-out FILE]   the D5 session: report + export
+//! worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
 //! ```
 //!
 //! `gate` is what each CI platform runs; `verify` is what the comparison job
@@ -27,11 +29,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use polytope_worldtool::gate::{GATE_SEED, GATE_SET, GOLDEN, GateFile, golden_line, verify};
+use polytope_worldtool::save_gate;
 
 const USAGE: &str = "usage:
   worldtool gen    --seed N --chunk K --out FILE
   worldtool gate   --out-dir DIR [--golden-out FILE]
-  worldtool verify --dir DIR [--expect-platforms N] [--golden]";
+  worldtool verify --dir DIR [--expect-platforms N] [--golden]
+  worldtool save-gate   --out-dir DIR [--golden-out FILE]
+  worldtool save-verify --dir DIR [--expect-platforms N] [--golden]";
 
 /// `--flag value` pairs and bare `--flag`s; anything else is an error.
 fn flags(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<(String, String)>, String> {
@@ -104,6 +109,37 @@ fn run(args: &[String]) -> Result<(), String> {
                 .transpose()?;
             let golden = get(&f, "--golden").map(|_| GOLDEN);
             println!("{}", verify(Path::new(need(&f, "--dir")?), n, golden)?);
+        }
+        "save-gate" => {
+            let f = flags(rest, &["--out-dir", "--golden-out"], &[])?;
+            let dir = PathBuf::from(need(&f, "--out-dir")?);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let (report, bytes) = save_gate::run_session(&save_gate::Fixture::new()?, &dir)?;
+            write(&dir.join(save_gate::EXPORT_FILE), &bytes)?;
+            write(
+                &dir.join(save_gate::REPORT_FILE),
+                report.encode().as_bytes(),
+            )?;
+            print!("{}", report.golden_line());
+            if let Some(p) = get(&f, "--golden-out") {
+                let head = "# seed chunk ticks chunk_root state_root tick_roots save. Regenerate only via README.md.\n";
+                write(
+                    Path::new(p),
+                    format!("{head}{}", report.golden_line()).as_bytes(),
+                )?;
+            }
+        }
+        "save-verify" => {
+            let f = flags(rest, &["--dir", "--expect-platforms"], &["--golden"])?;
+            let n = get(&f, "--expect-platforms")
+                .map(|s| num(s, "platform count"))
+                .transpose()?;
+            let golden = get(&f, "--golden").map(|_| save_gate::SAVE_GOLDEN);
+            let work = std::env::temp_dir();
+            println!(
+                "{}",
+                save_gate::verify(Path::new(need(&f, "--dir")?), n, golden, &work)?
+            );
         }
         other => return Err(format!("unknown command {other}")),
     }
