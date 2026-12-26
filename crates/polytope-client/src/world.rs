@@ -14,11 +14,12 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use polytope_bridge::present::RenderWorld;
-use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, Y_MIN};
+use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, VoxelView, Y_MIN};
 use polytope_mesh::MeshData;
 
 use crate::camera::FlyCamera;
 use crate::clock::InstantClock;
+use crate::edit::{Hud, announce};
 use crate::interp::Interpolator;
 
 /// Sections along each axis of a chunk.
@@ -57,6 +58,8 @@ pub struct ViewRadius(pub i32);
 #[derive(Resource, Default)]
 pub struct Streaming {
     world: RenderWorld,
+    /// The same sections, queried by voxel for targeting (`target.rs`).
+    pub voxels: VoxelView,
     requested: BTreeSet<SectionIndex>,
     to_request: Vec<SectionIndex>,
     dirty: BTreeSet<SectionIndex>,
@@ -66,6 +69,8 @@ pub struct Streaming {
     markers: HashMap<u64, Entity>,
     /// The local player's last snapshot flag (the demo script waits on it).
     pub player_on_ground: bool,
+    /// Whether the local player is flying.
+    pub player_flying: bool,
     /// The voxel containing the local player.
     pub player_at: [i32; 3],
     reported_failure: bool,
@@ -137,6 +142,7 @@ fn section_origin(i: SectionIndex) -> Vec3 {
 }
 
 /// Drains the bridge: decodes arrivals, queues remeshes, feeds interpolators.
+#[allow(clippy::too_many_arguments)] // a Bevy system: one parameter per resource.
 pub fn pump_bridge(
     mut commands: Commands,
     sim: Res<Sim>,
@@ -144,9 +150,17 @@ pub fn pump_bridge(
     palette: Res<Palette>,
     mut views: Query<&mut EntityView>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut hud: ResMut<Hud>,
+    time: Res<Time>,
 ) {
     for out in sim.bridge.drain_outputs() {
+        for r in &out.rejections {
+            announce(&mut hud, time.elapsed_secs(), r);
+        }
         for (index, bytes) in &out.dirty_sections {
+            if let Err(e) = st.voxels.insert(*index, bytes) {
+                error!("undecodable section {index:?}: {e}");
+            }
             match st.world.insert(*index, bytes) {
                 Ok(()) => {
                     st.sections_loaded = st.world.len();
@@ -196,6 +210,7 @@ pub fn pump_bridge(
             }
             if sim.player == Some(e.id) {
                 st.player_on_ground = e.on_ground;
+                st.player_flying = e.flying;
                 st.player_at = [e.at.x, e.at.y, e.at.z];
             }
         }
