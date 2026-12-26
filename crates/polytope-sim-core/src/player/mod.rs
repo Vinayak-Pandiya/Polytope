@@ -30,10 +30,15 @@
 //!
 //! Intent is integers (`Control`): persistent until replaced. Horizontal
 //! velocity follows intent instantly; there is no momentum.
+//!
+//! *Burial*: an edit that would put solid into any actor's body is rejected
+//! by the edit system (`RejectReason::WouldBury`), so a body is never buried
+//! by play. A body that starts buried (a spawn inside rock) is moved to the
+//! nearest free space by a bounded search, in a fixed order.
 
 use alloc::vec::Vec;
 
-use crate::edit::{Actor, CHUNK_EDGE, Control, VoxelCoord, Y_MIN};
+use crate::edit::{Actor, CHUNK_EDGE, Control, SOLID_DENSITY, VoxelCoord, Y_MIN};
 use crate::entity::EntityId;
 use crate::hash::{CanonicalHash, FieldSink};
 use crate::terrain::Terrain;
@@ -53,6 +58,10 @@ const DT: f64 = 1.0 / TICK_HZ as f64;
 /// Cross-section overlaps and progress are judged with this slack, so a face
 /// resting on a plane (give or take an ulp) does not touch the next cell.
 const EPS: f64 = 1e-6;
+/// Eye height above the feet, metres: where reach is measured from.
+pub const EYE_HEIGHT: f64 = 1.6;
+/// Farthest shift, in voxels per axis, the buried safety net searches.
+const UNBURY_RADIUS: i64 = 8;
 /// Fractional bits of [`Player::position_fixed`].
 pub const POS_FRAC_BITS: u32 = 16;
 
@@ -77,16 +86,30 @@ fn ceil(x: f64) -> i64 {
     -floor(-x)
 }
 
-fn solid(t: &Terrain, [x, y, z]: [i64; 3]) -> bool {
-    if y >= i64::from(Y_MIN) + i64::from(CHUNK_EDGE) {
-        return false;
+/// Square root by a fixed number of Newton steps, for `x` in `(1, 3]`: only
+/// `+ - * /`, so bit-identical everywhere. (`polytope-f64`'s `sqrt` needs
+/// `std`, which this `no_std` crate cannot link.) Converges to the last ulp
+/// or within one of it well inside 8 steps from `(1 + x) / 2`.
+fn sqrt(x: f64) -> f64 {
+    let mut r = (1.0 + x) / 2.0;
+    for _ in 0..8 {
+        r = (r + x / r) / 2.0;
     }
+    r
+}
+
+fn solid(t: &Terrain, [x, y, z]: [i64; 3]) -> bool {
     let edge = i64::from(CHUNK_EDGE);
+    // Bounds first: outside the footprint is wall at every height, so the sky
+    // is open only above the chunk itself.
     if y < i64::from(Y_MIN) || !(0..edge).contains(&x) || !(0..edge).contains(&z) {
         return true;
     }
+    if y >= i64::from(Y_MIN) + edge {
+        return false;
+    }
     match VoxelCoord::new(x as i32, y as i32, z as i32).locate() {
-        Some((s, l)) => t.voxel(s, l).density() >= 128,
+        Some((s, l)) => t.voxel(s, l).density() >= SOLID_DENSITY,
         None => true,
     }
 }
@@ -110,9 +133,19 @@ impl Player {
 
     /// Position in `1 / 2^POS_FRAC_BITS` metre units (floored), for snapshots:
     /// presentation reads integers, never this type's floats.
+    /// Saturates at the `i32` range (about +-32,768 m): only a position far
+    /// outside the chunk, which the walls make unreachable, gets there.
     pub fn position_fixed(&self) -> [i32; 3] {
-        self.pos
-            .map(|p| floor(p * f64::from(1u32 << POS_FRAC_BITS)) as i32)
+        self.pos.map(|p| {
+            let v = floor(p * f64::from(1u32 << POS_FRAC_BITS));
+            if v < i64::from(i32::MIN) {
+                i32::MIN
+            } else if v > i64::from(i32::MAX) {
+                i32::MAX
+            } else {
+                v as i32
+            }
+        })
     }
 
     fn extent(&self, axis: usize) -> (f64, f64) {
@@ -122,17 +155,66 @@ impl Player {
         }
     }
 
-    /// Whether the body overlaps a solid voxel (cells touched by more than `EPS`).
-    fn buried(&self, t: &Terrain) -> bool {
-        let r = [0, 1, 2].map(|a| {
+    /// The voxel cells the body touches by more than `EPS`, inclusive per axis.
+    fn cells(&self) -> [(i64, i64); 3] {
+        [0, 1, 2].map(|a| {
             let (lo, hi) = self.extent(a);
             (
                 floor(self.pos[a] - lo + EPS),
                 ceil(self.pos[a] + hi - EPS) - 1,
             )
-        });
+        })
+    }
+
+    /// Whether the body overlaps a solid voxel (cells touched by more than `EPS`).
+    fn buried(&self, t: &Terrain) -> bool {
+        let r = self.cells();
         (r[0].0..=r[0].1)
             .any(|x| (r[1].0..=r[1].1).any(|y| (r[2].0..=r[2].1).any(|z| solid(t, [x, y, z]))))
+    }
+
+    /// Safety net for a body that starts inside rock (an edit cannot bury it:
+    /// the sim rejects those, `RejectReason::WouldBury`). The nearest whole-voxel
+    /// shift to a free spot within [`UNBURY_RADIUS`], ties broken by scan order
+    /// (shell by shell, `y` then `z` then `x` ascending). `None` if there is none.
+    fn free_shift(&self, t: &Terrain) -> Option<[i64; 3]> {
+        for shell in 1..=UNBURY_RADIUS {
+            let mut best: Option<(i64, [i64; 3])> = None;
+            for dy in -shell..=shell {
+                for dz in -shell..=shell {
+                    for dx in -shell..=shell {
+                        let inner = |v: i64| -shell < v && v < shell;
+                        if inner(dx) && inner(dy) && inner(dz) {
+                            continue;
+                        }
+                        let d2 = dx * dx + dy * dy + dz * dz;
+                        if best.is_some_and(|(b, _)| b <= d2) {
+                            continue;
+                        }
+                        let mut at = *self;
+                        for (a, d) in [dx, dy, dz].into_iter().enumerate() {
+                            at.pos[a] += d as f64;
+                        }
+                        if !at.buried(t) {
+                            best = Some((d2, [dx, dy, dz]));
+                        }
+                    }
+                }
+            }
+            if let Some((_, d)) = best {
+                return Some(d);
+            }
+        }
+        None
+    }
+
+    /// Whether the body's cells meet the inclusive voxel box `min..=max`.
+    pub fn overlaps_box(&self, min: VoxelCoord, max: VoxelCoord) -> bool {
+        let (lo, hi) = ([min.x, min.y, min.z], [max.x, max.y, max.z]);
+        self.cells()
+            .iter()
+            .zip(lo.iter().zip(hi.iter()))
+            .all(|(&(a, b), (&l, &h))| a <= i64::from(h) && b >= i64::from(l))
     }
 
     /// Moves along `axis` by up to `d`, stopping flush against the first solid
@@ -203,25 +285,37 @@ impl Player {
         }
     }
 
-    /// Intent per axis in `[-1, 1]` (`y` only matters flying).
-    // ponytail: clamped per axis, not normalised: this crate is `no_std`, which
-    // has no `f64::sqrt`, so a hand-built diagonal moves up to sqrt(2) faster.
-    // The client sends a unit-length vector. Speed authority arrives with M2.
+    /// Intent per axis, at most unit length (`y` only matters flying). A
+    /// longer vector (a hand-built `(127, 0, 127)`) is scaled down, so no
+    /// intent moves faster than the nominal speed.
     fn wish(&self) -> [f64; 3] {
         let c = |v: i8| f64::from(if v < -127 { -127 } else { v }) / 127.0;
-        [
+        let w = [
             c(self.dir[0]),
             if self.fly { c(self.dir[1]) } else { 0.0 },
             c(self.dir[2]),
-        ]
+        ];
+        let len2 = w[0] * w[0] + w[1] * w[1] + w[2] * w[2];
+        if len2 <= 1.0 {
+            return w;
+        }
+        let len = sqrt(len2);
+        w.map(|v| v / len)
     }
-
     /// Advances one tick (`1 / TICK_HZ` s).
     pub fn step(&mut self, t: &Terrain) {
         if self.buried(t) {
-            // An edit filled the body's space: rise a voxel per tick until clear.
-            self.pos[1] += 1.0;
-            self.vel[1] = 0.0;
+            // Safety net: step to the nearest free space, else (nothing within
+            // reach) rise a voxel per tick as a last resort.
+            match self.free_shift(t) {
+                Some(d) => {
+                    for (a, d) in d.into_iter().enumerate() {
+                        self.pos[a] += d as f64;
+                    }
+                }
+                None => self.pos[1] += 1.0,
+            }
+            self.vel = [0.0; 3];
             return;
         }
         let w = self.wish();
@@ -256,6 +350,16 @@ impl Actor for Player {
     fn voxel_position(&self) -> VoxelCoord {
         let [x, y, z] = self.pos.map(|p| floor(p) as i32);
         VoxelCoord::new(x, y, z)
+    }
+
+    fn reach_origin(&self) -> VoxelCoord {
+        let [x, y, z] =
+            [self.pos[0], self.pos[1] + EYE_HEIGHT, self.pos[2]].map(|p| floor(p) as i32);
+        VoxelCoord::new(x, y, z)
+    }
+
+    fn overlaps(&self, min: VoxelCoord, max: VoxelCoord) -> bool {
+        self.overlaps_box(min, max)
     }
 
     fn control(&mut self, control: Control) {

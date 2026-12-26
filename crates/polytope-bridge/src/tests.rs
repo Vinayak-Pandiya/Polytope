@@ -2,6 +2,7 @@
 //! real-clock tests live in `polytope-benches/tests/bridge_realtime.rs`
 //! (the lint bans `Instant` in this crate).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -59,6 +60,20 @@ impl Clock for FakeClock {
     }
 }
 
+/// Polls `cond` until it holds. A test never decides how long the sim thread
+/// *should* take: under load it can be arbitrarily slow, and a fixed sleep
+/// (or a fixed number of virtual ticks) races it. The bound is only a hang
+/// guard (120 s at 1 ms a poll; longer where `sleep(1 ms)` rounds up).
+fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+    for _ in 0..120_000 {
+        if cond() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    panic!("timed out waiting for {what}");
+}
+
 struct Rig {
     clock: Arc<FakeClock>,
     bridge: Bridge,
@@ -93,13 +108,10 @@ impl Rig {
         self.clock.set(tick_to_nanos(self.ticks));
         let want = usize::try_from(n).unwrap().min(OUTPUT_CAPACITY);
         let mut out = Vec::new();
-        for _ in 0..20_000 {
+        wait_for("tick outputs", || {
             out.extend(self.bridge.drain_outputs());
-            if out.len() >= want {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(1));
-        }
+            out.len() >= want
+        });
         self.seen += out.iter().map(|o| o.coalesced + 1).sum::<u64>();
         assert_eq!(self.seen, self.ticks, "ticks produced");
         out
@@ -175,11 +187,14 @@ fn requested_sections_arrive_in_the_next_output() {
     let mut rig = Rig::new();
     let index = VoxelCoord::new(40, 0, 40).locate().unwrap().0;
     rig.bridge.request_sections(vec![index]);
-    // Unedited sections come from a worker: some tick soon delivers it, once.
-    let got: Vec<_> = (0..200)
-        .flat_map(|_| rig.run(1))
-        .flat_map(|o| o.dirty_sections)
-        .collect();
+    // Unedited sections come from a worker, whose speed the test does not
+    // control: tick until it lands, then confirm it lands once.
+    let mut got = Vec::new();
+    wait_for("the worker's section", || {
+        got.extend(rig.run(1).into_iter().flat_map(|o| o.dirty_sections));
+        !got.is_empty()
+    });
+    got.extend(rig.run(10).into_iter().flat_map(|o| o.dirty_sections));
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].0, index);
 }
@@ -214,8 +229,10 @@ fn stalled_consumer_is_bounded_and_loses_no_edits() {
     rig.bridge.send_input(vec![set(&rig, 11)]);
     let total = OUTPUT_CAPACITY as u64 * 3;
     rig.clock.set(tick_to_nanos(total));
-    // Give the sim ample time to catch up without reading.
-    std::thread::sleep(Duration::from_millis(500));
+    // The sim catches up without anyone reading.
+    wait_for("the sim to reach the last tick", || {
+        rig.bridge.latest_tick() == Some(total - 1)
+    });
     let out = rig.bridge.drain_outputs();
     assert_eq!(out.len(), OUTPUT_CAPACITY);
     assert_eq!(out.last().unwrap().tick, total - 1);
@@ -248,10 +265,13 @@ fn folding_keeps_the_latest_section_bytes() {
     let at = VoxelCoord::new(11, 0, 10);
     rig.bridge.send_input(vec![set_at(&rig, at, 1)]);
     rig.clock.set(tick_to_nanos(1));
-    std::thread::sleep(Duration::from_millis(200));
+    wait_for("tick 0", || rig.bridge.latest_tick() == Some(0));
     rig.bridge.send_input(vec![set_at(&rig, at, 2)]);
-    rig.clock.set(tick_to_nanos(OUTPUT_CAPACITY as u64 * 2));
-    std::thread::sleep(Duration::from_millis(500));
+    let last = OUTPUT_CAPACITY as u64 * 2;
+    rig.clock.set(tick_to_nanos(last));
+    wait_for("the last tick", || {
+        rig.bridge.latest_tick() == Some(last - 1)
+    });
     let out = rig.bridge.drain_outputs();
     assert!(out[0].coalesced > 0, "the edits were folded");
     let (_, bytes) = &out[0].dirty_sections[0];
@@ -351,12 +371,7 @@ fn a_sim_thread_panic_is_reported() {
     let rig = Rig::with_source(Arc::new(|| Box::new(Boom)));
     rig.bridge.request_sections(vec![section_of(40, 0, 40)]);
     rig.clock.set(tick_to_nanos(1));
-    for _ in 0..2000 {
-        if rig.bridge.health().is_err() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    wait_for("the panic", || rig.bridge.health().is_err());
     assert!(rig.bridge.health().unwrap_err().contains("boom"));
 }
 
@@ -394,10 +409,19 @@ fn a_late_worker_copy_never_overwrites_an_edit() {
     rig.bridge.send_input(vec![set_at(&rig, at, 2)]);
     let mut seen = rig.run(1);
     gate.store(true, Ordering::SeqCst);
-    for _ in 0..50 {
+    // Both deliveries (the edit's, then the worker's slot) arrive in ticks the
+    // test does not control the timing of; tick until they have, then a few
+    // more to see there is no third.
+    let count = |seen: &[TickOutput]| {
+        seen.iter()
+            .flat_map(|o| o.dirty_sections.iter().filter(|d| d.0 == index))
+            .count()
+    };
+    wait_for("the worker's slot", || {
         seen.extend(rig.run(1));
-        std::thread::sleep(Duration::from_millis(2));
-    }
+        count(&seen) >= 2
+    });
+    seen.extend(rig.run(10));
     let delivered: Vec<_> = seen
         .iter()
         .flat_map(|o| o.dirty_sections.iter().filter(|d| d.0 == index))
@@ -507,5 +531,189 @@ fn movement_and_edits_replay_identically() {
         assert_eq!(world.rejections(), &out.rejections[..], "tick {}", out.tick);
         let (_, p) = world.iter().next().unwrap();
         assert_eq!(p.position_fixed(), out.entities[0].pos);
+    }
+}
+
+// --- F4: edits through the bridge, as the client sends them -----------------
+//
+// These send integer commands straight to the bridge, the way the client does
+// after targeting, with no client in the way: whatever the sim accepts or
+// rejects here is the sim's own decision (`PLAN.md` F4: "test the rejection by
+// bypassing the client filter"). The player stands at `(10, 0, 10)`: feet in
+// voxel y = 0, eyes (1.6 m up) in voxel y = 1.
+
+fn place_at(rig: &Rig, x: i32, y: i32, z: i32, material: u16) -> InputCommand {
+    InputCommand::Place {
+        actor: rig.bridge.actors()[0],
+        at: VoxelCoord::new(x, y, z),
+        material: MaterialId(material),
+    }
+}
+
+fn mine_at(rig: &Rig, x: i32, y: i32, z: i32) -> InputCommand {
+    InputCommand::Mine {
+        actor: rig.bridge.actors()[0],
+        at: VoxelCoord::new(x, y, z),
+    }
+}
+
+fn voxel_in(out: &TickOutput, at: VoxelCoord) -> Voxel {
+    let (index, local) = at.locate().unwrap();
+    let (_, bytes) = out.dirty_sections.iter().find(|d| d.0 == index).unwrap();
+    Section::from_canonical(bytes).unwrap().get(local)
+}
+
+#[test]
+fn place_and_mine_round_trip_through_the_bridge() {
+    let mut rig = Rig::new();
+    let at = VoxelCoord::new(13, 0, 10);
+    rig.bridge.send_input(vec![place_at(&rig, 13, 0, 10, 3)]);
+    let placed = rig.run(1).pop().unwrap();
+    assert!(placed.rejections.is_empty());
+    assert_eq!(
+        voxel_in(&placed, at),
+        Voxel::new(MaterialId(3), 255).unwrap()
+    );
+    assert!(placed.remesh.contains(&at.locate().unwrap().0));
+    rig.bridge.send_input(vec![mine_at(&rig, 13, 0, 10)]);
+    let mined = rig.run(1).pop().unwrap();
+    assert!(mined.rejections.is_empty());
+    assert_eq!(voxel_in(&mined, at), Voxel::EMPTY);
+    assert_ne!(placed.world_root, mined.world_root);
+    // Mining air, placing into rock: rejected with their own reasons.
+    rig.bridge.send_input(vec![
+        mine_at(&rig, 13, 0, 10),
+        place_at(&rig, 13, -1, 10, 3),
+    ]);
+    let out = rig.run(1).pop().unwrap();
+    let reasons: Vec<_> = out.rejections.iter().map(|r| (r.index, r.reason)).collect();
+    assert_eq!(
+        reasons,
+        vec![
+            (0, RejectReason::NothingToMine),
+            (1, RejectReason::Occupied)
+        ]
+    );
+    assert!(out.dirty_sections.is_empty(), "rejections write nothing");
+}
+
+#[test]
+fn the_sim_enforces_reach_from_the_eyes() {
+    let mut rig = Rig::new();
+    // Eyes are in voxel (10, 1, 10): x = 35 is exactly 25 away, 36 is not.
+    // No client filter stands in the way here.
+    rig.bridge.send_input(vec![
+        place_at(&rig, 35, 1, 10, 1),
+        place_at(&rig, 36, 1, 10, 1),
+        place_at(&rig, 10, 1, 36, 1),
+        place_at(&rig, 400, 1, 400, 1),
+        // 25 above the eye voxel is fine; 26 is not.
+        place_at(&rig, 10, 26, 10, 1),
+        place_at(&rig, 10, 27, 10, 1),
+    ]);
+    let out = rig.run(1).pop().unwrap();
+    let rejected: Vec<_> = out.rejections.iter().map(|r| (r.index, r.reason)).collect();
+    assert_eq!(
+        rejected,
+        [1, 2, 3, 5].map(|i| (i, RejectReason::OutOfReach)).to_vec()
+    );
+    assert_eq!(out.dirty_sections.len(), 2, "35,1,10 and 10,26,10 landed");
+}
+
+#[test]
+fn the_sim_refuses_edits_that_bury_the_player() {
+    let mut rig = Rig::new();
+    let actor = rig.bridge.actors()[0];
+    let before = rig.run(1).pop().unwrap();
+    rig.bridge.send_input(vec![
+        place_at(&rig, 10, 0, 10, 1),
+        place_at(&rig, 10, 1, 10, 1),
+        InputCommand::FillBox {
+            actor,
+            min: VoxelCoord::new(8, 0, 8),
+            max: VoxelCoord::new(12, 2, 12),
+            material: MaterialId(1),
+            density: 255,
+        },
+        // Just above the 1.8 m body, and beside it: fine.
+        place_at(&rig, 10, 2, 10, 1),
+        place_at(&rig, 11, 0, 10, 1),
+    ]);
+    let out = rig.run(1).pop().unwrap();
+    let rejected: Vec<_> = out.rejections.iter().map(|r| (r.index, r.reason)).collect();
+    assert_eq!(
+        rejected,
+        [0, 1, 2].map(|i| (i, RejectReason::WouldBury)).to_vec()
+    );
+    // The player did not move: nothing lifted or pushed them.
+    assert_eq!(out.entities[0].pos, before.entities[0].pos);
+    assert!(out.entities[0].on_ground);
+}
+
+/// A session of walking and editing, with every kind of rejection in it,
+/// recorded as the bridge reports it and replayed into a fresh world: same
+/// root, same rejections (reasons included), every tick.
+#[test]
+fn an_editing_session_replays_with_its_rejections() {
+    use polytope_sim_core::{
+        Player, Recording, Schedule, System, TickInput, World, advance_tick, apply_edits,
+        step_players,
+    };
+    static SYSTEMS: [System<Player>; 2] = [apply_edits::<Player>, step_players];
+
+    let mut rig = Rig::new();
+    let actor = rig.bridge.actors()[0];
+    let mut recorded: Vec<TickOutput> = Vec::new();
+    for t in 0..120u64 {
+        let commands = match t {
+            2 => vec![place_at(&rig, 13, 0, 10, 4), place_at(&rig, 10, 0, 10, 4)],
+            5 => vec![mine_at(&rig, 13, 0, 10), mine_at(&rig, 13, 0, 10)],
+            8 => vec![InputCommand::Move {
+                actor,
+                dir: [127, 0, 0],
+                jump: false,
+            }],
+            20 => vec![
+                InputCommand::FillBox {
+                    actor,
+                    min: VoxelCoord::new(18, 0, 8),
+                    max: VoxelCoord::new(20, 1, 12),
+                    material: MaterialId(2),
+                    density: 255,
+                },
+                place_at(&rig, 300, 0, 10, 1),
+            ],
+            // Walking east, the player meets the block from tick 20.
+            60 => vec![mine_at(&rig, 18, 0, 10), place_at(&rig, 17, 0, 10, 5)],
+            90 => vec![InputCommand::ToggleFly { actor }],
+            _ => vec![],
+        };
+        rig.bridge.send_input(commands);
+        recorded.extend(rig.run(1));
+    }
+    let reasons: BTreeSet<u8> = recorded
+        .iter()
+        .flat_map(|o| o.rejections.iter().map(|r| r.reason.code()))
+        .collect();
+    for want in [
+        RejectReason::OutOfReach,
+        RejectReason::NothingToMine,
+        RejectReason::WouldBury,
+    ] {
+        assert!(reasons.contains(&want.code()), "{want:?} in {reasons:?}");
+    }
+
+    let mut inputs = vec![TickInput::empty(); 120];
+    for (tick, bytes) in recorded.iter().flat_map(|o| &o.inputs) {
+        inputs[*tick as usize] = TickInput::new(bytes.clone());
+    }
+    let recording = Recording::new(7, inputs);
+    let mut world: World<Player> = World::with_terrain(7, Box::new(Floor));
+    world.spawn(Player::at_voxel(VoxelCoord::new(10, 0, 10)));
+    for out in &recorded {
+        let input = recording.input(out.tick).unwrap();
+        let root = advance_tick(&mut world, Schedule::new(&SYSTEMS), input);
+        assert_eq!(root, out.world_root, "root at tick {}", out.tick);
+        assert_eq!(world.rejections(), &out.rejections[..], "tick {}", out.tick);
     }
 }
