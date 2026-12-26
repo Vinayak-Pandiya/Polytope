@@ -8,6 +8,7 @@
 //! from these meshes (`SPEC.md` section 9.1).
 
 use crate::MeshData;
+use crate::nets::sub;
 use std::collections::HashMap;
 
 /// The coarsest level: voxel size 32 m, region 1024 m.
@@ -178,11 +179,15 @@ pub fn skirt_depths(r: &LodRegion, leaves: &[LodRegion]) -> [[f32; 3]; 2] {
 /// regression test in `polytope-bridge` (`lod_tests.rs`) guards it.
 const FLAP: f32 = 0.25;
 
+/// A flap is drawn on both sides when the cosine between its normal and the
+/// surface normal is within this of zero, and on the surface's side only
+/// otherwise.
+const EDGE_ON: f32 = 0.5;
+
 /// Appends skirts to a region mesh in region-local metres (`0..extent` per
 /// axis). For each boundary edge (used by one triangle) with both ends within
 /// 1.5 voxels of a face whose `depth` is non-zero, two flaps hang from it,
-/// each [`FLAP`] x `depth` long and double-sided (a patch over a gap seen from
-/// either side):
+/// each aimed [`FLAP`] x `depth` out from the edge:
 ///
 /// - **outward**, along the face normal into the neighbour, which bridges a
 ///   gap that opens *across* the face (a surface running through the face);
@@ -191,13 +196,30 @@ const FLAP: f32 = 0.25;
 ///   parallel to the face, a cliff lying in it, or a pit floor the finer
 ///   neighbour owns but this field lost).
 ///
-/// The earlier flap ran against the vertex normal, into the solid. Where the
-/// surface is nearly parallel to a horizontal seam, or a wall rises from the
-/// seam, that direction runs along the gap instead of across it, and rays
-/// passed through (`PLAN.md` E3 review F-1, F-2). These two directions depend
-/// on the face and the edge only, never on the surface orientation. Flaps are
-/// render-only (`CLAUDE.md` invariant 12).
-pub fn add_skirts(m: &mut MeshData, extent: f32, voxel_size: f32, depth: [[f32; 3]; 2]) {
+/// These two directions depend on the face and the edge only, never on the
+/// surface orientation: a flap along the surface alone runs along a gap
+/// instead of across it (`PLAN.md` E3 review F-1, F-2). But a flap left at its straight-line end
+/// stands in open air wherever the surface curves away from it (review F-A: a
+/// fin one coarse voxel tall). So the far end of each flap is **snapped onto
+/// the surface**: `snap(p, n, r)` returns the surface point nearest `p` on the
+/// line `p + n * s` (`n` the vertex normal, `r` the flap length, which scales
+/// the caller's search range), or `None` where it finds no surface there. A flap then runs from the edge
+/// to the surface instead of to wherever the straight line ends, and a vertex
+/// with no surface in reach gets no flap: it would hang over air, or lie
+/// buried under the ground. A flap with neither end snapped is not emitted.
+/// Each end snaps on its own (and a vertex shared by neighbouring flaps of one
+/// direction snaps once), so the strip follows the surface edge to edge.
+/// That no crack is left by this is checked by the ray tests in
+/// `polytope-bridge`, not proven. A flap faces the way the surface does, and
+/// is drawn both ways only when it stands across it (within [`EDGE_ON`]).
+/// Flaps are render-only (`CLAUDE.md` invariant 12).
+pub fn add_skirts(
+    m: &mut MeshData,
+    extent: f32,
+    voxel_size: f32,
+    depth: [[f32; 3]; 2],
+    snap: &dyn Fn([f32; 3], [f32; 3], f32) -> Option<[f32; 3]>,
+) {
     if depth.iter().flatten().all(|&d| d == 0.0) {
         return;
     }
@@ -215,6 +237,8 @@ pub fn add_skirts(m: &mut MeshData, extent: f32, voxel_size: f32, depth: [[f32; 
         .map(|(&(a, b), &c)| (a, b, c))
         .collect();
     open.sort(); // HashMap order is random; keep the output stable.
+    // (vertex, full offset) -> the vertex pushed at the clipped offset, or the
+    // vertex itself when the flap is clipped away there.
     let mut moved: HashMap<(u32, [u32; 3]), u32> = HashMap::new();
     for (a, b, c) in open {
         let [pa, pb, pc] = [a, b, c].map(|v| m.positions[v as usize]);
@@ -247,18 +271,54 @@ pub fn add_skirts(m: &mut MeshData, extent: f32, voxel_size: f32, depth: [[f32; 
             }
         }
         for off in offsets {
+            let len = off.iter().map(|o| o * o).sum::<f32>().sqrt();
             let mut shifted = |v: u32| {
                 *moved.entry((v, off.map(f32::to_bits))).or_insert_with(|| {
-                    let (p, n) = (m.positions[v as usize], m.normals[v as usize]);
-                    m.positions
-                        .push([p[0] + off[0], p[1] + off[1], p[2] + off[2]]);
+                    let p = m.positions[v as usize];
+                    let n = m.normals[v as usize];
+                    let q0 = [p[0] + off[0], p[1] + off[1], p[2] + off[2]];
+                    let Some(q) = snap(q0, n, len) else {
+                        return v;
+                    };
+                    m.positions.push(q);
                     m.normals.push(n);
                     m.materials.push(m.materials[v as usize]);
                     m.positions.len() as u32 - 1
                 })
             };
             let (a2, b2) = (shifted(a), shifted(b));
-            m.indices.extend([a, b, b2, a, b2, a2, b, a, b2, a, a2, b2]);
+            // The quad a, b, b2, a2, or a triangle when an end was clipped
+            // away (nothing when both were).
+            let tris: &[[u32; 3]] = match (a2 != a, b2 != b) {
+                (true, true) => &[[a, b, b2], [a, b2, a2]],
+                (false, true) => &[[a, b, b2]],
+                (true, false) => &[[a, b, a2]],
+                (false, false) => &[],
+            };
+            for &[i, j, k] in tris {
+                // A flap lies on the surface, so it faces where the surface
+                // does (towards the vertex normals). Seen edge-on to that
+                // (a flap across the surface) it is drawn both ways.
+                let [p, q, r] = [i, j, k].map(|v| m.positions[v as usize]);
+                let (u, w) = (sub(q, p), sub(r, p));
+                let cr = [
+                    u[1] * w[2] - u[2] * w[1],
+                    u[2] * w[0] - u[0] * w[2],
+                    u[0] * w[1] - u[1] * w[0],
+                ];
+                let n = [i, j, k].map(|v| m.normals[v as usize]);
+                let dot = (0..3)
+                    .map(|d| cr[d] * (n[0][d] + n[1][d] + n[2][d]))
+                    .sum::<f32>();
+                let len = cr.iter().map(|c| c * c).sum::<f32>().sqrt();
+                let cos = dot / (len * 3.0).max(1e-12);
+                if cos >= -EDGE_ON {
+                    m.indices.extend([i, j, k]);
+                }
+                if cos <= EDGE_ON {
+                    m.indices.extend([j, i, k]);
+                }
+            }
         }
     }
 }
@@ -405,14 +465,28 @@ mod tests {
             indices: vec![0, 2, 1, 1, 2, 3],
         };
         let mut m = strip();
-        add_skirts(&mut m, 32.0, 1.0, [[0.0; 3]; 2]);
+        add_skirts(&mut m, 32.0, 1.0, [[0.0; 3]; 2], &|p, _, _| Some(p));
         assert!(m == strip());
         // Face x = 0, depth 8, flap 2: the x = 0 edge (vertices 0, 2) only. It
         // gets an outward flap (to x = -2) and an in-plane one (along y; the
         // edge's perpendicular in the x = 0 plane, here along y, away from
         // the triangle which has no y extent: either sign), double-sided.
-        add_skirts(&mut m, 32.0, 1.0, [[8.0, 0.0, 0.0], [0.0; 3]]);
-        assert_eq!(m.indices.len(), 6 + 2 * 12);
+        add_skirts(
+            &mut m,
+            32.0,
+            1.0,
+            [[8.0, 0.0, 0.0], [0.0; 3]],
+            &|p, _, _| Some(p),
+        );
+        // The outward flap lies in the surface (y = 0 plane, normal +y) and
+        // faces +y only: 2 triangles. The in-plane flap stands across the
+        // surface and is drawn both ways: 4 triangles.
+        assert_eq!(m.indices.len(), 6 + 6 + 12);
+        for t in m.indices[6..12].chunks_exact(3) {
+            let [p, q, r] = [0, 1, 2].map(|k| m.positions[t[k] as usize]);
+            let (u, w) = (sub(q, p), sub(r, p));
+            assert!(u[2] * w[0] - u[0] * w[2] > 0.0, "faces +y, like the mesh");
+        }
         assert!(m.positions[4..].iter().all(|p| p[0] == -2.0 || p[0] == 0.0));
         assert!(m.positions[4..].iter().any(|p| p[0] == -2.0 && p[1] == 0.0));
         assert!(
@@ -420,6 +494,26 @@ mod tests {
                 .iter()
                 .any(|p| p[0] == 0.0 && p[1].abs() == 2.0)
         );
+    }
+
+    /// The mesh's cut edges sit up to a voxel off the face plane (the outermost
+    /// cells' vertices), so an edge up to 1.5 voxels away gets flaps and one
+    /// 2 voxels away does not (a mutant narrowing this to 0.5 voxels leaves the
+    /// cells just inside a mixed face uncovered).
+    #[test]
+    fn flaps_reach_edges_up_to_one_and_a_half_voxels_from_the_face() {
+        let strip = |x: f32| MeshData {
+            positions: vec![[x, 0.0, 0.0], [x, 0.0, 1.0], [x + 4.0, 0.0, 0.0]],
+            normals: vec![[0.0, 1.0, 0.0]; 3],
+            materials: vec![1; 3],
+            indices: vec![0, 2, 1],
+        };
+        let depth = [[8.0, 0.0, 0.0], [0.0; 3]];
+        for (x, flaps) in [(0.0, true), (1.0, true), (1.4, true), (2.0, false)] {
+            let mut m = strip(x);
+            add_skirts(&mut m, 32.0, 1.0, depth, &|p, _, _| Some(p));
+            assert_eq!(m.indices.len() > 3, flaps, "edge at {x} voxels");
+        }
     }
 
     /// A pit rim: a boundary edge on the low y face with the triangle to one side
@@ -433,7 +527,13 @@ mod tests {
             indices: vec![0, 1, 2],
         };
         // Face y = 0, depth 8: the edge 0-1 lies in it; the triangle is toward +z.
-        add_skirts(&mut m, 32.0, 1.0, [[0.0, 8.0, 0.0], [0.0; 3]]);
+        add_skirts(
+            &mut m,
+            32.0,
+            1.0,
+            [[0.0, 8.0, 0.0], [0.0; 3]],
+            &|p, _, _| Some(p),
+        );
         let reach = m.positions[3..]
             .iter()
             .map(|p| p[2])

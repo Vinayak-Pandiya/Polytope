@@ -2,7 +2,7 @@
 //! ray casting through real worldgen terrain meshed at mixed LODs.
 
 use super::*;
-use polytope_mesh::{LodRegion, SectionBox, add_skirts, select_regions, skirt_depths};
+use polytope_mesh::{LodRegion, SectionBox, select_regions, skirt_depths};
 use polytope_voxel::Voxel;
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -986,7 +986,15 @@ impl RegionMeshes {
         let key = (r.level, corner, [d[0], d[1]].concat().try_into().unwrap());
         let m = self.skirted.entry(key).or_insert_with(|| {
             let mut m = base.clone();
-            add_skirts(&mut m, r.extent(), r.voxel_size(), depth);
+            add_region_skirts(
+                &mut m,
+                &LodRegion {
+                    level: r.level,
+                    min: corner,
+                },
+                depth,
+                |p| w.section(p),
+            );
             m
         });
         (m, n)
