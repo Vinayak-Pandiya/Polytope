@@ -152,8 +152,10 @@ fn cold_start_to_walkable() {
     assert_eq!(bridge.health(), Ok(()));
 }
 
-/// F2 finding F-1: streaming the surface band at the client's 48 sections per
-/// tick must not make the sim fall behind (generation is off the sim thread).
+/// F2 finding F-1: streaming the surface band must not make the sim fall
+/// behind (generation is off the sim thread). The client asks for 48 sections
+/// per tick period (33 ms); this asks for 48 per loop iteration (about 3 ms),
+/// roughly ten times the client's rate, so it is a harder case than the client.
 #[test]
 #[cfg_attr(debug_assertions, ignore)]
 fn streaming_does_not_slow_the_sim() {
