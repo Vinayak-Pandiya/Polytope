@@ -1,7 +1,14 @@
-//! PLAN.md E5 / SPEC.md 15: `mesh_section_with_borders` on worldgen surface
-//! sections against the 1 ms budget. Reported, not asserted tightly; release
-//! only. It lives here because the bridge's presentation subtree may not read
-//! a clock (determinism lint).
+//! PLAN.md E5 / SPEC.md 15: the meshing budget on worldgen surface sections, as
+//! a regression tripwire; release only. Single-threaded. It lives here because
+//! the bridge's presentation subtree may not read a clock (determinism lint).
+//!
+//! The budget (SPEC 15) is "mesh one section, LOD 0 < 1 ms", asserted on the
+//! median; the p90 limits are loose (several times what was measured) so that a
+//! loaded machine does not fail the build. "Edit -> visible on the first presented frame" is checked as the
+//! cost of the worst single-voxel edit, a section corner, which dirties the 8
+//! sections whose bordered fields read that voxel.
+//!
+//! `cargo test -p polytope-benches --release --test mesh_timing -- --nocapture`
 
 use polytope_bridge::present::mesh_section_with_borders;
 use polytope_voxel::{Representation, Section, SectionIndex};
@@ -10,9 +17,23 @@ use polytope_worldgen::{ChunkDescriptor, ChunkId, Generator, ReferenceParams};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+/// Median and p90 of `t`, printed with the max under `what`.
+fn quantiles(what: &str, mut t: Vec<Duration>) -> (Duration, Duration) {
+    t.sort();
+    let q = |p: usize| t[(t.len() - 1) * p / 100];
+    println!(
+        "{what}: n {}, median {:?}, p90 {:?}, max {:?}",
+        t.len(),
+        q(50),
+        q(90),
+        q(100)
+    );
+    (q(50), q(90))
+}
+
 #[test]
 #[cfg_attr(debug_assertions, ignore = "timing is meaningful in release only")]
-fn bordered_section_meshing_time() {
+fn meshing_stays_within_budget() {
     let d = ChunkDescriptor::new(
         ChunkId(1),
         [0, -512, 0],
@@ -41,12 +62,13 @@ fn bordered_section_meshing_time() {
         }
     }
     picks.truncate(200);
+    // Each pick, the 7 sections past it, and all of their neighbours.
     for &[x, y, z] in &picks {
-        for k in 0..27i64 {
+        for k in 0..64i64 {
             ensure(
                 &mut cache,
                 &g,
-                [x + k % 3 - 1, y + k / 9 - 1, z + k / 3 % 3 - 1],
+                [x + k % 4 - 1, y + k / 16 - 1, z + k / 4 % 4 - 1],
             );
         }
     }
@@ -57,24 +79,35 @@ fn bordered_section_meshing_time() {
                 .bits()]
         })
     };
-    let mut t: Vec<Duration> = picks
-        .iter()
-        .map(|&c| {
-            let start = Instant::now();
-            std::hint::black_box(mesh_section_with_borders(get(c).unwrap(), |d| {
+    let mesh = |c: [i64; 3]| {
+        if let Some(s) = get(c) {
+            std::hint::black_box(mesh_section_with_borders(s, |d| {
                 get([0, 1, 2].map(|a| c[a] + i64::from(d[a])))
             }));
-            start.elapsed()
+        }
+    };
+    let time = |f: &dyn Fn()| {
+        let start = Instant::now();
+        f();
+        start.elapsed()
+    };
+
+    let one = picks.iter().map(|&c| time(&|| mesh(c))).collect();
+    let (median, p90) = quantiles("mesh one section, LOD 0", one);
+    let edit = picks
+        .iter()
+        .map(|&c| {
+            time(&|| {
+                for k in 0..8i64 {
+                    mesh([c[0] + (k & 1), c[1] + (k >> 1 & 1), c[2] + (k >> 2)]);
+                }
+            })
         })
         .collect();
-    t.sort();
-    let q = |p: usize| t[(t.len() - 1) * p / 100];
-    println!(
-        "mesh_section_with_borders: n {}, median {:?}, p90 {:?}, max {:?}",
-        t.len(),
-        q(50),
-        q(90),
-        q(100)
-    );
-    assert!(q(90) < Duration::from_millis(5), "p90 {:?}", q(90));
+    let (edit_median, edit_p90) = quantiles("remesh after a corner edit (8 sections)", edit);
+
+    assert!(median < Duration::from_millis(1), "median {median:?}");
+    assert!(p90 < Duration::from_millis(4), "p90 {p90:?}");
+    assert!(edit_median < Duration::from_millis(8), "{edit_median:?}");
+    assert!(edit_p90 < Duration::from_millis(40), "{edit_p90:?}");
 }
