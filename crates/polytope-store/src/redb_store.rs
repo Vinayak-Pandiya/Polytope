@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use redb::{Database, ReadableDatabase, ReadableTable, TableDefinition};
+use redb::{
+    Builder, Database, DatabaseError, ReadOnlyDatabase, ReadableDatabase, ReadableTable,
+    TableDefinition, TableError, TableHandle,
+};
 
 use crate::store::{
     ChunkKey, ChunkStore, LAYOUT_VERSION, Op, SNAPSHOT_SLOTS, StoreError, delta_key, head_key,
@@ -27,9 +30,21 @@ pub struct RedbStore {
 
 impl RedbStore {
     /// Open or create the file. A new file gets the layout version; an
-    /// existing one must match it.
+    /// existing one must match it. An existing file is looked at read-only first,
+    /// so a refused one keeps every byte (opening for writing marks the file).
     pub fn open(path: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let db = Database::create(path).map_err(be)?;
+        // Without the check redb trusts the file, and a damaged one can panic.
+        let mut options = Builder::new();
+        options.set_check_integrity_on_open(true);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 0) {
+            match options.open_read_only(&path) {
+                Ok(db) => check_layout(&db)?,
+                // Killed while open: only opening it for writing repairs it.
+                Err(DatabaseError::RepairAborted) => {}
+                Err(e) => return Err(be(e)),
+            }
+        }
+        let db = options.create(path).map_err(be)?;
         let txn = db.begin_write().map_err(be)?;
         {
             let mut meta = txn.open_table(META).map_err(be)?;
@@ -67,6 +82,30 @@ impl RedbStore {
         let v = heads.get(head_key(chunk).as_slice()).map_err(be)?;
         Ok(v.map(|v| v.value().to_vec()))
     }
+}
+
+/// Refuses a file with another layout version, or with tables but no version (some
+/// other program's). No tables at all is a file whose creation was cut short.
+fn check_layout(db: &ReadOnlyDatabase) -> Result<(), StoreError> {
+    let txn = db.begin_read().map_err(be)?;
+    if txn.list_tables().map_err(be)?.next().is_none() {
+        return Ok(());
+    }
+    let meta = match txn.open_table(META) {
+        Err(TableError::TableDoesNotExist(_)) => return Err(not_a_save()),
+        t => t.map_err(be)?,
+    };
+    match meta.get(LAYOUT_KEY).map_err(be)? {
+        None => Err(not_a_save()),
+        Some(v) => match v.value() {
+            [LAYOUT_VERSION] => Ok(()),
+            v => Err(StoreError::LayoutVersion(v.first().copied().unwrap_or(0))),
+        },
+    }
+}
+
+fn not_a_save() -> StoreError {
+    StoreError::Backend("the file is a database, but not a Polytope save".into())
 }
 
 fn tick_of(k: &[u8]) -> u64 {
