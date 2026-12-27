@@ -45,8 +45,10 @@
 //! snapshot costs one checkpoint interval of replay, not the chunk; the
 //! [`LoadReport`] says so); then the deltas `>=` that snapshot's tick, each
 //! checked against its recorded state root. After the log the world is advanced
-//! through empty ticks to the head's last tick, which the log must not exceed,
-//! and its state root must equal the head's. A head with no snapshot replays
+//! through empty ticks to the head's last tick, which the log must not exceed
+//! (and which can only be past the log if it is the current snapshot's), and its
+//! state root must equal the head's. Ticks on disk are untrusted: a run of empty
+//! ticks longer than [`MAX_EMPTY_GAP`] is [`PersistError::TickGap`], not replayed. A head with no snapshot replays
 //! the whole log from the initial world. No head is "fresh" only if the store is
 //! entirely empty: any snapshot or delta without a head is
 //! [`PersistError::HeadMissing`]. If both slots fail the current slot's error is
@@ -54,15 +56,15 @@
 //! log, so [`load_world`] takes the tick to end at; a [`Persister::checkpoint`]
 //! at shutdown makes the saved tick explicit.
 //!
-//! A checkpoint whose current slot no longer matches its checksum writes into
-//! that slot and keeps the good previous slot as previous, so a corrupt slot is
-//! never kept as the fallback.
+//! A checkpoint whose current slot a load would refuse (the same check, by the
+//! same function) writes into that slot and keeps the good previous slot as
+//! previous, so a bad slot is never kept as the fallback.
 //!
 //! # Class: sim
 //!
 //! As the rest of this crate. The store sees opaque bytes only.
 
-use polytope_sim_core::{Hash, Schedule, TickInput, World, advance_tick};
+use polytope_sim_core::{Hash, Schedule, TICK_HZ, TickInput, World, advance_tick};
 use polytope_store::{
     ChunkKey, ChunkStore, DeltaRecord, Head, LastCommit, SNAPSHOT_SLOTS, SlotRef, Snapshot,
     StoreError,
@@ -73,6 +75,11 @@ use polytope_worldgen::ChunkDescriptor;
 use crate::persist::{
     Component, PersistError, delta_input, delta_record, restore_snapshot, snapshot_world,
 };
+
+/// The longest run of empty ticks a load replays towards a tick read from disk:
+/// 30 days at the sim's tick rate. A save spans less than this between
+/// checkpoints; a damaged tick is almost surely beyond it.
+const MAX_EMPTY_GAP: u64 = 30 * 24 * 60 * 60 * TICK_HZ;
 
 type InitialFn<C> = Box<dyn Fn(&mut World<C>)>;
 
@@ -128,6 +135,24 @@ fn read_head<S: ChunkStore>(store: &S, chunk: ChunkKey) -> Result<Option<Head>, 
         .map_err(store_err)?
         .map(|b| Head::decode(&b).map_err(PersistError::from))
         .transpose()
+}
+
+/// Advances `world` through empty ticks to `to`, a tick read from disk, refusing
+/// a gap no real save has (see [`MAX_EMPTY_GAP`]).
+fn advance_empty<C: Component + 'static>(
+    world: &mut World<C>,
+    schedule: Schedule<C>,
+    to: u64,
+) -> Result<(), PersistError> {
+    let at = world.tick();
+    if to.saturating_sub(at) > MAX_EMPTY_GAP {
+        return Err(PersistError::TickGap { at, to });
+    }
+    let empty = TickInput::empty();
+    while world.tick() < to {
+        advance_tick(world, schedule, &empty);
+    }
+    Ok(())
 }
 
 /// What a load had to do.
@@ -211,7 +236,6 @@ pub fn load_world_report<S: ChunkStore, C: Component + 'static>(
             }
         }
     };
-    let empty = TickInput::empty();
     for (key, bytes) in store.deltas_from(chunk, world.tick()).map_err(store_err)? {
         let record = DeltaRecord::decode(&bytes)?;
         if record.tick != key || record.tick < world.tick() {
@@ -220,9 +244,7 @@ pub fn load_world_report<S: ChunkStore, C: Component + 'static>(
                 tick: record.tick,
             });
         }
-        while world.tick() < record.tick {
-            advance_tick(&mut world, setup.schedule, &empty);
-        }
+        advance_empty(&mut world, setup.schedule, record.tick)?;
         advance_tick(&mut world, setup.schedule, &delta_input(&record));
         if world.state_root() != record.root {
             return Err(PersistError::DeltaRoot { tick: record.tick });
@@ -236,9 +258,13 @@ pub fn load_world_report<S: ChunkStore, C: Component + 'static>(
                 at: world.tick(),
             });
         }
-        while world.tick() < last.tick {
-            advance_tick(&mut world, setup.schedule, &empty);
+        // Every flush leaves `last` right after the last record and every
+        // promotion at the snapshot's tick, so past the log only the latter is
+        // possible; anything else is a missing record or a damaged head.
+        if world.tick() < last.tick && head.current.is_none_or(|c| c.tick != last.tick) {
+            return Err(PersistError::HeadRoot { tick: last.tick });
         }
+        advance_empty(&mut world, setup.schedule, last.tick)?;
         if world.state_root() != last.root {
             return Err(PersistError::HeadRoot { tick: last.tick });
         }
@@ -250,6 +276,7 @@ pub fn load_world_report<S: ChunkStore, C: Component + 'static>(
                 at: world.tick(),
             });
         }
+        let empty = TickInput::empty();
         while world.tick() < end {
             advance_tick(&mut world, setup.schedule, &empty);
         }
@@ -377,14 +404,22 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
         Ok(())
     }
 
-    /// Whether `slot`'s stored bytes still match what the head recorded.
-    fn slot_intact(&self, slot: u8, want: &SlotRef) -> bool {
-        matches!(self.store.get_snapshot(self.chunk, slot),
-            Ok(Some(b)) if checksum(&b) == want.checksum)
+    /// Whether a load would accept `slot`: the same check, not a cheaper one,
+    /// so a checkpoint never keeps a slot as the fallback that a load refuses.
+    fn slot_loads(&self, slot: u8, want: &SlotRef) -> bool {
+        load_slot(
+            &self.store,
+            self.chunk,
+            slot,
+            want,
+            &self.descriptor,
+            &self.setup,
+        )
+        .is_ok()
     }
 
     /// Snapshot into the spare slot, verify, promote, then compact (see the
-    /// module docs). If the current slot no longer matches its checksum, the
+    /// module docs). If a load would refuse the current slot, the
     /// snapshot replaces it and the good previous slot stays previous.
     pub fn checkpoint(&mut self, world: &World<C>) -> Result<(), PersistError> {
         self.flush()?;
@@ -392,7 +427,7 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
         let tick = world.tick();
         let (chunk_root, state_root) = (world.chunk_root(), world.state_root());
         let (slot, keep) = match &old.current {
-            Some(cur) if !self.slot_intact(old.slot(), cur) => (old.slot(), old.previous),
+            Some(cur) if !self.slot_loads(old.slot(), cur) => (old.slot(), old.previous),
             cur => (old.spare_slot(), *cur),
         };
         let written = snapshot_world(world, &self.descriptor)?.encode();

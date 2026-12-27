@@ -222,3 +222,99 @@ fn a_checkpoint_after_a_fallback_does_not_keep_the_bad_slot() {
     assert_eq!(roots(&w), roots(&live));
     let _ = &mut live;
 }
+
+/// Ticks read from disk never drive an unbounded replay (H-D5-HANG): each of
+/// these used to spin through up to `u64::MAX` empty ticks.
+#[test]
+fn a_hostile_tick_on_disk_is_an_error_not_a_hang() {
+    let (p, _) = two_checkpoints(InMemoryStore::new());
+    let good = head_of(p.store()).unwrap();
+    let with_head = |h: &Head, keep_deltas: bool| {
+        let mut s = copy_with(p.store(), false, |_, b| keep_deltas.then_some(b));
+        s.put_head(CHUNK, &h.encode());
+        s.commit().unwrap();
+        s
+    };
+
+    // The head's last tick alone, with and without a log to contradict it.
+    let mut h = good.clone();
+    h.last.tick = u64::MAX;
+    for keep in [true, false] {
+        assert_eq!(
+            reload(&p, with_head(&h, keep)),
+            Err(PersistError::HeadRoot { tick: u64::MAX })
+        );
+    }
+
+    // The current slot's tick agreeing with it: that slot is refused, and the
+    // fallback must not replay towards it either.
+    h.current.as_mut().unwrap().tick = u64::MAX;
+    assert!(matches!(
+        reload(&p, with_head(&h, true)),
+        Err(PersistError::TickGap { to: u64::MAX, .. })
+    ));
+
+    // A log record far in the future.
+    let mut s = copy_with(p.store(), true, |_, b| Some(b));
+    let last = s.deltas_from(CHUNK, 0).unwrap().pop().unwrap().1;
+    let mut far = DeltaRecord::decode(&last).unwrap();
+    far.tick = u64::MAX;
+    s.append_delta(CHUNK, u64::MAX, &far.encode());
+    s.commit().unwrap();
+    assert!(matches!(
+        reload(&p, s),
+        Err(PersistError::TickGap { to: u64::MAX, .. })
+    ));
+}
+
+/// Empty ticks up to a checkpoint are in no record, only in the head and the
+/// snapshot. The bound must still let the fallback replay through them.
+#[test]
+fn a_fallback_replays_the_empty_ticks_before_the_checkpoint() {
+    let (mut p, mut live) = two_checkpoints(InMemoryStore::new());
+    run(&mut p, &mut live, &vec![TickInput::empty(); 50]);
+    p.checkpoint(&live).unwrap();
+    let h = head_of(p.store()).unwrap();
+    overwrite(&mut p, h.slot(), b"x");
+    let (w, report) = p.load_report(None).unwrap();
+    assert!(report.fell_back);
+    assert_eq!(w.tick(), live.tick());
+    assert_eq!(roots(&w), roots(&live));
+}
+
+/// A current slot whose bytes match the head's checksum but which a load still
+/// refuses (wrong tick, or a chunk root its content does not have): load and
+/// checkpoint must agree it is bad. Were it "intact" to the checkpoint, the new
+/// snapshot would overwrite the good previous slot and keep the bad one.
+#[test]
+fn load_and_checkpoint_agree_on_a_bad_slot_with_a_good_checksum() {
+    for wrong_root in [false, true] {
+        let (mut p, live) = two_checkpoints(InMemoryStore::new());
+        let mut h = head_of(p.store()).unwrap();
+        let good_previous = p.store().get_snapshot(CHUNK, h.previous_slot()).unwrap();
+        let bytes = p.store().get_snapshot(CHUNK, h.slot()).unwrap().unwrap();
+        let mut snap = Snapshot::decode(&bytes).unwrap();
+        if wrong_root {
+            snap.chunk_root[0] ^= 1;
+        } else {
+            snap.tick -= 1;
+        }
+        let bad = snap.encode();
+        h.current.as_mut().unwrap().checksum = checksum(&bad);
+        p.store.put_head(CHUNK, &h.encode());
+        overwrite(&mut p, h.slot(), &bad);
+
+        let (w, report) = p.load_report(None).unwrap();
+        assert!(report.fell_back, "wrong_root {wrong_root}");
+        assert_eq!(roots(&w), roots(&live));
+
+        p.checkpoint(&live).unwrap();
+        let after = head_of(p.store()).unwrap();
+        assert_eq!(after.slot(), h.slot(), "the bad slot is the one rewritten");
+        assert_eq!(after.previous, h.previous, "the good slot stays previous");
+        assert_eq!(
+            p.store().get_snapshot(CHUNK, h.previous_slot()).unwrap(),
+            good_previous
+        );
+    }
+}
