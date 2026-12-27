@@ -116,7 +116,20 @@ jobs:
         run: cargo build --locked --workspace ${{ matrix.profile == 'release' && '--release' || '' }}
 
       - name: Test
-        run: cargo test --locked --workspace ${{ matrix.profile == 'release' && '--release' || '' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --no-fail-fast ${{ matrix.profile == 'release' && '--release' || '' }} 2>&1 | tee test.log
+
+      # Which test failed, and its assertion, on the run's summary page: the log
+      # of a leg is tens of thousands of lines and needs a login to open.
+      - name: Name the failed tests
+        if: failure() && hashFiles('test.log') != ''
+        run: |
+          {
+            grep -E '^test .* FAILED$' test.log || true
+            grep -E -A4 "^thread '.*panicked at" test.log || true
+          } | head -c 3000 | tr -d '\r' | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }' > failed.txt
+          echo "::error title=${{ matrix.triple }} ${{ matrix.profile }}::$(cat failed.txt)"
 
       - name: Environment fingerprint
         run: |
