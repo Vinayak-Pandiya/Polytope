@@ -1,0 +1,64 @@
+# PLAN.md H1 -- the SPEC.md section 15 budgets on the three CI platforms.
+#
+# A report, not a gate: a missed budget is shown and never fails the job. Hosted
+# runners are shared and have no GPU, so these are not reference-machine numbers.
+# BENCHMARKS.md, "M1 budgets", says what they do and do not cover.
+name: Budgets
+
+on:
+  push:
+    branches: [feat/h1-budgets]
+  workflow_dispatch:
+
+concurrency:
+  group: budgets-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  budgets:
+    name: budgets / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025, macos-15]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+
+      # The numbers are only comparable with the pinned target-cpu.
+      - name: Preflight
+        run: cargo run --locked --release --quiet --package xtask -- preflight
+
+      - name: Build
+        run: cargo build --locked --release -p polytope-benches --bin budgets
+
+      - name: Measure
+        run: |
+          set -euo pipefail
+          cargo run --locked --release --quiet -p polytope-benches --bin budgets | tee budgets.md
+
+      # The summary page needs a login to open; an annotation can be read through
+      # the public API. One annotation, up to the "Not measured here" list, which
+      # is the same on every platform.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          cat budgets.md >> "$GITHUB_STEP_SUMMARY"
+          table=$(sed '/^### /,$d' budgets.md | tr -d '\r' | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
+          echo "::notice title=Budgets ${{ matrix.os }}::$table"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: budgets-${{ matrix.os }}
+          path: budgets.md
+          if-no-files-found: error

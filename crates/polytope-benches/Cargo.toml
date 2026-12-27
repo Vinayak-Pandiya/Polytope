@@ -26,6 +26,8 @@ polytope-worldgen.workspace = true
 polytope-voxel.workspace = true
 # PLAN.md E2/E5: bordered section meshing time.
 polytope-bridge.workspace = true
+# PLAN.md H1: the client holds these meshes (src/bin/budgets.rs).
+polytope-mesh.workspace = true
 
 [dev-dependencies]
 criterion.workspace = true
