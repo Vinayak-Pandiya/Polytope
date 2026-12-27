@@ -1,5 +1,5 @@
 //! The widget layer -- `SPEC.md` section 13, `PLAN.md` phase G. So far: theming
-//! (G6), which every widget reads.
+//! (G6), which every widget reads, and the scroll container (G1).
 //!
 //! # Class: presentation
 //!
@@ -7,4 +7,5 @@
 //! holds sim state and never knows sim rules: if a widget needs to know
 //! something about the world, the bridge hands it the answer.
 
+pub mod scroll;
 pub mod theme;
