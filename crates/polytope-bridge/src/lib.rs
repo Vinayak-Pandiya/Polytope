@@ -26,6 +26,8 @@ pub use polytope_sim_core::{
     Rejection, SOLID_DENSITY, TICK_HZ, VoxelCoord, Y_MIN, tick_to_nanos,
 };
 pub use polytope_voxel::SectionIndex;
+// `--record`: the log is written by the crate that reads it (PLAN.md F6).
+pub use polytope_worldtool::replay::{Header, Recorder};
 pub use source::SourceFactory;
 pub use view::VoxelView;
 pub use world::worldgen_source;

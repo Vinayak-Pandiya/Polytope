@@ -164,8 +164,16 @@ pub fn pump_bridge(
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut hud: ResMut<Hud>,
     time: Res<Time>,
+    mut recording: Option<ResMut<crate::Recording>>,
 ) {
     for out in sim.bridge.drain_outputs() {
+        if let Some(log) = recording.as_deref_mut()
+            && let Err(e) = log
+                .0
+                .record(out.tick - out.coalesced, out.tick, &out.inputs)
+        {
+            error!("{e}");
+        }
         st.status.tick = out.tick;
         st.status.root = out.world_root;
         st.status.rejected += out.rejections.len() as u64 + out.rejections_dropped;

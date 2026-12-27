@@ -1,5 +1,4 @@
-//! `gen` / `gate` / `verify` / `sections` -- the world's command-line tooling.
-//! `replay` arrives with PLAN.md F6.
+//! `gen` / `gate` / `verify` / `replay` / `sections` -- the world's command-line tooling.
 //!
 //! ```text
 //! worldtool gen    --seed N --chunk K --out FILE     one chunk's gate file
@@ -7,6 +6,8 @@
 //! worldtool verify --dir DIR [--expect-platforms N] [--golden]
 //! worldtool save-gate   --out-dir DIR [--golden-out FILE]   the D5 session: report + export
 //! worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
+//! worldtool replay --log FILE [--out FILE] [--golden-out FILE] [--verify]
+//! worldtool replay --verify --dir DIR [--expect-platforms N] [--golden]   (PLAN.md F6)
 //! worldtool sections --save FILE.ptsave --chunk K [--dump]  what a save holds
 //! worldtool fuzz --from SEED --count N [--ticks T]          edits against a model (PLAN.md H3)
 //! ```
@@ -33,7 +34,7 @@ use std::process::ExitCode;
 
 use polytope_store::InMemoryStore;
 use polytope_worldtool::gate::{GATE_SEED, GATE_SET, GOLDEN, GateFile, golden_line, verify};
-use polytope_worldtool::{fuzz, save_gate, sections};
+use polytope_worldtool::{fuzz, replay, save_gate, sections};
 
 const USAGE: &str = "usage:
   worldtool gen    --seed N --chunk K --out FILE
@@ -41,6 +42,8 @@ const USAGE: &str = "usage:
   worldtool verify --dir DIR [--expect-platforms N] [--golden]
   worldtool save-gate   --out-dir DIR [--golden-out FILE]
   worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
+  worldtool replay --log FILE [--out FILE] [--golden-out FILE] [--verify]
+  worldtool replay --verify --dir DIR [--expect-platforms N] [--golden]
   worldtool sections --save FILE.ptsave --chunk K [--dump]
   worldtool fuzz --from SEED --count N [--ticks T]";
 
@@ -145,6 +148,54 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "{}",
                 save_gate::verify(Path::new(need(&f, "--dir")?), n, golden, &work)?
+            );
+        }
+        "replay" => {
+            let f = flags(
+                rest,
+                &[
+                    "--log",
+                    "--out",
+                    "--golden-out",
+                    "--dir",
+                    "--expect-platforms",
+                ],
+                &["--verify", "--golden"],
+            )?;
+            let verify = get(&f, "--verify").is_some();
+            if let Some(dir) = get(&f, "--dir") {
+                if !verify || get(&f, "--log").is_some() {
+                    return Err("--dir goes with --verify, and not with --log".into());
+                }
+                let n = get(&f, "--expect-platforms")
+                    .map(|s| num(s, "platform count"))
+                    .transpose()?;
+                let golden = get(&f, "--golden").map(|_| replay::EDIT_REPLAY_GOLDEN);
+                println!("{}", replay::verify(Path::new(dir), n, golden)?);
+                return Ok(());
+            }
+            if get(&f, "--golden")
+                .or(get(&f, "--expect-platforms"))
+                .is_some()
+            {
+                return Err("--golden and --expect-platforms go with --dir".into());
+            }
+            let log = replay::Log::read(Path::new(need(&f, "--log")?))?;
+            let trace = replay::Trace::replay(&log, log.world()?)?;
+            // On one machine, `--verify` means: a second replay is the same.
+            if verify && replay::Trace::replay(&log, log.world()?)? != trace {
+                return Err("two replays of this log differ".into());
+            }
+            if let Some(out) = get(&f, "--out") {
+                write(Path::new(out), trace.encode().as_bytes())?;
+            }
+            if let Some(out) = get(&f, "--golden-out") {
+                write(Path::new(out), trace.golden().as_bytes())?;
+            }
+            println!(
+                "replayed {} ticks, last world root {}",
+                log.ticks,
+                trace.roots().last().unwrap_or_default()
             );
         }
         "sections" => {
