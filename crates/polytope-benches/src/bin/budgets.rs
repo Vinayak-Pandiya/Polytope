@@ -208,7 +208,8 @@ impl Headless {
         let mut last = self.next_output();
         loop {
             for (i, bytes) in &last.dirty_sections {
-                self.copies.insert(*i, RenderSection::decode(bytes).unwrap());
+                self.copies
+                    .insert(*i, RenderSection::decode(bytes).unwrap());
             }
             if want.iter().all(|&i| self.copies.contains(i)) {
                 break;
@@ -276,7 +277,8 @@ fn edits(h: &mut Headless, mut last: TickOutput) -> (Vec<f64>, Vec<f64>) {
         arrive.push(ms(start.elapsed()));
         let start = Instant::now();
         for (index, bytes) in &last.dirty_sections {
-            h.copies.insert(*index, RenderSection::decode(bytes).unwrap());
+            h.copies
+                .insert(*index, RenderSection::decode(bytes).unwrap());
         }
         for &index in &last.remesh {
             if h.copies.contains(index) {
