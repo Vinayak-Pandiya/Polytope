@@ -11,7 +11,6 @@
 
 use polytope_bridge::present::RenderWorld;
 use polytope_bridge::{Bridge, BridgeConfig, Clock, TickOutput, worldgen_source};
-use polytope_mesh::MeshData;
 use polytope_sim_core::{
     Actor, EntityId, InputCommand, MaterialId, Player, Schedule, System, VoxelCoord, World,
     advance_tick, apply_edits, encode_commands, step_players,
@@ -134,13 +133,17 @@ impl Clock for RealClock {
     }
 }
 
+/// A mesh as the bridge returns it: positions, normals, materials, indices. Spelled
+/// out because the lint declares no edge from here to `polytope-mesh`.
+type HeldMesh = (Vec<[f32; 3]>, Vec<[f32; 3]>, Vec<u16>, Vec<u32>);
+
 /// The client without its window: the bridge, and the decoded and meshed copies
 /// the client would hold.
 struct Headless {
     bridge: Bridge,
     player: EntityId,
     copies: RenderWorld,
-    meshes: BTreeMap<SectionIndex, MeshData>,
+    meshes: BTreeMap<SectionIndex, HeldMesh>,
 }
 
 impl Headless {
@@ -158,6 +161,13 @@ impl Headless {
             copies: RenderWorld::default(),
             meshes: BTreeMap::new(),
         }
+    }
+
+    /// Rebuilds and holds the mesh of a loaded section.
+    fn mesh(&mut self, i: SectionIndex) {
+        let m = self.copies.mesh(i).unwrap();
+        self.meshes
+            .insert(i, (m.positions, m.normals, m.materials, m.indices));
     }
 
     /// The next tick's output. Panics if the sim died or stalled.
@@ -203,7 +213,7 @@ impl Headless {
             last = self.next_output();
         }
         for &i in &want {
-            self.meshes.insert(i, self.copies.mesh(i).unwrap());
+            self.mesh(i);
         }
         last
     }
@@ -267,7 +277,7 @@ fn edits(h: &mut Headless, mut last: TickOutput) -> (Vec<f64>, Vec<f64>) {
         }
         for &index in &last.remesh {
             if h.copies.contains(index) {
-                h.meshes.insert(index, h.copies.mesh(index).unwrap());
+                h.mesh(index);
             }
         }
         remesh.push(ms(start.elapsed()));
@@ -397,13 +407,13 @@ fn main() {
         h.copies.len(),
         h.meshes
             .values()
-            .map(|m| m.indices.len() / 3)
+            .map(|m| m.3.len() / 3)
             .sum::<usize>(),
     );
     let mesh = h
         .meshes
         .iter()
-        .filter(|(_, m)| !m.indices.is_empty())
+        .filter(|(_, m)| !m.3.is_empty())
         .map(|(&i, _)| {
             let start = Instant::now();
             black_box(h.copies.mesh(i));
