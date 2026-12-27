@@ -658,7 +658,6 @@ fn region_field_equals_the_independent_mean_field() {
                 density: &want_d,
                 material: &want_m,
                 iso: 128.0,
-                hard: f32::INFINITY,
                 voxel_size: vs,
                 origin: [-vs + (vs - 1.0) / 2.0; 3],
             },
@@ -1259,37 +1258,4 @@ fn lod_camera_sweep() {
         total += holes.len();
     }
     println!("{total} holes");
-}
-
-/// Hard faces are for edits: generated terrain has no step that steep across
-/// its surface, so its meshes stay smooth.
-#[test]
-#[cfg_attr(debug_assertions, ignore = "slow in debug; run with --release")]
-fn generated_terrain_has_no_hard_faces() {
-    let (mut crossings, mut steepest) = (0u64, 0.0f32);
-    for y in 8..24 {
-        for z in 0..16 {
-            for x in 0..16 {
-                let s = terrain_section([x, y, z]).unwrap();
-                if s.representation() == polytope_voxel::Representation::Uniform {
-                    continue;
-                }
-                let at = |p: [u8; 3]| {
-                    let p = LocalPos::new(p[0], p[1], p[2]).unwrap();
-                    f32::from(s.get(p).density())
-                };
-                s.for_each_in_box([0; 3], [30; 3], |x, y, z, v| {
-                    let d = f32::from(v.density());
-                    for n in [[x + 1, y, z], [x, y + 1, z], [x, y, z + 1]].map(at) {
-                        if (d >= 128.0) != (n >= 128.0) {
-                            crossings += 1;
-                            steepest = steepest.max((d - n).abs());
-                        }
-                    }
-                });
-            }
-        }
-    }
-    println!("{crossings} crossings, steepest step {steepest}");
-    assert!(crossings > 100_000 && steepest < HARD);
 }

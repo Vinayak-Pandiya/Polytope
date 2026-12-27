@@ -30,7 +30,6 @@ fn mesh(
         density: &density,
         material: &material,
         iso: 128.0,
-        hard: f32::INFINITY,
         voxel_size,
         origin,
     })
@@ -236,7 +235,6 @@ fn material_tie_goes_to_lowest_id() {
             density: &d,
             material: &m,
             iso: 128.0,
-            hard: f32::INFINITY,
             voxel_size: 1.0,
             origin: [0.0; 3],
         })
@@ -265,7 +263,6 @@ fn section_timing() {
         density: &d,
         material: &m,
         iso: 128.0,
-        hard: f32::INFINITY,
         voxel_size: 1.0,
         origin: [0.0; 3],
     };
@@ -350,79 +347,18 @@ fn non_finite_samples_are_outside() {
     );
 }
 
-/// 7^3 samples meshed with hard faces from a step of 128 up.
-fn edited(f: impl FnMut(usize, usize, usize) -> (f32, u16)) -> MeshData {
-    let (density, material) = sample([7; 3], f);
-    surface_nets(&Field {
-        dims: [7; 3],
-        density: &density,
-        material: &material,
-        iso: 128.0,
-        hard: 128.0,
-        voxel_size: 1.0,
-        origin: [0.0; 3],
-    })
-}
-
-/// Ground of material 1 with its surface at y = 2.3, as soft as generated
-/// terrain (32 a metre).
-fn soft_ground(y: usize) -> (f32, u16) {
-    let d = 128.0 + (2.3 - y as f32) * 32.0;
-    (d, u16::from(d >= 128.0))
-}
-
-/// A lone voxel is a cube of its own size, not the third of it that averaging
-/// the crossings gives (H-F4-VIS).
+/// Every face of a block placed on the ground has the block's material, also at
+/// its foot, where the cells are mostly ground (H-F4-VIS).
 #[test]
-fn a_lone_hard_voxel_is_a_unit_cube() {
-    let lone = |x, y, z| ([0.0, 255.0][usize::from([x, y, z] == [3; 3])], 5);
-    let m = edited(lone);
-    assert_eq!((m.positions.len(), m.indices.len() / 3), (8, 12));
-    assert!(m.positions.iter().flatten().all(|&c| c == 2.5 || c == 3.5));
-    let soft = mesh([7; 3], 1.0, [0.0; 3], lone);
-    let far = |c: &f32| (c - 3.0).abs();
-    assert!(soft.positions.iter().flatten().map(far).all(|d| d < 0.2));
-}
-
-/// On soft ground a placed block stands a full metre wide and all its faces are
-/// its own material; a mined voxel leaves a pit as wide with a flat floor.
-#[test]
-fn placed_blocks_and_pits_have_their_full_size() {
-    let block = edited(|x, y, z| match [x, y, z] {
+fn a_placed_blocks_faces_are_its_own_material() {
+    let m = mesh([7; 3], 1.0, [0.0; 3], |x, y, z| match [x, y, z] {
         [3, 3, 3] => (255.0, 5),
-        _ => soft_ground(y),
+        _ if y < 3 => (140.0, 1),
+        _ => (0.0, 0),
     });
-    assert_eq!(block.face_materials.len(), block.indices.len() / 3);
-    let mine = (0..block.face_materials.len()).filter(|&t| block.face_materials[t] == 5);
-    let corners: Vec<[f32; 3]> = mine
-        .flat_map(|t| &block.indices[3 * t..3 * t + 3])
-        .map(|&i| block.positions[i as usize])
-        .collect();
-    assert_eq!(corners.len(), 3 * 10, "four sides and a top");
-    for [x, y, z] in corners {
-        assert!([2.5, 3.5].contains(&x) && [2.5, 3.5].contains(&z));
-        assert!(y == 3.5 || (y - 2.3).abs() < 0.01, "top or foot: {y}");
-    }
-
-    let pit = edited(|x, y, z| match [x, y, z] {
-        [3, 2, 3] => (0.0, 0),
-        _ => soft_ground(y),
-    });
-    assert!(pit.face_materials.iter().all(|&m| m == 1));
-    let mut floor: Vec<[f32; 3]> = pit.positions.clone();
-    floor.retain(|p| p[1] == 1.5);
-    let want = [
-        [2.5, 1.5, 2.5],
-        [2.5, 1.5, 3.5],
-        [3.5, 1.5, 2.5],
-        [3.5, 1.5, 3.5],
-    ];
-    floor.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    assert_eq!(floor, want);
-    for x in [2.5, 3.5] {
-        for z in [2.5, 3.5] {
-            let rim = |p: &&[f32; 3]| p[0] == x && p[2] == z && (p[1] - 2.3).abs() < 0.01;
-            assert_eq!(pit.positions.iter().filter(rim).count(), 1);
-        }
-    }
+    assert_eq!(m.face_materials.len(), m.indices.len() / 3);
+    let own = m.face_materials.iter().filter(|&&f| f == 5).count();
+    assert_eq!(own, 2 * 5, "four sides and a top");
+    let first_vertex = m.indices.chunks_exact(3).map(|t| m.materials[t[0] as usize]);
+    assert!(first_vertex.filter(|&f| f == 5).count() < own);
 }

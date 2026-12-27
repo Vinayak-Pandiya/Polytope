@@ -8,11 +8,6 @@ pub use render_world::{RenderSection, RenderWorld};
 use polytope_mesh::{Field, MeshData, surface_nets, surface_nets_owned};
 use polytope_voxel::{LocalPos, SECTION_EDGE, SECTION_VOLUME, Section};
 
-/// The density step that makes a hard face ([`Field::hard`]). Generated terrain
-/// has none this steep next to its surface (tested), so only edits do: a placed
-/// voxel is 255 beside air, a mined one 0 beside rock.
-pub(crate) const HARD: f32 = 128.0;
-
 /// Meshes one section's 32^3 samples at 1 m, surface at density 128. No
 /// neighbour border yet (E2), so the outer faces are open. The result is a
 /// render copy: collision never derives from it (`SPEC.md` section 9.1).
@@ -30,7 +25,6 @@ pub fn mesh_section(section: &Section) -> MeshData {
         density: &density,
         material: &material,
         iso: 128.0,
-        hard: HARD,
         voxel_size: 1.0,
         origin: [0.0; 3],
     })
@@ -103,7 +97,6 @@ pub fn mesh_section_with_borders<'a>(
             density: &density,
             material: &material,
             iso: 128.0,
-            hard: HARD,
             voxel_size: 1.0,
             origin: [-1.0; 3],
         },
@@ -158,7 +151,6 @@ mod tests {
             density: &d,
             material: &m,
             iso: 128.0,
-            hard: HARD,
             voxel_size: 1.0,
             origin: [0.0; 3],
         })

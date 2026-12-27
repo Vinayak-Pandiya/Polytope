@@ -13,11 +13,6 @@ pub struct Field<'a> {
     pub iso: f32,
     pub voxel_size: f32,
     pub origin: [f32; 3],
-    /// The density step between neighbouring samples from which the surface
-    /// between them is a hard face (a placed or mined voxel) instead of a slope.
-    /// A cell with such a step puts its vertex where the faces meet, so a lone
-    /// voxel is a cube and not a bump a third its size. Infinite: never.
-    pub hard: f32,
 }
 
 /// Render geometry. Counter-clockwise triangles face outward (towards lower
@@ -113,9 +108,6 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                 // Mean of the edge crossings, relative to the cell's corner 0
                 // (so it does not depend on where the cell sits in the field).
                 let (mut sum, mut cnt) = ([0.0f32; 3], 0.0f32);
-                // The same mean over the crossings along each axis alone, and
-                // which axes have a hard step.
-                let (mut own_sum, mut own_cnt, mut hard) = ([0.0f32; 3], [0.0f32; 3], [false; 3]);
                 for k in 0..8usize {
                     for bit in [1usize, 2, 4] {
                         if k & bit != 0 || ((mask >> k) ^ (mask >> (k | bit))) & 1 == 0 {
@@ -128,10 +120,6 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                             *si += lo + t * ((k | bit) >> i & 1) as f32 - t * lo;
                         }
                         cnt += 1.0;
-                        let axis = bit.trailing_zeros() as usize;
-                        own_sum[axis] += t;
-                        own_cnt[axis] += 1.0;
-                        hard[axis] |= (d1 - d0).abs() >= f.hard;
                     }
                 }
                 // Normal: central differences of the cell's corners (the field
@@ -167,16 +155,7 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                     [0.0, 1.0, 0.0]
                 };
                 vert[cell(x, y, z)] = out.positions.len() as u32;
-                let r = [0, 1, 2].map(|i| {
-                    if hard[i] {
-                        // The face between two voxels.
-                        0.5
-                    } else if hard.contains(&true) && own_cnt[i] > 0.0 {
-                        own_sum[i] / own_cnt[i]
-                    } else {
-                        sum[i] / cnt
-                    }
-                });
+                let r = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
                 rel.push(r);
                 out.positions.push([
                     f.origin[0] + (x as f32 + r[0]) * f.voxel_size,
