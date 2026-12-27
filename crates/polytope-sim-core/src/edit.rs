@@ -601,6 +601,10 @@ pub fn apply_command<C: Actor>(
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
                     for x in lo.x..=hi.x {
+                        // BROKEN ON PURPOSE, on one platform (throwaway branch).
+                        if cfg!(windows) && x == hi.x {
+                            continue;
+                        }
                         if let Some((section, local)) = VoxelCoord::new(x, y, z).locate() {
                             terrain.section_mut(section).set(local, voxel);
                         }
