@@ -4655,6 +4655,9 @@ dependencies = [
 [[package]]
 name = "polytope-ui"
 version = "0.0.0"
+dependencies = [
+ "bevy",
+]
 
 [[package]]
 name = "polytope-voxel"

@@ -58,6 +58,7 @@ cargo xtask preflight                       # verify this machine's build enviro
 cargo xtask fingerprint                     # emit that environment as JSON
 cargo xtask lint-determinism                # source rules, layering, dependency audit
 cargo xtask lint-vocabulary                 # no "chunk" identifiers in mesh/voxel (say "section")
+cargo xtask lint-ui-colours                 # no colour values in polytope-ui (use Theme tokens)
 cargo xtask crossplat-verify                # not implemented yet -- PLAN.md F2
 
 cargo run -p polytope-testsim -- record --seed 42 --ticks 10000 --out run.log
