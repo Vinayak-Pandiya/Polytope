@@ -88,6 +88,14 @@ the first divergent section `(x, y, z)` and the platforms on each side. The rele
 `golden_session_matches` replays it too, and `scripted_session_is_the_committed_log_...`
 checks that this build's bridge still produces the committed log and the replay's roots.
 
+What it caught when the sim was broken on purpose (2026-12-28): a `FillBox` that misses
+one plane, on Windows only, in CI
+([run 52178088770](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52178088770):
+tick 573, section (16, 15, 18)), and gravity one ulp off (tick 0, the player; no section
+differs). What passed, because it changes no state in this session: `FillBox` writing its
+box in another order (one value everywhere, and the hash is of the canonical form), and
+the step height one ulp off either way (feet land on whole voxels).
+
 A session of your own: run the client with `--record FILE.log` (a new world, not a loaded
 save; the file must not exist), play, quit, then `replay --log FILE.log --verify`, which
 replays it twice. A log is refused if the client was killed before it could end it.

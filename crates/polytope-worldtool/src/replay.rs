@@ -545,12 +545,14 @@ fn divergence(a: &[String], b: &[String], names: &[&str]) -> Option<String> {
     match section(x, y) {
         Some(s) => out += &format!(" first divergent section {s}"),
         None => {
-            out += " no edited section differs on this tick";
             let later =
                 (tick..a.len().min(b.len())).find_map(|i| Some((i, section(&a[i], &b[i])?)));
-            if let Some((i, s)) = later {
-                out += &format!("; first divergent section, on tick {i}, {s}");
-            }
+            out += &match later {
+                Some((i, s)) => {
+                    format!(" no edited section; first divergent section, on tick {i}, {s}")
+                }
+                None => " no edited section, on this tick or later".to_owned(),
+            };
         }
     }
     for ((name, p), q) in names.iter().zip(x.split(' ')).zip(y.split(' ')) {

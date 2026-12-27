@@ -227,6 +227,10 @@ fn a_different_rejection_alone_is_a_divergence() {
     put(&d, "b", &bad.encode());
     let e = verify(&d, None, None).unwrap_err();
     assert!(e.contains("rejected: 1:6 vs 1:8"), "{e}");
+    assert!(
+        e.contains("no edited section, on this tick or later"),
+        "{e}"
+    );
     let _ = fs::remove_dir_all(&d);
 }
 
