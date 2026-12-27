@@ -142,3 +142,156 @@ regression over 20% failing the build. That is **not implemented** — it needs
 committed baselines and a nightly job, and a threshold on a machine whose clock
 speed varies is worse than nothing if it flakes. Tracked as deferral D2 in
 `VERIFICATION.md` §2.1.
+
+---
+
+# M1 budgets
+
+`SPEC.md` §15 lists eight. One command measures every part that needs no GPU:
+
+```bash
+cargo run --locked --release -p polytope-benches --bin budgets
+```
+
+It prints a table and never fails on a miss. `.github/workflows/budgets.yml` runs it on
+the three CI platforms; the table is in each job's summary, in its annotation, and in the
+`budgets-<os>` artifact. "Met" is judged on the median and says so when the p90 is over.
+"Part only" means the number is a lower bound: over the limit it is a miss, under it it
+proves nothing.
+
+The timing asserts in `crates/polytope-benches/tests` are regression tripwires, not this
+table.
+
+## Machines
+
+Numbers below are from GitHub's hosted runners: shared, virtual, and without a GPU. They
+are neither the reference machine nor the medium tier. Commit `e236056`, Budgets run
+52183265694, one run per platform, release profile.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Runner | `ubuntu-24.04` | `windows-2025` | `macos-15` |
+| CPU | AMD EPYC 7763, 4 threads | AMD EPYC 7763, 4 threads | _from CI_ |
+| RAM | 16 GB | 16 GB | _from CI_ |
+
+## Results
+
+Median / p90. **_from CI_ means the macOS job had not been given a machine when this was
+written, not that it passed.**
+
+| Budget | Limit | Linux | Windows | macOS | Verdict (Linux, Windows) |
+|---|---|---|---|---|---|
+| Generate one surface section, cold column | < 2 ms | 0.832 / 1.053 ms | 0.890 / 1.117 ms | _from CI_ | met |
+| Mesh one section, LOD 0 | < 1 ms | 0.285 / 0.453 ms | 0.361 / 0.577 ms | _from CI_ | met |
+| Edit to visible: decode and remesh, CPU part | one frame, 16.7 ms | 0.556 / 0.651 ms | 0.699 / 0.863 ms | _from CI_ | part only |
+| Sim tick, walking + 1 edit | < 5 ms | 0.017 / 0.018 ms | 0.018 / 0.019 ms | _from CI_ | met |
+| Rehash after a one-voxel edit, generated section | < 0.2 ms | 0.016 / 0.092 ms | 0.017 / 0.095 ms | _from CI_ | met |
+| Rehash after a one-voxel edit, dense section | < 0.2 ms | 0.517 / 0.538 ms | 0.498 / 0.529 ms | _from CI_ | **not met** |
+| Memory, default view (radius 8), no renderer | < 1.5 GB | 205 MiB | 202 MiB | _from CI_ | part only |
+| Memory, whole chunk at LOD 0, no renderer | < 1.5 GB | 682 MiB | 689 MiB | _from CI_ | part only |
+| Cold start to terrain meshed, no window | < 10 s | 2.56 / 2.56 s | 2.76 / 2.76 s | _from CI_ | part only |
+| Cold start to walkable, no window | < 10 s | 3.93 / 3.93 s | 3.94 / 3.94 s | _from CI_ | part only |
+
+## Analysis
+
+**Rehash, dense section: missed, at about 2.5 times the limit.** A section is dense when it holds
+more than 4,096 distinct (material, density) pairs. A smaller section patches its
+canonical bytes in place after an edit; a dense one is re-encoded in full. That encoding
+is the cost: 0.46 ms on Linux and 0.44 ms on Windows, against 0.03 ms to hash the
+98,306 bytes. None of the 398 non-uniform sections in the sample is dense, and the miss
+is a tenth of the 5 ms tick, so this is a worst case to know about, not something to fix
+for M1. The fix, if a real world produces dense sections, is to patch the three bytes of
+the changed voxel and keep a count per distinct value, so that the encoder still notices
+when the section fits a palette again.
+
+**Memory: not missed, but the CPU rows understate the client.** The report holds indexed
+meshes. The client splits each mesh by material without sharing vertices
+(`split_by_material`) and keeps its copy after upload (`RenderAssetUsages::default()`).
+By arithmetic, not measurement: the whole chunk is 9,506,168 triangles, times 3 vertices,
+times 28 bytes (position, normal, index), which is 762 MiB in RAM and the same again on
+the GPU. Measure this one first on a real machine at `--radius 32`.
+
+**Cold start: walkable time is the fall, not the load.** The player drops 150 m from the
+default spawn and lands on a fixed tick, so both platforms give 3.93 s. Terrain is meshed
+before that. A slower machine shows up in the "terrain meshed" row first.
+
+**Sim tick: the tail is generation.** The slowest ticks, about 1.1 ms, are consistent
+with the first edit in a section having to generate it.
+
+**LOD regions: no §15 row, but the cost blocks the 1 km view (H-LOD).** From E5's tester,
+in Docker on a developer PC with other builds running, two runs of `lod_timing`:
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Mesh one level 3 region, median | 159 ms | 204 ms |
+| Level 4 | 546 ms | 758 ms |
+| Level 5 | 2,726 ms | 2,078 ms |
+
+Meshing a full 1 km view takes 16 to 23 s on one thread. E5 recovered only 10–25% of the
+LOD build cost. A frame at 60 fps is 16.7 ms, so regions have to be built off the frame
+and reused; the options are in H-LOD, `docs/roadmap/m1-remaining.md`.
+
+## What each row covers
+
+- **Generate**: every non-uniform section of a 64-column sample, each from a new
+  generator, so the section pays for its column's heightfield. With a warm column it is
+  cheaper.
+- **Mesh**: `RenderWorld::mesh`, the call the client makes, on every loaded section that
+  has a surface, neighbours included.
+- **Edit to visible, CPU part**: 150 single-voxel edits sent through the bridge; the time
+  to decode the changed section and rebuild every mesh the tick names. §15 gives no
+  milliseconds, so the limit shown is one 60 fps frame.
+- **Sim tick**: 600 ticks of the bridge's schedule on the real world. The player walks
+  and jumps, and every tick applies one edit near them. An edit that is the first in its
+  section also generates that section, which is the slow tail.
+- **Rehash**: one voxel write, canonical encoding, leaf hash and path to the branch root,
+  on a generated section and on a synthetic one with 5,000 distinct voxels.
+- **Memory**: resident memory of a process holding the sim, the decoded copies and the
+  LOD 0 meshes. No Bevy, no GPU buffers, no LOD regions.
+- **Cold start**: from `Bridge::start` to the 3 × 3 columns around the spawn decoded and
+  meshed, and to the player standing there after the drop from the default spawn. It
+  has no window, renderer or shader compilation, and the runs share one process, so only
+  the first can meet a cold disk cache.
+
+## Not measured, and how to measure it
+
+These need a person at a real machine. Hosted runners have no GPU, and nothing here is
+estimated from the rows above. No medium-tier machine has been named yet: record its
+CPU, GPU, RAM and disk with the numbers.
+
+| Budget | What blocks it |
+|---|---|
+| Edit to visible remesh, first frame after the tick | **Not landed yet: E4.** |
+| Cold start from a save | **Not landed yet: F5.** |
+| Memory with the LOD view | The client does not draw LOD regions (H-LOD) |
+| 60 fps at 1 km view distance | GPU; and one chunk is 1,024 m, so a 1 km view exists only from its edge, at LOD 0 |
+| Cold start with a window | GPU |
+
+**Frame rate.** Start at the chunk's edge, looking across it:
+
+```bash
+cargo run --locked --release -p polytope-client -- --radius 32 --spawn 512,150,1000 --cam 512,140,1000,0,-10
+```
+
+Wait until the section count in the overlay (F3) stops rising, then read its fps.
+The client presents with vsync, so the reading cannot pass the display's refresh rate:
+60 on a 60 Hz display means "at least 60".
+
+**Memory.** With that client loaded, in PowerShell:
+
+```powershell
+(Get-Process polytope-client).PeakWorkingSet64 / 1GB
+nvidia-smi --query-compute-apps=name,used_memory --format=csv
+```
+
+On Linux, `grep VmHWM /proc/$(pidof polytope-client)/status`.
+
+**Cold start.** After a reboot, with the client already built:
+
+```powershell
+Measure-Command { .\target\release\polytope-client.exe --screenshot cold.png }
+```
+
+It exits about 60 frames after everything in view is loaded, so the time is an upper
+bound on walkable. A pass under 10 s is a pass; over it, time by hand until the player
+can move.

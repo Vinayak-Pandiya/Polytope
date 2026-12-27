@@ -200,10 +200,18 @@ pub fn pump_bridge(
     mut hud: ResMut<Hud>,
     mut light: ResMut<Relight>,
     time: Res<Time>,
+    mut recording: Option<ResMut<crate::Recording>>,
 ) {
     let st = &mut *st;
     st.frame += 1;
     for out in sim.bridge.drain_outputs() {
+        if let Some(log) = recording.as_deref_mut()
+            && let Err(e) = log
+                .0
+                .record(out.tick - out.coalesced, out.tick, &out.inputs)
+        {
+            error!("{e}");
+        }
         st.status.tick = out.tick;
         st.status.root = out.world_root;
         st.status.rejected += out.rejections.len() as u64 + out.rejections_dropped;

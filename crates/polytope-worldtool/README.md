@@ -6,8 +6,11 @@ World tooling CLI (classed sim: full determinism lint, no external dependencies)
 worldtool gen    --seed 42 --chunk 0 --out chunk0.root   # one chunk: root + all 32,768 leaves
 worldtool gate   --out-dir DIR [--golden-out FILE]       # the fixed gate set (seed 42, chunks 0, 3, 5)
 worldtool verify --dir DIR --expect-platforms 3 --golden # compare platforms and the golden roots
+worldtool replay --log FILE [--out FILE] [--verify]      # replay a session's input log headless
+worldtool replay --verify --dir DIR --expect-platforms 3 --golden # compare platforms' replays and the golden
 worldtool sections --save save.ptsave --chunk 0 --dump   # canonical form of every stored section
 worldtool fuzz --from 0 --count 64                      # edits and canonical form against a model (src/fuzz.rs)
+worldtool soak --seed 42 --out-dir DIR                  # 25 chunks, 100,000 edits, save, load, replay (src/soak.rs)
 ```
 
 Chunk `k` of the initial world is `polytope_worldgen::layout::initial_chunk(seed, k)`
@@ -68,3 +71,39 @@ version bump, session edited). Never to turn a red gate green.
 1. On the reference platform, from a clean tree: `cargo run --release --locked -p polytope-worldtool -- save-gate --out-dir <tmp> --golden-out crates/polytope-worldtool/golden/save.txt`
 2. Run it again into another directory; `save-verify --dir <parent> --expect-platforms 2` must pass (it compares both runs).
 3. Commit `golden/save.txt` with the causing change and say why. Rebuild first: the golden is compiled in.
+
+## The edit-replay gate (PLAN.md F6)
+
+`golden/edit_replay.log` is the reference session: the inputs the sim applied on each
+tick, and the seed, chunk, descriptor and spawn they apply to. It is **scripted, not
+recorded from play**: `crates/polytope-bridge/tests/scripted_session.rs` drives the real
+bridge with an injected clock through walking, flying, jumping, mining (a deposit
+included), placing, `FillBox` and every rejection a client can cause, out-of-reach edits
+sent straight to the bridge among them. The format is in `src/replay.rs`.
+
+Each CI platform's release leg replays the log and uploads `edit-replay-<triple>`; the
+`edit-replay-gate` job requires every tick's world root and rejections to be the same on
+all three and equal to `golden/edit_replay.txt`. A failure names the first divergent tick,
+the first divergent section `(x, y, z)` and the platforms on each side. The release test
+`golden_session_matches` replays it too, and `scripted_session_is_the_committed_log_...`
+checks that this build's bridge still produces the committed log and the replay's roots.
+
+A session of your own: run the client with `--record FILE.log` (a new world, not a loaded
+save; the file must not exist), play, quit, then `replay --log FILE.log --verify`, which
+replays it twice. A log is refused if the client was killed before it could end it.
+
+### Regenerating the edit-replay golden
+
+Only when the session's roots are *meant* to change (worldgen, sim or input format change,
+script edited). Never to turn a red gate green.
+
+1. From a clean tree: `cargo test --release --locked -p polytope-bridge --test scripted_session`.
+   If the log changed, the test fails and names the new one: copy it to `golden/edit_replay.log`.
+2. `cargo run --release --locked -p polytope-worldtool -- replay --log crates/polytope-worldtool/golden/edit_replay.log --out <tmp>/a/edit-replay.trace --golden-out crates/polytope-worldtool/golden/edit_replay.txt`
+3. Again with `--out <tmp>/b/edit-replay.trace` and no `--golden-out`; then
+   `replay --verify --dir <tmp> --expect-platforms 2 --golden` must pass.
+4. Commit both with the causing change and say why.
+
+The reference platform is x86_64 Windows, as for the other goldens. The first edit-replay
+golden (2026-12-28) was generated on x86_64 Linux instead, because the machine it was made
+on cannot build for Windows; the gate compares Windows and macOS with it on every push.
