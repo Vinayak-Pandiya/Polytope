@@ -1,6 +1,7 @@
 //! The menus, driven through `App::update()` with the messages winit would send, next
 //! to the game's own input systems. `PLAN.md` G5 and G7, `VERIFICATION.md` 1.9.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::input::ButtonState::{Pressed, Released};
@@ -13,12 +14,13 @@ use polytope_bridge::{Bridge, BridgeConfig, EntityId};
 use polytope_ui::theme::{Style, Theme};
 use polytope_ui::virtual_grid::ItemIndex;
 
-use super::saves::{Answer, Field, SaveCommand, SaveName, Saves};
+use super::saves::{Answer, Field, Saves};
 use super::{Menu, ScreensPlugin};
 use crate::camera::{self, CameraMode, FlyCamera};
 use crate::clock::InstantClock;
 use crate::edit::{self, Held};
 use crate::input::{self, SentIntent};
+use crate::save::{SaveCommand, SaveState};
 use crate::world::{Sim, Streaming};
 
 #[allow(dead_code)] // The widget tests use all of it, these a part.
@@ -59,6 +61,8 @@ fn game() -> Ui {
         .init_resource::<edit::Target>()
         .init_resource::<Held>()
         .init_resource::<Presses>()
+        .init_resource::<SaveState>()
+        .add_message::<SaveCommand>()
         .add_systems(
             Update,
             (
@@ -119,10 +123,6 @@ fn field(ui: &mut Ui, wanted: Field) -> String {
     text.value().to_string()
 }
 
-fn name(s: &str) -> SaveName {
-    SaveName::parse(s).unwrap()
-}
-
 /// The commands written since the last call, or none.
 fn asked(ui: &mut Ui) -> Vec<SaveCommand> {
     let mut log = ui.app.world_mut().resource_mut::<Asked>();
@@ -132,8 +132,24 @@ fn asked(ui: &mut Ui) -> Vec<SaveCommand> {
 #[derive(Resource, Default)]
 struct Asked(Vec<SaveCommand>);
 
-/// [`game`] with these saves, recording the commands.
-fn game_with(saves: &[&str]) -> Ui {
+/// The directory of saves of one test, removed at its end.
+struct Root(PathBuf);
+
+impl Drop for Root {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// [`game`] with these worlds in a directory of its own, recording the commands.
+/// Nothing carries them out: that is `save.rs`, which has its own test.
+fn game_with(test: &str, worlds: &[&str]) -> (Ui, Root) {
+    let id = std::process::id();
+    let root = Root(std::env::temp_dir().join(format!("pt-g7-{test}-{id}")));
+    let _ = std::fs::remove_dir_all(&root.0);
+    for world in worlds {
+        std::fs::create_dir_all(root.0.join(world)).unwrap();
+    }
     let mut ui = game();
     ui.app.init_resource::<Asked>().add_systems(
         Last,
@@ -141,9 +157,14 @@ fn game_with(saves: &[&str]) -> Ui {
             log.0.extend(asked.read().cloned());
         },
     );
-    ui.app.world_mut().resource_mut::<Saves>().names = saves.iter().map(|s| name(s)).collect();
+    ui.app.world_mut().resource_mut::<Saves>().root = root.0.clone();
+    (ui, root)
+}
+
+fn outcome(ui: &mut Ui, last: Result<&str, &str>) {
+    let mut state = ui.app.world_mut().resource_mut::<SaveState>();
+    state.last = Some(last.map(Into::into).map_err(Into::into));
     ui.settle();
-    ui
 }
 
 #[test]
@@ -192,7 +213,7 @@ fn the_material_picker_works_by_gamepad_alone() {
 
 #[test]
 fn the_save_menu_works_by_keyboard_alone() {
-    let mut ui = game_with(&["home", "world-1"]);
+    let (mut ui, root) = game_with("keyboard", &["home", "world-1", "not.ours"]);
     let before = focus(&ui);
     let tab = |ui: &mut Ui, n: usize| (0..n).for_each(|_| ui.key(&[], Key::Tab));
     ui.key(&[], Key::F2);
@@ -207,7 +228,7 @@ fn the_save_menu_works_by_keyboard_alone() {
     tab(&mut ui, 4);
     ui.key(&[], Key::Enter);
     let new = SaveCommand::New {
-        name: name("world-2w"),
+        dir: root.0.join("world-2w"),
         seed: 77,
     };
     assert_eq!(asked(&mut ui), [new]);
@@ -215,7 +236,7 @@ fn the_save_menu_works_by_keyboard_alone() {
     ui.key(&[Key::Shift], Key::Tab);
     ui.key(&[Key::Shift], Key::Tab);
     ui.key(&[], Key::Space);
-    assert_eq!(asked(&mut ui), [SaveCommand::Save(name("world-2w"))]);
+    assert_eq!(asked(&mut ui), [SaveCommand::SaveNow]);
 
     // A save from the list, then Load.
     ui.key(&[Key::Shift], Key::Tab);
@@ -225,7 +246,10 @@ fn the_save_menu_works_by_keyboard_alone() {
     assert_eq!(asked(&mut ui), [], "choosing one does not load it yet");
     tab(&mut ui, 2);
     ui.key(&[], Key::Enter);
-    assert_eq!(asked(&mut ui), [SaveCommand::Load(name("home"))]);
+    let load = SaveCommand::Load {
+        dir: root.0.join("home"),
+    };
+    assert_eq!(asked(&mut ui), [load]);
 
     ui.key(&[], Key::Escape);
     assert!(!is_open(&mut ui));
@@ -234,7 +258,7 @@ fn the_save_menu_works_by_keyboard_alone() {
 
 #[test]
 fn the_save_menu_works_by_gamepad_alone() {
-    let mut ui = game_with(&["home"]);
+    let (mut ui, root) = game_with("gamepad", &["home"]);
     let before = focus(&ui);
     ui.pad(GamepadButton::Start);
     // Name to seed to the list, and choose.
@@ -250,8 +274,10 @@ fn the_save_menu_works_by_gamepad_alone() {
     assert_eq!(
         asked(&mut ui),
         [
-            SaveCommand::Save(name("home")),
-            SaveCommand::Load(name("home"))
+            SaveCommand::SaveNow,
+            SaveCommand::Load {
+                dir: root.0.join("home")
+            }
         ]
     );
     ui.pad(EAST);
@@ -265,7 +291,7 @@ fn the_save_menu_works_by_gamepad_alone() {
     }
     ui.pad(SOUTH);
     let new = SaveCommand::New {
-        name: name("world-1"),
+        dir: root.0.join("world-1"),
         seed: 1,
     };
     assert_eq!(asked(&mut ui), [new]);
@@ -273,13 +299,13 @@ fn the_save_menu_works_by_gamepad_alone() {
 
 #[test]
 fn a_bad_save_name_is_refused_where_it_can_be_seen() {
-    let mut ui = game_with(&[]);
+    let (mut ui, root) = game_with("refused", &[]);
     ui.key(&[], Key::F2);
     for _ in 0.."world-1".len() {
         ui.key(&[], Key::Backspace);
     }
     ui.type_text("../x");
-    for _ in 0..3 {
+    for _ in 0..5 {
         ui.key(&[], Key::Tab);
     }
     ui.key(&[], Key::Enter);
@@ -292,24 +318,49 @@ fn a_bad_save_name_is_refused_where_it_can_be_seen() {
     let (colour, node, visible) = shown.single(w).unwrap();
     assert!(colour.0 == danger && visible.get() && !node.is_empty());
 
-    // What the handler answers replaces it, and new saves appear in the list.
-    let mut saves = ui.app.world_mut().resource_mut::<Saves>();
-    saves.notice = "Saved.".into();
-    saves.names.push(name("fresh"));
-    ui.settle();
-    assert_eq!(answer(&mut ui), "Saved.");
+    // An automatic save meanwhile does not take it away.
+    outcome(&mut ui, Ok("Saved."));
+    assert!(answer(&mut ui).contains("cannot contain"));
+
+    // After a command that does go out, its outcome is shown, good or bad, and the
+    // list is up to date.
+    std::fs::create_dir_all(root.0.join("fresh")).unwrap();
+    ui.key(&[Key::Shift], Key::Tab);
+    ui.key(&[Key::Shift], Key::Tab);
+    ui.key(&[], Key::Enter);
+    assert_eq!(asked(&mut ui), [SaveCommand::SaveNow]);
+    assert_eq!(answer(&mut ui), "");
+    outcome(&mut ui, Err("Not saved: disk full"));
+    assert_eq!(answer(&mut ui), "Not saved: disk full");
     let w = ui.app.world_mut();
     let texts: Vec<_> = w.query::<&Text>().iter(w).map(|t| t.0.clone()).collect();
     assert!(texts.contains(&"fresh".to_string()));
+
+    // Another world is running: the menu makes way for it.
+    ui.app.world_mut().resource_mut::<SaveState>().dir = Some(root.0.join("fresh"));
+    ui.settle();
+    assert!(!is_open(&mut ui));
 }
 
 #[test]
 fn a_theme_swap_restyles_the_open_menus() {
     for key in [letter("m"), Key::F2] {
-        let mut ui = game_with(&["home"]);
+        let (mut ui, _root) = game_with("theme", &["home"]);
         ui.key(&[], key);
         assert!(is_open(&mut ui));
-        let theme = common::theme(7);
+        // Its font sizes are in the hundreds, too large for a glyph atlas.
+        let mut theme = common::theme(7);
+        for (i, font) in [
+            &mut theme.typography.body,
+            &mut theme.typography.small,
+            &mut theme.typography.heading,
+            &mut theme.typography.mono,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            font.font_size = (30.0 + i as f32).into();
+        }
         ui.app.insert_resource(theme.clone());
         ui.settle();
         let w = ui.app.world_mut();

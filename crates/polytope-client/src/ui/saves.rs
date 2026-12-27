@@ -1,19 +1,22 @@
 //! The save menu: F2, or the gamepad's start button.
 //!
-//! One name field and three commands on it. Choosing a save from the list writes
-//! its name into the field, and both fields start filled in, so a gamepad reaches
-//! every command without typing.
+//! One name field, and Load and New world for it; Save is about the running world.
+//! Choosing a world from the list writes its name into the field, and both fields
+//! start filled in, so a gamepad reaches every command without typing.
 //!
-//! The menu knows nothing of stores. It reads [`Saves`] and writes [`SaveCommand`];
-//! whoever carries a command out answers in [`Saves::notice`]. The menu stays open
-//! meanwhile, because only they know whether it worked.
+//! The menu opens no save. It lists the directories in [`Saves::root`], writes
+//! [`SaveCommand`]s and shows what [`SaveState`] says came of them (`save.rs`).
+
+use std::path::PathBuf;
 
 use bevy::prelude::*;
-use bevy::text::{EditableText, TextEdit};
-use polytope_ui::focus::Activate;
+use bevy::text::{EditableText, LineBreak, TextEdit};
+use polytope_ui::focus::{Activate, Dismiss};
 use polytope_ui::text_input::text_input;
 use polytope_ui::theme::{Paint, Space, Style};
 use polytope_ui::virtual_grid::{Bind, VirtualGrid};
+
+use crate::save::{SaveCommand, SaveState};
 
 /// A save's name, safe to use as a file or directory name on all three platforms.
 /// [`SaveName::parse`] is the only way to get one.
@@ -52,30 +55,44 @@ impl SaveName {
     }
 }
 
-/// What the menu shows. Written by whoever owns the saves.
-#[derive(Resource, Default)]
+/// The worlds there are to choose from.
+#[derive(Resource)]
 pub struct Saves {
-    pub names: Vec<SaveName>,
-    /// What became of the last command.
-    pub notice: String,
+    /// Holds one directory per world, as in `--save saves/dev`.
+    pub root: PathBuf,
+    names: Vec<SaveName>,
+}
+
+impl Default for Saves {
+    fn default() -> Self {
+        Saves {
+            root: "saves".into(),
+            names: Vec::new(),
+        }
+    }
 }
 
 impl Saves {
-    /// The existing save of that name; Windows and macOS ignore case.
+    /// Looks again. A directory this menu could not have made is left out.
+    fn scan(&mut self) {
+        // Nothing there yet, before the first save, is an empty list.
+        let entries = std::fs::read_dir(&self.root).into_iter().flatten();
+        self.names = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                SaveName::parse(&name).ok().filter(|n| n.0 == name)
+            })
+            .collect();
+        self.names.sort_by(|a, b| a.0.cmp(&b.0));
+    }
+
+    /// The existing world of that name; Windows and macOS ignore case.
     fn find(&self, name: &SaveName) -> Option<&SaveName> {
         let wanted = name.0.to_lowercase();
         self.names.iter().find(|n| n.0.to_lowercase() == wanted)
     }
-}
-
-/// What the player asked for. `Load` names a save in [`Saves`] and `New` one that is
-/// not there; `Save` may name either, and refusing to overwrite another world is the
-/// receiver's job, since only it knows which world is whose.
-#[derive(Message, Clone, PartialEq, Eq, Debug)]
-pub enum SaveCommand {
-    Save(SaveName),
-    Load(SaveName),
-    New { name: SaveName, seed: u64 },
 }
 
 #[derive(Component, Clone, Copy)]
@@ -99,40 +116,26 @@ struct Entry(SaveName);
 #[derive(Component)]
 struct List;
 
-/// The line that says what happened.
-#[derive(Component)]
-pub(super) struct Answer;
+/// The line that says what happened, and whether that is this menu's own refusal.
+#[derive(Component, Default)]
+pub(super) struct Answer {
+    refused: bool,
+}
 
 const ROW: Vec2 = Vec2::new(420.0, 36.0);
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Saves>()
-        .add_message::<SaveCommand>()
         .add_observer(on_activate)
         .add_systems(
             Update,
-            (
-                unconnected,
-                refresh.run_if(resource_exists_and_changed::<Saves>),
-            )
-                .chain(),
+            refresh.run_if(resource_exists_and_changed::<SaveState>),
         );
 }
 
-/// Stands in for F5, which replaces it: nothing carries the commands out yet, and
-/// the menu says so instead of looking broken.
-fn unconnected(mut asked: MessageReader<SaveCommand>, mut saves: ResMut<Saves>) {
-    for command in asked.read() {
-        let what = match command {
-            SaveCommand::Save(name) => format!("save {}", name.as_str()),
-            SaveCommand::Load(name) => format!("load {}", name.as_str()),
-            SaveCommand::New { name, seed } => format!("create {} ({seed})", name.as_str()),
-        };
-        saves.notice = format!("This build cannot {what}: saving is not connected.");
-    }
-}
-
-pub fn spawn(commands: &mut Commands, saves: &Saves) {
+pub fn spawn(commands: &mut Commands, saves: &mut Saves) {
+    saves.scan();
+    let saves = &*saves;
     // The first free name, and a seed that differs with it.
     let taken =
         |n: &u64| SaveName::parse(&format!("world-{n}")).is_ok_and(|s| saves.find(&s).is_some());
@@ -171,21 +174,27 @@ pub fn spawn(commands: &mut Commands, saves: &Saves) {
         ))
         .id();
     for (button, text) in [
-        (Button::Save, "Save"),
+        (Button::Save, "Save this world"),
         (Button::Load, "Load"),
         (Button::New, "New world"),
     ] {
         commands.spawn((button, super::button(text), ChildOf(row)));
     }
     commands.spawn((
-        Answer,
-        super::label(&saves.notice, Paint::Text),
+        Answer::default(),
+        Node {
+            width: px(ROW.x),
+            ..default()
+        },
+        // A path in it can be longer than the line.
+        TextLayout::linebreak(LineBreak::WordOrCharacter),
+        super::label("", Paint::Text),
         ChildOf(panel),
     ));
     super::hint(
         commands,
         panel,
-        "Choosing a save fills in its name. Esc or B closes",
+        "Choosing a world fills in its name. Esc or B closes",
     );
 }
 
@@ -200,18 +209,35 @@ fn bind(bind: On<Bind>, mut commands: Commands, saves: Res<Saves>) {
         .with_child(super::label(name.as_str(), Paint::Text));
 }
 
+/// An outcome: shown, and if it is another world, that is what the player wants to
+/// see now. Also runs for changes that are no outcome (an automatic save), which must
+/// not take a refusal off the screen.
 fn refresh(
-    saves: Res<Saves>,
-    mut lists: Query<&mut VirtualGrid, With<List>>,
-    mut answers: Query<(&mut Text, &mut Style), With<Answer>>,
+    state: Res<SaveState>,
+    mut saves: ResMut<Saves>,
+    mut running: Local<Option<PathBuf>>,
+    mut commands: Commands,
+    mut lists: Query<(Entity, &mut VirtualGrid), With<List>>,
+    mut answers: Query<(&Answer, &mut Text, &mut Style)>,
 ) {
-    for mut list in &mut lists {
+    let moved = state.dir != *running;
+    running.clone_from(&state.dir);
+    for (entity, mut list) in &mut lists {
+        if moved {
+            commands.trigger(Dismiss { entity });
+        }
+        saves.scan();
         // Also when the length is the same: a write binds the rows again.
         list.len = saves.names.len();
     }
-    for (mut text, mut style) in &mut answers {
-        text.0.clone_from(&saves.notice);
-        style.text = Some(Paint::Text);
+    for (_, mut text, mut style) in answers.iter_mut().filter(|(a, ..)| !a.refused) {
+        let (said, paint) = match &state.last {
+            Some(Ok(said)) => (said.as_str(), Paint::Text),
+            Some(Err(why)) => (why.as_str(), Paint::Danger),
+            None => ("", Paint::Text),
+        };
+        text.0 = said.into();
+        style.text = Some(paint);
     }
 }
 
@@ -222,7 +248,7 @@ fn on_activate(
     mut fields: Query<(&Field, &mut EditableText)>,
     saves: Res<Saves>,
     mut asked: MessageWriter<SaveCommand>,
-    mut answers: Query<(&mut Text, &mut Style), With<Answer>>,
+    mut answers: Query<(&mut Answer, &mut Text, &mut Style)>,
 ) {
     if let Ok(Entry(name)) = entries.get(activated.entity) {
         for (field, mut text) in &mut fields {
@@ -239,16 +265,15 @@ fn on_activate(
         let found = fields.iter().find(|(f, _)| **f == wanted);
         found.map_or(String::new(), |(_, t)| t.value().to_string())
     };
-    match command(*button, &read(Field::Name), &read(Field::Seed), &saves) {
-        Ok(command) => {
-            asked.write(command);
-        }
-        Err(why) => {
-            for (mut text, mut style) in &mut answers {
-                text.0 = why.into();
-                style.text = Some(Paint::Danger);
-            }
-        }
+    let result = command(*button, &read(Field::Name), &read(Field::Seed), &saves);
+    for (mut answer, mut text, mut style) in &mut answers {
+        // Empty until the command has an outcome.
+        text.0 = result.as_ref().err().map_or("", |why| why).into();
+        style.text = Some(Paint::Danger);
+        answer.refused = result.is_err();
+    }
+    if let Ok(command) = result {
+        asked.write(command);
     }
 }
 
@@ -258,17 +283,22 @@ fn command(
     seed: &str,
     saves: &Saves,
 ) -> Result<SaveCommand, &'static str> {
+    if let Button::Save = button {
+        return Ok(SaveCommand::SaveNow);
+    }
     let name = SaveName::parse(name)?;
-    let existing = saves.find(&name).cloned();
-    match (button, existing) {
-        (Button::Save, existing) => Ok(SaveCommand::Save(existing.unwrap_or(name))),
-        (Button::Load, Some(name)) => Ok(SaveCommand::Load(name)),
-        (Button::Load, None) => Err("There is no save with that name."),
-        (Button::New, Some(_)) => Err("There is already a save with that name."),
+    let dir = |name: &SaveName| saves.root.join(&name.0);
+    match (button, saves.find(&name)) {
+        (Button::New, Some(_)) => Err("There is already a world with that name."),
         (Button::New, None) => match seed.trim().parse() {
-            Ok(seed) => Ok(SaveCommand::New { name, seed }),
+            Ok(seed) => Ok(SaveCommand::New {
+                dir: dir(&name),
+                seed,
+            }),
             Err(_) => Err("The seed must be a whole number, 0 or more."),
         },
+        (_, Some(name)) => Ok(SaveCommand::Load { dir: dir(name) }),
+        (_, None) => Err("There is no world with that name."),
     }
 }
 
@@ -301,30 +331,26 @@ mod tests {
     }
 
     #[test]
-    fn commands_are_checked_against_the_saves_there_are() {
-        let name = |s: &str| SaveName::parse(s).unwrap();
+    fn commands_are_checked_against_the_worlds_there_are() {
         let saves = Saves {
-            names: vec![name("Home")],
-            ..default()
+            root: "r".into(),
+            names: vec![SaveName("Home".into())],
         };
         let ask = |b, n: &str, s: &str| command(b, n, s, &saves);
-        // The save that is there, whatever the case it was typed in.
-        assert_eq!(
-            ask(Button::Load, "home", ""),
-            Ok(SaveCommand::Load(name("Home")))
-        );
-        assert_eq!(
-            ask(Button::Save, "HOME", ""),
-            Ok(SaveCommand::Save(name("Home")))
-        );
-        assert_eq!(ask(Button::Save, "b", ""), Ok(SaveCommand::Save(name("b"))));
+        let dir = |name: &str| PathBuf::from("r").join(name);
+        assert_eq!(ask(Button::Save, "", ""), Ok(SaveCommand::SaveNow));
+        // The world that is there, whatever the case its name was typed in.
+        let home = SaveCommand::Load { dir: dir("Home") };
+        assert_eq!(ask(Button::Load, "home", ""), Ok(home));
         assert!(ask(Button::Load, "b", "").is_err());
-        assert!(ask(Button::New, "home", "1").is_err(), "would overwrite it");
+        assert!(ask(Button::Load, "..", "").is_err());
+        assert!(ask(Button::New, "home", "1").is_err(), "the same directory");
+        assert!(ask(Button::New, "../b", "1").is_err());
         let seed = u64::MAX;
         assert_eq!(
             ask(Button::New, "b", &format!(" {seed} ")),
             Ok(SaveCommand::New {
-                name: name("b"),
+                dir: dir("b"),
                 seed
             })
         );

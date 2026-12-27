@@ -62,7 +62,7 @@ fn open(
     keys: Res<ButtonInput<KeyCode>>,
     pads: Query<&Gamepad>,
     menus: Query<(), With<Menu>>,
-    saves: Res<saves::Saves>,
+    mut saves: ResMut<saves::Saves>,
     mut visible: ResMut<InputFocusVisible>,
 ) {
     let pressed = |key, button| {
@@ -74,7 +74,7 @@ fn open(
     if pressed(KeyCode::KeyM, GamepadButton::North) {
         materials::spawn(&mut commands);
     } else if pressed(KeyCode::F2, GamepadButton::Start) {
-        saves::spawn(&mut commands, &saves);
+        saves::spawn(&mut commands, &mut saves);
     } else {
         return;
     }
