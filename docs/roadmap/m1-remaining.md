@@ -364,6 +364,7 @@ Each ticket: **ID · severity · where · problem · fix direction · acceptance
 is the verifier's. All are W1 unless marked.
 
 ### H-D5-HANG — Unbounded load on a corrupt head (medium)
+- **State**: in review, `fix/h-d5-hang-bounded-load`.
 - **Where**: `crates/polytope-worldtool/src/persister.rs` `load_world_report`
   (`while world.tick() < last.tick { … }`, ~line 239), head record in
   `crates/polytope-store/src/record.rs` (`Head`, `last_tick`).
@@ -377,6 +378,10 @@ is the verifier's. All are W1 unless marked.
   crash tests still pass.
 
 ### H-D5-UNTESTED — Save-gate checks M5/M6/M11 untested (medium)
+- **State**: in review, `fix/h-d5-untested-gate-checks`. The D5 report with the labels is not in
+  the repo, so every check was covered instead: 17 disabled one at a time, 16 make a test
+  fail. The last is `run_session`'s own load-back check, which `verify` repeats on the
+  export.
 - **Where**: `crates/polytope-worldtool/src/save_gate.rs` and `save_gate/tests.rs`.
 - **Problem**: the D5 verifier found that three of the save gate's checks (labelled
   M5, M6 and M11 in the verifier's report) have no test that makes them fire. Get the
@@ -386,6 +391,8 @@ is the verifier's. All are W1 unless marked.
 - **Accept**: removing any one check makes a test fail (mutation-style).
 
 ### H-D5-THIN — Save session is thin (low)
+- **State**: open. Needs the golden regenerated on the reference platform (Windows).
+  `worldtool sections` confirms it: one stored section, one deposit counter.
 - **Where**: `save_gate.rs` fixture session.
 - **Problem**: the gate session edits about one section per chunk, so it misses
   multi-section snapshots, compaction across several sections and the deposit branch at
@@ -397,6 +404,8 @@ is the verifier's. All are W1 unless marked.
   is green on three platforms.
 
 ### H-D5-SLOT — `slot_intact` vs `load_slot` tick check mismatch (medium)
+- **State**: in review, `fix/h-d5-slot-one-predicate`. It was worse than filed: the mismatch made a
+  checkpoint overwrite the good fallback slot.
 - **Where**: `persister.rs` `slot_intact` (~line 381: checksum only) and `load_slot`
   (~line 101).
 - **Problem**: `checkpoint` decides a slot is good by checksum alone, but loading also
@@ -408,6 +417,7 @@ is the verifier's. All are W1 unless marked.
   the same way by checkpoint and load.
 
 ### H-D5-IMPORT — Import accepts other chunks' data (medium)
+- **State**: in review, `fix/h-d5-import-expected-chunk`.
 - **Where**: `save_gate.rs` `import` (~line 432).
 - **Problem**: the strict importer validates magic, version, order and length, but not
   that every record belongs to the chunk being imported.
@@ -415,6 +425,7 @@ is the verifier's. All are W1 unless marked.
 - **Accept**: a test that splices another chunk's record into an export gets an error.
 
 ### H-SAVEGATE-YAML — Save-gate workflow fragility (low, W7)
+- **State**: in review, `fix/h-savegate-yaml`.
 - **Where**: `.github/workflows/ci.yml` `save-gate` job (~lines 285–335).
 - **Problem**: multi-line `run:` blocks with line breaks that may not survive the shell
   on every runner, and no guard that triples the check (every platform uploaded; every
@@ -426,11 +437,14 @@ is the verifier's. All are W1 unless marked.
   clear message.
 
 ### H-TMP — Temporary `import.redb` left behind (low)
+- **State**: in review, `fix/h-tmp-session-store-guard`.
 - **Where**: `save_gate.rs` `load_export` (~line 523).
 - **Fix**: use a temp dir guard that is removed on drop, including on error.
 - **Accept**: after the gate, `work/` has no `import.redb`.
 
 ### H-D4-HEAD — Head record is a single point of failure (medium)
+- **State**: in review, `fix/h-d4-head-copy`: two copies in one commit, and the load decides between
+  them, so neither a sequence number nor a checksum was needed.
 - **Where**: `polytope-store/src/record.rs` (`Head`), `persister.rs`.
 - **Problem**: the two snapshot slots are redundant, but the head record that points at
   them is not. A torn or corrupt head loses the pointer to both good slots.
@@ -478,6 +492,10 @@ is the verifier's. All are W1 unless marked.
   §1.7 shows no holes.
 
 ### H-C8 — Worldgen gate gaps (medium, W1 + W7)
+- **State**: (2) is covered: `round_half_even_ties_go_to_even` and
+  `quantize_clamps_and_puts_the_surface_on_128` in `density/tests.rs`. (1) the x seam is in
+  the gate set (chunks 0 and 3), the z seam (12↔0) is not and would change the golden. (3)
+  and (4) wait for a green macOS release leg.
 - **Problem**: gaps found when C8 was verified. Check and close each: (1) the gate set
   doesn't include a chunk across the wrap seam (chunks 3↔0, 12↔0 per `layout.rs`);
   (2) no quantization-tie case (VERIFICATION.md §1.3); (3) the deliberate-perturbation
