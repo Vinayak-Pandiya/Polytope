@@ -10,6 +10,7 @@ worldtool replay --log FILE [--out FILE] [--verify]      # replay a session's in
 worldtool replay --verify --dir DIR --expect-platforms 3 --golden # compare platforms' replays and the golden
 worldtool sections --save save.ptsave --chunk 0 --dump   # canonical form of every stored section
 worldtool fuzz --from 0 --count 64                      # edits and canonical form against a model (src/fuzz.rs)
+worldtool soak --seed 42 --out-dir DIR                  # 25 chunks, 100,000 edits, save, load, replay (src/soak.rs)
 ```
 
 Chunk `k` of the initial world is `polytope_worldgen::layout::initial_chunk(seed, k)`

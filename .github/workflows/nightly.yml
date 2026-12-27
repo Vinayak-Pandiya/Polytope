@@ -308,3 +308,98 @@ jobs:
                 body,
               });
             }
+
+  world-soak:
+    name: world soak (25 chunks, 100,000 edits)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # PLAN.md H2, VERIFICATION.md 1.10: a scripted player crosses 25 chunks and
+    # makes 4,000 accepted edits in each; every session is saved, loaded halfway
+    # and at the end, and replayed from its input log, comparing roots. An edit
+    # addresses one chunk (ROADMAP Q8), so the chunks are 25 separate worlds.
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      - name: Preflight
+        run: cargo run --locked --release --quiet --package xtask -- preflight
+
+      # Same rule as the fuzz jobs above: the seed comes from the date and is in
+      # the log. A night uses two seeds, 16 chunks each.
+      - name: Choose tonight's seed
+        id: seed
+        run: |
+          day=$(date -u +%j)
+          year=$(date -u +%Y)
+          seed=$(( (year * 366 + 10#$day) * 2 ))
+          echo "seed=$seed" >> "$GITHUB_OUTPUT"
+          echo "soaking seed $seed"
+
+      - name: Soak
+        run: |
+          set -o pipefail
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            soak --seed ${{ steps.seed.outputs.seed }} --worlds 25 --edits 4000 \
+            --out-dir world-soak 2>&1 | tee world-soak.log
+
+      # The input logs too: `worldtool replay --log` reads them.
+      - name: Upload the soak log and the sessions
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: world-soak-log
+          path: |
+            world-soak.log
+            world-soak/*.log
+          retention-days: 30
+
+      - name: File an issue (PLAN.md H2)
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- polytope-nightly-world-soak -->';
+            let log = '';
+            try { log = fs.readFileSync('world-soak.log', 'utf8'); } catch (e) { log = '(no log captured)'; }
+            const tail = log.split('\n').slice(-60).join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'nightly-fuzz',
+              per_page: 100,
+            });
+            const open = existing.data.find(i => i.body && i.body.includes(marker));
+
+            const body = [
+              marker,
+              `The nightly world soak failed on \`${context.sha.slice(0, 12)}\`, seed ${{ steps.seed.outputs.seed }}.`,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'Each FAILED line names its seed and chunk and the command that reproduces it.',
+              '',
+              '```',
+              tail,
+              '```',
+            ].join('\n');
+
+            if (open) {
+              // One issue per outage, as above.
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: open.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: 'Nightly world soak found a difference',
+                labels: ['nightly-fuzz'],
+                body,
+              });
+            }

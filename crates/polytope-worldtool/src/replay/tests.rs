@@ -145,6 +145,14 @@ fn a_recorder_refuses_a_loaded_world_a_gap_and_an_endless_session() {
     drop(r);
     assert!(Log::decode(&out).is_err(), "nothing was recorded");
 
+    // Another world loaded during a recording: what came before is kept.
+    let mut out = Vec::new();
+    let mut r = Recorder::new(&mut out, &header()).unwrap();
+    r.record(0, 9, &inputs()).unwrap();
+    assert!(r.record(700, 700, &[]).is_err());
+    drop(r);
+    assert_eq!(Log::decode(&out).unwrap().ticks, 10);
+
     let mut out = Vec::new();
     let mut r = Recorder::new(&mut out, &header()).unwrap();
     r.record(0, MAX_TICKS - 1, &inputs()).unwrap();

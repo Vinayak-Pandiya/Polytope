@@ -519,17 +519,17 @@ pub fn import<S: ChunkStore>(
 /// A scratch directory under `work`, removed on drop, so an error leaves nothing
 /// behind either. Bind it before the store in it: Windows cannot remove an open
 /// file, and locals drop in reverse order.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(work: &Path, name: &str) -> Result<Self, String> {
+    pub(crate) fn new(work: &Path, name: &str) -> Result<Self, String> {
         let dir = work.join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self(dir))
     }
 
-    fn open(&self) -> Result<RedbStore, String> {
+    pub(crate) fn open(&self) -> Result<RedbStore, String> {
         RedbStore::open(self.0.join("store.redb")).map_err(|e| e.to_string())
     }
 }

@@ -161,7 +161,8 @@ impl<W: Write> Recorder<W> {
         };
         if first != ticks {
             // A loaded save starts past tick 0, from a state a log cannot name.
-            self.ticks = None;
+            // What was recorded before it is a session of its own.
+            self.finish()?;
             return Err(format!(
                 "cannot record: expected tick {ticks}, got {first} (a recording starts with a new world)"
             ));

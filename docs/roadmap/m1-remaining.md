@@ -297,9 +297,10 @@ Nightly job (`.github/workflows/nightly.yml`, owned by W7): generate, walk a scr
 path through **≥ 25 chunks**, perform **100,000** random edits (counter-derived from a
 nightly seed, recorded), save, load, replay, compare roots. File an issue with the seed
 on failure (copy the M0 fuzz job's issue step). **Blocker:** ≥ 25 chunks needs
-multi-chunk edits and streaming (Q8). Today edits address a single chunk. Either
-resolve Q8 or get owner approval to run 25 chunks' worth of walking within the 4×4
-initial world. Acceptance: two weeks of nightly green.
+multi-chunk edits and streaming (Q8). Today edits address a single chunk. **Taken
+2026-12-28, not yet approved by the owner:** 25 separate worlds, each one distinct
+`(seed, chunk)`, 4,000 accepted edits in each (`crates/polytope-worldtool/src/soak.rs`).
+Acceptance: two weeks of nightly green.
 
 ## WP H3 — Fuzz
 

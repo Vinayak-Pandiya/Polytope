@@ -288,7 +288,7 @@ save session today; what is missing is the gate that keeps it so.
 | F3 | Kinematic scaffold | Done | `617c323`, merge `fdac843`; worker-thread streaming, parallel cold start |
 | F4 | Targeting and edits | **In review** | Branch `feat/f4-targeting`: `ad864ac` (F3 follow-ups), `638c1a2` (F4). Placed blocks and mined pits are hard to see, probably a mesher material issue. |
 | F5 | Client save/load | Not started | Client has no `--save` flag yet |
-| F6 | Edit-replay gate | **In review** | Branch `feat/f6-edit-replay`: `worldtool replay`, client `--record`, the CI job `edit-replay-gate`. The reference session is **scripted**, not recorded from play; its golden was made on Linux, not on the Windows reference platform. Seen rejecting a broken build: pending |
+| F6 | Edit-replay gate | **In review** | Branch `feat/f6-edit-replay`: `worldtool replay`, client `--record`, the CI job `edit-replay-gate`. The reference session is **scripted**, not recorded from play; its golden was made on Linux, not on the Windows reference platform. Seen rejecting a broken build: throwaway branch `ci/f6-broken-build`, whose `FillBox` misses a plane on Windows only (run [52178088770](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52178088770)); the gate named tick 573, section (16, 15, 18) and Windows against macOS and Linux, which both equalled the golden |
 | G1 | Scroll container | **In review** | `5e4b9fe` on `feat/g7-debug-overlay` |
 | G2 | Virtualized list and grid | **In review** | `521b025`, same branch. Entity count checked at 10,000 items; a headless frame costs the same as with 10 (4.8 ms and 4.7 ms). 60 fps with rendering on the medium tier is not measured (H1) |
 | G3 | Text input | **In review** | `23a5de5`, same branch. IME tested with the messages of a Japanese composition; PLAN.md asks for a real one on one platform, by a person |
@@ -297,7 +297,7 @@ save session today; what is missing is the gate that keeps it so.
 | G6 | Theming | **In review** | `1302222`, same branch, with `cargo xtask lint-ui-colours` in CI |
 | G7 | M1 screens | **Partly in review** | `1187f35`: the debug overlay (F3). The material picker needs F4 and the save menu F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
 | H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
-| H2 | Long-run soak (world) | Not started | M0 nightly covers testsim only (`.github/workflows/nightly.yml`) |
+| H2 | Long-run soak (world) | **In review** | Branch `feat/f6-edit-replay`: `worldtool soak` and the nightly `world-soak` job. **Deviation, needs the owner's approval:** an edit addresses one chunk (Q8), so the 25 chunks are 25 separate worlds and nobody walks from one into the next. The two weeks of green nights start when it is on `master` |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
 | — | Push + CI green on all platforms | **Red** | H-MACOS-LAG. `fix/ci-name-failed-tests` puts a failing test's name on the run page |
 | — | VERIFICATION.md sign-off | Not started | WP M1-SIGNOFF |

@@ -10,6 +10,7 @@
 //! worldtool replay --verify --dir DIR [--expect-platforms N] [--golden]   (PLAN.md F6)
 //! worldtool sections --save FILE.ptsave --chunk K [--dump]  what a save holds
 //! worldtool fuzz --from SEED --count N [--ticks T]          edits against a model (PLAN.md H3)
+//! worldtool soak --seed S --out-dir DIR [--first N] [--worlds N] [--edits N]   (PLAN.md H2)
 //! ```
 //!
 //! `gate` is what each CI platform runs; `verify` is what the comparison job
@@ -34,7 +35,7 @@ use std::process::ExitCode;
 
 use polytope_store::InMemoryStore;
 use polytope_worldtool::gate::{GATE_SEED, GATE_SET, GOLDEN, GateFile, golden_line, verify};
-use polytope_worldtool::{fuzz, replay, save_gate, sections};
+use polytope_worldtool::{fuzz, replay, save_gate, sections, soak};
 
 const USAGE: &str = "usage:
   worldtool gen    --seed N --chunk K --out FILE
@@ -45,7 +46,8 @@ const USAGE: &str = "usage:
   worldtool replay --log FILE [--out FILE] [--golden-out FILE] [--verify]
   worldtool replay --verify --dir DIR [--expect-platforms N] [--golden]
   worldtool sections --save FILE.ptsave --chunk K [--dump]
-  worldtool fuzz --from SEED --count N [--ticks T]";
+  worldtool fuzz --from SEED --count N [--ticks T]
+  worldtool soak --seed S --out-dir DIR [--first N] [--worlds N] [--edits N]";
 
 /// `--flag value` pairs and bare `--flag`s; anything else is an error.
 fn flags(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<(String, String)>, String> {
@@ -239,6 +241,46 @@ fn run(args: &[String]) -> Result<(), String> {
             println!("{count} seeds from {from}, {ticks} ticks each, {failed} failed: {seen:?}");
             if failed > 0 {
                 return Err(format!("{failed} of {count} seeds failed"));
+            }
+        }
+        "soak" => {
+            let f = flags(
+                rest,
+                &["--seed", "--out-dir", "--first", "--worlds", "--edits"],
+                &[],
+            )?;
+            let seed: u64 = num(need(&f, "--seed")?, "seed")?;
+            let first: u32 = num(get(&f, "--first").unwrap_or("0"), "first world")?;
+            let worlds: u32 = num(get(&f, "--worlds").unwrap_or("25"), "world count")?;
+            let edits: u64 = num(get(&f, "--edits").unwrap_or("4000"), "edits per world")?;
+            if worlds == 0 || edits < 2 {
+                return Err("a soak needs --worlds >= 1 and --edits >= 2".into());
+            }
+            let dir = PathBuf::from(need(&f, "--out-dir")?);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let (mut failed, mut accepted) = (0, 0);
+            for n in first..first.saturating_add(worlds) {
+                let (s, chunk) = soak::world_of(seed, n);
+                let log = dir.join(format!("soak-{s}-{chunk}.log"));
+                let session = AssertUnwindSafe(|| soak::run(s, chunk, edits, &dir, &log));
+                match catch_unwind(session).unwrap_or_else(|_| Err("panicked (above)".into())) {
+                    Ok(done) => {
+                        accepted += done.accepted;
+                        println!("world {n}, seed {s} chunk {chunk}: {done}");
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!(
+                            "FAILED world {n}, seed {s} chunk {chunk}: {e}\n  reproduce: cargo run --release --locked -p polytope-worldtool -- soak --seed {seed} --first {n} --worlds 1 --edits {edits} --out-dir soak"
+                        );
+                    }
+                }
+            }
+            println!(
+                "{worlds} worlds from seed {seed}, {accepted} edits accepted, {failed} failed"
+            );
+            if failed > 0 {
+                return Err(format!("{failed} of {worlds} worlds failed"));
             }
         }
         other => return Err(format!("unknown command {other}")),

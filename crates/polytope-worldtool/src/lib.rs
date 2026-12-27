@@ -28,6 +28,7 @@ pub mod persister;
 pub mod replay;
 pub mod save_gate;
 pub mod sections;
+pub mod soak;
 
 /// Generated sections of one chunk, `worldgen(descriptor, section_index)`.
 ///
