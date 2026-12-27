@@ -1,6 +1,9 @@
 //! A headless app for widget tests: Bevy's real layout, picking and input, with no
 //! window system and no GPU. Tests drive it with the messages winit would send.
 
+// Each test file uses its own part of this.
+#![allow(dead_code)]
+
 use bevy::app::Plugins;
 use bevy::input::ButtonState;
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};

@@ -1,5 +1,6 @@
 //! The widget layer -- `SPEC.md` section 13, `PLAN.md` phase G. So far: theming
-//! (G6), which every widget reads, and the scroll container (G1).
+//! (G6), which every widget reads, the scroll container (G1) and
+//! the virtualized list and grid (G2).
 //!
 //! # Class: presentation
 //!
@@ -9,3 +10,4 @@
 
 pub mod scroll;
 pub mod theme;
+pub mod virtual_grid;
