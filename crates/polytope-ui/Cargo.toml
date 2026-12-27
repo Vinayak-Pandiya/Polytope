@@ -6,5 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
-# Presentation. Bevy UI arrives with the pin in PLAN.md A3.
+# Presentation. Bevy UI only: no external UI crate (spec section 17).
 [dependencies]
+# Pinned exactly in the workspace root (PLAN.md A3).
+bevy.workspace = true

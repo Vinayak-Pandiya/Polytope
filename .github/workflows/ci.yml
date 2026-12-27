@@ -142,6 +142,9 @@ jobs:
       - name: Vocabulary lint (PLAN.md A4)
         run: cargo run --locked --release --quiet --package xtask -- lint-vocabulary
 
+      - name: UI colour lint (PLAN.md G6)
+        run: cargo run --locked --release --quiet --package xtask -- lint-ui-colours
+
       # ---------------------------------------------------------------------
       # PLAN.md F1 -- the cross-platform gate artifact.
       #

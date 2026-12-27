@@ -12,6 +12,7 @@
 mod buildenv;
 mod crossplat;
 mod lint;
+mod ui_colours;
 mod vocabulary;
 
 use std::path::PathBuf;
@@ -40,6 +41,10 @@ enum Command {
     /// Reject "chunk" in identifiers in polytope-mesh and polytope-voxel, where the
     /// 32 m "section" is meant (PLAN.md A4). Exempt a line with `// vocabulary: chunk`.
     LintVocabulary,
+
+    /// Reject colour values in polytope-ui: they belong to the title's `Theme`
+    /// (PLAN.md G6).
+    LintUiColours,
 
     /// Compare the gate artifacts from the CI platforms byte for byte.
     ///
@@ -87,6 +92,7 @@ fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::LintDeterminism => lint::run(&repo_root()),
         Command::LintVocabulary => vocabulary::run(&repo_root()),
+        Command::LintUiColours => ui_colours::run(&repo_root()),
         Command::CrossplatVerify {
             dir,
             expect_platforms,
