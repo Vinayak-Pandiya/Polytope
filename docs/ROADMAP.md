@@ -241,8 +241,12 @@ it is a spec question (§7).
 
 ### 3.2 M1 tasks (`.claude/PLAN.md`)
 
-"Done" = merged to `master` after verification. Nothing in M1 has run on GitHub
-Actions yet, so every gate below is **locally verified only** until WP M1-CI lands.
+"Done" = merged to `master` after verification. CI does run on GitHub now, and
+**`master` is red there**: `macos-15 / release` fails its `Test` step (run
+[52053552351](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52053552351)).
+The gate jobs need every leg, so they are skipped and **have never compared the three
+platforms**; the gates below stay locally verified only until that leg is fixed (WP
+M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 
 | Task | Title | State | Evidence (commit on master unless noted) |
 |---|---|---|---|
@@ -279,11 +283,17 @@ Actions yet, so every gate below is **locally verified only** until WP M1-CI lan
 | F4 | Targeting and edits | **In review** | Branch `feat/f4-targeting`: `ad864ac` (F3 follow-ups), `638c1a2` (F4). Placed blocks and mined pits are hard to see, probably a mesher material issue. |
 | F5 | Client save/load | Not started | Client has no `--save` flag yet |
 | F6 | Edit-replay gate | Not started | |
-| G1–G7 | UI widget layer and M1 screens | Not started | `crates/polytope-ui/src/lib.rs` is a stub |
+| G1 | Scroll container | **In review** | `feat/g1-scroll-container` |
+| G2 | Virtualized list and grid | **In review** | `feat/g2-virtual-list`. Entity count checked at 10,000 items; 60 fps on the medium tier is not measured (H1) |
+| G3 | Text input | **In review** | `feat/g3-text-input`. IME tested with the messages of a Japanese composition; PLAN.md asks for a real one on one platform, by a person |
+| G4 | Rich text | **In review** | `feat/g4-rich-text` |
+| G5 | Focus and navigation | **In review** | `feat/g5-focus-navigation`. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
+| G6 | Theming | **In review** | `feat/g6-theme`, with `cargo xtask lint-ui-colours` in CI |
+| G7 | M1 screens | Not started | Needs F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
 | H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
 | H2 | Long-run soak (world) | Not started | M0 nightly covers testsim only (`.github/workflows/nightly.yml`) |
-| H3 | Fuzz (edits, canonical form) | Not started | |
-| — | Push + CI green on all platforms | Not started | WP M1-CI |
+| H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
+| — | Push + CI green on all platforms | **Red** | `macos-15 / release` fails `Test` on `master` (above). `fix/ci-name-failed-tests` puts the failing test's name on the run page |
 | — | VERIFICATION.md sign-off | Not started | WP M1-SIGNOFF |
 
 ### 3.3 Branches and worktrees in flight
@@ -292,7 +302,11 @@ Actions yet, so every gate below is **locally verified only** until WP M1-CI lan
 |---|---|---|---|
 | `feat/e5-mesh-budget` | main checkout | Awaiting verification | Verifier runs E5 acceptance plus the flap/LOD follow-up |
 | `feat/f4-targeting` | `.claude/worktrees/agent-…` | Awaiting verification | Verifier runs F4 acceptance (reach bypass test, no `f32` in input) |
-| `docs/roadmap` | `wt-roadmap` | This document | Review, merge |
+| `integrate/2026-12-27` | — | Awaiting verification | Everything in the next rows, merged and through the definition of done on Linux. Verify and merge this one branch, or its parts in the order given |
+| `fix/h-d5-hang-bounded-load` → `fix/h-d5-slot-one-predicate` → `fix/h-d4-head-copy` | — | Awaiting verification | H-D5-HANG, H-D5-SLOT, H-D4-HEAD, each on top of the one before |
+| `fix/h-d5-import-expected-chunk` → `fix/h-tmp-session-store-guard` → `fix/h-d5-untested-gate-checks` → `feat/t-sections` → `feat/h3-world-fuzz` | — | Awaiting verification | H-D5-IMPORT, H-TMP, H-D5-UNTESTED, T-SECTIONS, H3, each on top of the one before |
+| `feat/g6-theme` → `feat/g1-…` → `feat/g2-…` → `feat/g3-…` → `feat/g4-…` → `feat/g5-focus-navigation` | — | Awaiting verification | G6, then G1–G5, each on top of the one before |
+| `fix/h-savegate-yaml`, `fix/ci-name-failed-tests` | — | Awaiting verification | H-SAVEGATE-YAML, the D1 deferral text; CI diagnostics |
 
 ---
 
@@ -323,6 +337,7 @@ cargo test --workspace --locked               # debug
 cargo test --workspace --locked --release     # release: some gate tests only run here
 cargo xtask lint-determinism
 cargo xtask lint-vocabulary
+cargo xtask lint-ui-colours
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo run -p polytope-client --release -- --seed 42
@@ -333,9 +348,10 @@ cargo run --release --locked -p polytope-worldtool -- save-verify --dir <parent>
 ```
 
 Several commands listed in `.claude/CLAUDE.md` don't exist yet: `worldtool replay`,
-`worldtool sections --dump`, client `--save`, and `xtask crossplat-verify` for
-worldgen and edit-replay (today `crossplat-verify` compares the M0 testsim traces, and
-worldgen uses `worldtool verify`). WPs F5, F6 and T-SECTIONS add them.
+client `--save`, and `xtask crossplat-verify` for worldgen and edit-replay (today
+`crossplat-verify` compares the M0 testsim traces, and worldgen uses `worldtool
+verify`). WPs F5 and F6 add them. `worldtool sections` takes the save to read as well:
+`sections --save save.ptsave --chunk 0 --dump`.
 
 ### 4.3 Definition of done (every WP)
 
@@ -578,15 +594,14 @@ roots or breaks saved worlds.
 | Q11 | Fluids: PROJECT §3.11 (owner direction 2026-12-05) asks for a water material and a queryable water presence. Spec v1.0 has no fluid model. | `.claude/PROJECT.md` §3.11 | Needs a spec amendment before M2 (swimmer collision) and M3 (aquatic creatures) |
 | Q12 | Initial `params` = `ReferenceParams::reference_v3`; blend-profile field reserved | `worldgen/src/descriptor.rs`, `density/mod.rs` | Version bumps move goldens |
 | Q13 | Spec §17 says "Bevy UI only. No external dependency", but `README.md` "Bevy pin" step 6 talks about bumping `bevy_egui` "from phase G" | `README.md` | Pick one. Per the spec, the README step should go. |
+| Q14 | A load refuses to replay more than **30 days** of empty ticks towards a tick read from disk (`MAX_EMPTY_GAP`) | `crates/polytope-worldtool/src/persister.rs` | A chunk left idle longer than that without a checkpoint would not load. Any checkpoint interval avoids it; F5 has to set one |
+| Q15 | The head record is stored twice, in the same commit; store **layout version 3** | `crates/polytope-store/src/store.rs` | Existing redb files (layout 2) are refused. The canonical export and its golden are unchanged |
+| Q16 | `polytope-ui` uses the text editing of `bevy_text`; the keys reach it through `bevy_ui_widgets`, which Bevy marks **experimental** but its default features include | `crates/polytope-ui/src/text_input.rs` | Spec §17 says "no experimental crate". Nothing of ours names it. The alternative is about 350 lines of input glue of our own |
 
 Inconsistencies between documents, for a docs pass (owner: engine lead):
 
 - `.claude/PROJECT.md` marks M0 "Complete"; `M0-COMPLETION.md` says engineering is
   complete but not signed off.
-- M0 lint deferral D1 (`xtask/src/lint.rs` `DEFERRALS`, `AUDIT_DEFERRED`) "closes when
-  PLAN.md G2 passes". That meant **M0's** G2 (fault injection, `claude.m0/PLAN.md`), but
-  `.claude/PLAN.md` is now M1, where G2 is the virtualized list. The text should say
-  `claude.m0/PLAN.md G2`.
 - `README.md` is still titled "Polytope — M0 Foundation".
 - `.claude/CLAUDE.md` lists commands that don't exist yet (§4.2).
 - Spec §3 says a chunk "divides into 32 meshing chunks of 32 voxels"; M1 calls these
@@ -603,17 +618,17 @@ From spec §19, with the current position on each. Severity is the spec's.
 
 | ID | Risk | Sev. | Current position | Owner workstream |
 |---|---|---|---|---|
-| R7 | Nondeterminism found late | Critical | Lint, M0 gates, worldgen and save gates exist, but **none has run on GitHub CI** and macOS has never been tested. Biggest near-term risk. | W7 (M1-CI) |
+| R7 | Nondeterminism found late | Critical | Lint, M0 gates, worldgen and save gates exist and run on GitHub, but the cross-platform comparison **has never happened**: macOS release fails its tests first (§3.2). Linux reproduces the goldens recorded on Windows. Biggest near-term risk. | W7 (M1-CI) |
 | R8 | Genome→animation quality below acceptable | Critical | Vivarium Phase 7 in progress; no decision yet | W6 |
 | R23 | Combat feel fails at M6 | Critical | No prototype yet. Spec §22 says start now. **Proposal:** a throwaway combat-feel prototype outside the repo. | Title team |
 | R15 | Rapier determinism audit overruns | High | Not sized. **Proposal:** a two-week sizing spike at M1 sign-off. | W5 |
 | R3 | Renderer hardware target | High | Flat shading; LOD cost measured but only partly recovered | W2 |
-| R24 | Bevy UI widget layer underestimated | Medium | Not started; the longest pole left in M1 | W4 |
+| R24 | Bevy UI widget layer underestimated | Medium | G1–G6 in review; the M1 screens (G7) wait for F5 | W4 |
 | R22 | VDF step-rate hardware variance | High | Spike before M8 | W8 |
 | R9, R16, R19, R20 | Info cheats, Sybil/eclipse, auto-ban abuse, input-timing cheats | High | M7/M8 concerns | W8 |
 | R14, R13 | Per-instance crystal memory, crystal arbitrage | High / Med | Deposits are per-deposit and computed (C6 got this right) | W1 → M4 |
 | R17 | Player prefabs degrade perf | Medium | M5 bake budgets | M5 |
 | R25 | Combat substrate extraction between titles | Medium | Keep title-one combat in its own crate (spec §21) | M6 |
-| **Local (proposal)** | Persistence single points of failure (D4 head record, D5 hang) | Medium | Tickets H-D4-HEAD, H-D5-HANG | W1 |
+| **Local (proposal)** | Persistence single points of failure (D4 head record, D5 hang) | Medium | Tickets H-D4-HEAD, H-D5-HANG, in review | W1 |
 | **Local (proposal)** | LOD read cost; streaming memory without unloading | Medium | Tickets H-LOD, H-F2 | W2 |
 | **Local (proposal)** | 92 unpushed commits on one machine | High | Push (M1-CI) as soon as the in-review branches are verified | W7 |
