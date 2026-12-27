@@ -249,6 +249,11 @@ determinism check (ticket H-MACOS-LAG). The gate jobs need every leg, so they ar
 platforms**; the gates below stay locally verified only until that leg is fixed (WP
 M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 
+A one-off run on `macos-15` (arm64, [52115798727](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52115798727))
+did reproduce `golden/roots.txt` and `golden/save.txt` exactly, and 200 seeds of `worldtool
+fuzz` with the same totals as Linux. So all three platforms agree on worldgen and on the
+save session today; what is missing is the gate that keeps it so.
+
 | Task | Title | State | Evidence (commit on master unless noted) |
 |---|---|---|---|
 | A1 | Crate skeleton | Done | `62a7085` |
@@ -307,6 +312,7 @@ M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 | `fix/h-d5-hang-bounded-load` → `fix/h-d5-slot-one-predicate` → `fix/h-d4-head-copy` | — | Awaiting verification | H-D5-HANG, H-D5-SLOT, H-D4-HEAD, each on top of the one before |
 | `fix/h-d5-import-expected-chunk` → `fix/h-tmp-session-store-guard` → `fix/h-d5-untested-gate-checks` → `feat/t-sections` → `feat/h3-world-fuzz` | — | Awaiting verification | H-D5-IMPORT, H-TMP, H-D5-UNTESTED, T-SECTIONS, H3, each on top of the one before |
 | `feat/g7-debug-overlay` | — | Awaiting verification | G6, G1–G5 and the first G7 screen, one commit each |
+| `fix/h-macos-lag-idle-control` | — | Awaiting verification | H-MACOS-LAG: should turn the macOS release leg green. The first to merge |
 | `fix/h-savegate-yaml`, `fix/ci-name-failed-tests` | — | Awaiting verification | H-SAVEGATE-YAML, the D1 deferral text; CI diagnostics |
 
 ---
@@ -618,7 +624,7 @@ From spec §19, with the current position on each. Severity is the spec's.
 
 | ID | Risk | Sev. | Current position | Owner workstream |
 |---|---|---|---|---|
-| R7 | Nondeterminism found late | Critical | Lint, M0 gates, worldgen and save gates exist and run on GitHub, but the cross-platform comparison **has never happened**: macOS release fails a timing test first (§3.2). Linux reproduces the goldens recorded on Windows. Biggest near-term risk. | W7 (M1-CI) |
+| R7 | Nondeterminism found late | Critical | Lint, M0 gates, worldgen and save gates exist and run on GitHub, but the cross-platform comparison **has never happened**: macOS release fails a timing test first (§3.2). A one-off check found macOS, Linux and Windows equal on both goldens. Until the gates run on every merge, still the biggest near-term risk. | W7 (M1-CI) |
 | R8 | Genome→animation quality below acceptable | Critical | Vivarium Phase 7 in progress; no decision yet | W6 |
 | R23 | Combat feel fails at M6 | Critical | No prototype yet. Spec §22 says start now. **Proposal:** a throwaway combat-feel prototype outside the repo. | Title team |
 | R15 | Rapier determinism audit overruns | High | Not sized. **Proposal:** a two-week sizing spike at M1 sign-off. | W5 |
