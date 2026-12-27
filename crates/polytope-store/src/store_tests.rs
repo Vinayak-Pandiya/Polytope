@@ -200,8 +200,10 @@ fn redb_refuses_every_other_layout_version() {
             }
             t.commit().unwrap();
         }
+        let before = std::fs::read(&f.0).unwrap();
         for _ in 0..2 {
             let e = RedbStore::open(&f.0).err().expect("refused");
+            assert!(std::fs::read(&f.0).unwrap() == before, "the file changed");
             assert_eq!(e, StoreError::LayoutVersion(version));
             let text = e.to_string();
             assert!(
@@ -211,6 +213,62 @@ fn redb_refuses_every_other_layout_version() {
             assert!(text.contains("start a new world"), "{text}");
         }
     }
+}
+
+#[test]
+fn reading_changes_nothing_and_cannot_write() {
+    let f = TempFile::new();
+    let mut s = RedbStore::open(&f.0).unwrap();
+    s.append_delta(1, 5, b"five");
+    s.commit().unwrap();
+    drop(s);
+    let before = std::fs::read(&f.0).unwrap();
+    let mut s = RedbStore::open_to_read(&f.0).unwrap();
+    assert_eq!(s.deltas_from(1, 0).unwrap(), [(5, b"five".to_vec())]);
+    s.append_delta(1, 6, b"six");
+    assert!(s.commit().is_err());
+    drop(s);
+    assert!(std::fs::read(&f.0).unwrap() == before);
+}
+
+/// A file that is not a save, or only part of one, is an error, not a panic, and
+/// keeps every byte.
+#[test]
+fn redb_refuses_damaged_and_foreign_files_untouched() {
+    let refused = |f: &TempFile, what: &str| {
+        let before = std::fs::read(&f.0).unwrap();
+        let e = RedbStore::open(&f.0).err();
+        let e = e.unwrap_or_else(|| panic!("{what}: opened"));
+        assert!(!e.to_string().is_empty(), "{what}");
+        assert!(std::fs::read(&f.0).unwrap() == before, "{what}: changed");
+    };
+    let f = TempFile::new();
+    let mut s = RedbStore::open(&f.0).unwrap();
+    for t in 0..200 {
+        s.append_delta(1, t, &[7; 900]);
+    }
+    s.commit().unwrap();
+    drop(s);
+    let whole = std::fs::read(&f.0).unwrap();
+    let even = (1..40).map(|i| whole.len() / 40 * i);
+    for cut in [1, 100, 4096, 5000, whole.len() - 1]
+        .into_iter()
+        .chain(even)
+    {
+        std::fs::write(&f.0, &whole[..cut]).unwrap();
+        refused(&f, &format!("cut to {cut} of {}", whole.len()));
+    }
+    std::fs::write(&f.0, b"not a database at all, only some text").unwrap();
+    refused(&f, "text");
+
+    let f = TempFile::new();
+    let db = redb::Database::create(&f.0).unwrap();
+    let t = db.begin_write().unwrap();
+    t.open_table(redb::TableDefinition::<u64, u64>::new("theirs"))
+        .unwrap();
+    t.commit().unwrap();
+    drop(db);
+    refused(&f, "another program's database");
 }
 
 #[test]

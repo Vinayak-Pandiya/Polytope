@@ -27,7 +27,7 @@ use bevy::input_focus::navigator::find_best_candidate;
 use bevy::input_focus::tab_navigation::{
     NavAction, TabGroup, TabIndex, TabNavigation, TabNavigationPlugin,
 };
-use bevy::input_focus::{FocusCause, FocusedInput, InputFocus, InputFocusVisible};
+use bevy::input_focus::{AcquireFocus, FocusCause, FocusedInput, InputFocus, InputFocusVisible};
 use bevy::math::CompassOctant;
 use bevy::picking::events::{Click, Pointer};
 use bevy::picking::pointer::PointerButton;
@@ -70,6 +70,7 @@ impl Plugin for FocusPlugin {
             .add_observer(on_key)
             .add_observer(on_click)
             .add_observer(on_modal_closed)
+            .add_observer(keep_in_modal)
             .add_systems(PreUpdate, on_gamepad.after(bevy::input::InputSystems))
             .add_systems(
                 PostUpdate,
@@ -304,6 +305,14 @@ fn on_click(
         commands.trigger(Activate {
             entity: click.entity,
         });
+    }
+}
+
+/// A click on nothing in particular clears the focus, but a modal group keeps it:
+/// with none, Tab and the arrows would find no way back in.
+fn keep_in_modal(mut acquire: On<AcquireFocus>, groups: Query<&TabGroup>) {
+    if groups.get(acquire.focused_entity).is_ok_and(|g| g.modal) {
+        acquire.propagate(false);
     }
 }
 

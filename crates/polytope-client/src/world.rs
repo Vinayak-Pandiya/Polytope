@@ -59,10 +59,12 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// Tick periods since the bridge origin.
+    /// Tick periods since the bridge origin, counted from the world's first tick
+    /// (a loaded world's is not 0).
     pub fn now_ticks(&self) -> f64 {
         use polytope_bridge::Clock;
         self.clock.now_nanos().saturating_sub(self.origin) as f64 * TICK_HZ as f64 / 1e9
+            + self.bridge.first_tick() as f64
     }
 }
 
@@ -136,7 +138,7 @@ pub struct EntityView {
 /// Flat colours per `MaterialId`. 1 stone, 2 dirt, 3 deep stone, 4 iron and 5
 /// copper are generated; 6 to 9 only a player places (keys 1-9), so each needs
 /// a colour of its own (magenta is for unknown ids).
-const COLOURS: [(u16, [f32; 3]); 9] = [
+pub const COLOURS: [(u16, [f32; 3]); 9] = [
     (1, [0.52, 0.52, 0.55]),
     (2, [0.42, 0.30, 0.18]),
     (3, [0.20, 0.22, 0.30]),

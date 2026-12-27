@@ -23,8 +23,9 @@
 //! path, and
 //! `interpolate_entities` places entity markers by the sim's timeline
 //! ([`interp`]), and `follow_player` puts the camera behind the player.
-//! `player_input` turns keys into integer `Move` commands ([`input`]). No sim state lives in the ECS (invariant 9): meshes and
-//! snapshot histories are copies.
+//! `player_input` turns keys into integer `Move` commands ([`input`]). Saving,
+//! loading and quitting are commands too ([`save`]). No sim state lives in the ECS
+//! (invariant 9): meshes and snapshot histories are copies.
 
 mod camera;
 mod clock;
@@ -33,27 +34,34 @@ mod edit;
 mod input;
 mod interp;
 mod lod;
+mod save;
 mod target;
 mod ui;
 mod world;
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
-use polytope_bridge::{Bridge, BridgeConfig, Clock, VoxelCoord, worldgen_source};
+use polytope_bridge::{
+    Bridge, BridgeConfig, Clock, DEFAULT_WORLD, SaveMode, VoxelCoord, worldgen_source,
+};
 
 use camera::{CameraMode, FlyCamera};
 use clock::InstantClock;
 use world::{Sim, Streaming, ViewRadius};
 
-const USAGE: &str = "usage: polytope-client [--seed N] [--chunk K] [--radius SECTIONS] \
+const USAGE: &str = "usage: polytope-client [--save DIR] [--seed N] [--chunk K] [--radius SECTIONS] \
      [--cam X,Y,Z,YAW_DEG,PITCH_DEG] [--spawn X,Y,Z] [--demo-step] [--demo-edit STEPS] \
      [--after SECS] [--screenshot FILE.png]";
 
 struct Args {
-    seed: u64,
-    chunk: u32,
+    /// The directory the world is saved in: loaded if it holds one, else a new world.
+    save: Option<PathBuf>,
+    /// With `--save`, a world that is there must have this seed and chunk.
+    seed: Option<u64>,
+    chunk: Option<u32>,
     radius: i32,
     cam: [f32; 5],
     /// Where the player appears (voxel), dropping to the ground from there.
@@ -68,8 +76,9 @@ struct Args {
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
-        seed: 42,
-        chunk: 0,
+        save: None,
+        seed: None,
+        chunk: None,
         // 1 km (SPEC.md 9.4).
         radius: 32,
         // Mid-chunk, above the surface band, looking over the terrain.
@@ -85,8 +94,9 @@ fn parse_args() -> Result<Args, String> {
         let mut val = || it.next().ok_or(format!("{flag} needs a value"));
         let bad = |what: &str| format!("{flag}: bad {what}");
         match flag.as_str() {
-            "--seed" => a.seed = val()?.parse().map_err(|_| bad("seed"))?,
-            "--chunk" => a.chunk = val()?.parse().map_err(|_| bad("chunk"))?,
+            "--save" => a.save = Some(val()?.into()),
+            "--seed" => a.seed = Some(val()?.parse().map_err(|_| bad("seed"))?),
+            "--chunk" => a.chunk = Some(val()?.parse().map_err(|_| bad("chunk"))?),
             "--radius" => a.radius = val()?.parse().map_err(|_| bad("radius"))?,
             "--demo-step" => a.demo_step = true,
             "--demo-edit" => a.demo_edit = Some(val()?.parse().map_err(|_| bad("steps"))?),
@@ -145,33 +155,50 @@ fn screenshot(
     }
 }
 
-fn main() {
+/// A world that is gone when the game ends (no `--save`).
+fn unsaved_world(args: &Args, spawn: VoxelCoord) -> Result<Sim, String> {
+    let (seed, chunk) = (
+        args.seed.unwrap_or(DEFAULT_WORLD.0),
+        args.chunk.unwrap_or(DEFAULT_WORLD.1),
+    );
+    let source = worldgen_source(seed, chunk)
+        .ok_or_else(|| format!("chunk {chunk} is outside the initial world"))?;
+    let clock = Arc::new(InstantClock::new());
+    let origin = clock.now_nanos();
+    let bridge = Bridge::start(BridgeConfig {
+        seed,
+        source,
+        actors: vec![spawn],
+        clock: clock.clone(),
+    });
+    // A sim that died while starting has no actors; say so rather than index.
+    bridge
+        .health()
+        .map_err(|why| format!("the sim failed to start: {why}"))?;
+    let player = bridge.actors().first().copied();
+    Ok(Sim {
+        bridge,
+        clock,
+        origin,
+        player,
+    })
+}
+
+fn main() -> AppExit {
     let args = parse_args().unwrap_or_else(|e| {
         eprintln!("error: {e}\n{USAGE}");
         std::process::exit(2);
     });
-    let Some(source) = worldgen_source(args.seed, args.chunk) else {
-        eprintln!(
-            "error: chunk {} is outside the initial world\n{USAGE}",
-            args.chunk
-        );
-        std::process::exit(2);
-    };
-    let clock = Arc::new(InstantClock::new());
-    let origin = clock.now_nanos();
     let [sx, sy, sz] = args.spawn;
-    let bridge = Bridge::start(BridgeConfig {
-        seed: args.seed,
-        source,
-        actors: vec![VoxelCoord::new(sx, sy, sz)],
-        clock: clock.clone(),
-    });
-    // A sim that died while starting has no actors; say so rather than index.
-    if let Err(why) = bridge.health() {
-        eprintln!("error: the sim failed to start: {why}");
+    let spawn = VoxelCoord::new(sx, sy, sz);
+    let sim = match &args.save {
+        Some(dir) => save::open_world(dir, SaveMode::LoadOrNew, (args.seed, args.chunk), spawn),
+        None => unsaved_world(&args, spawn),
+    };
+    let sim = sim.unwrap_or_else(|why| {
+        eprintln!("error: {why}");
         std::process::exit(1);
-    }
-    let player = bridge.actors().first().copied();
+    });
 
     let [x, y, z, yaw, pitch] = args.cam;
     let mut app = App::new();
@@ -180,15 +207,15 @@ fn main() {
             title: "Polytope".into(),
             ..default()
         }),
+        // `save` closes the game, once the world is saved.
+        close_when_requested: false,
         ..default()
     }))
     .insert_resource(ClearColor(Color::srgb(0.53, 0.72, 0.92)))
-    .insert_resource(Sim {
-        bridge,
-        clock,
-        origin,
-        player,
-    })
+    .insert_resource(sim)
+    .insert_resource(save::SaveState::new(args.save.clone()))
+    .insert_resource(save::Spawn(spawn))
+    .add_plugins(save::SavePlugin)
     .init_resource::<CameraMode>()
     .init_resource::<input::SentIntent>()
     .init_resource::<edit::Target>()
@@ -264,5 +291,5 @@ fn main() {
         })
         .add_systems(Update, screenshot.after(world::remesh));
     }
-    app.run();
+    app.run()
 }

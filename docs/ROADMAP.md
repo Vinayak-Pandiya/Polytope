@@ -287,7 +287,7 @@ save session today; what is missing is the gate that keeps it so.
 | F2 | Bevy client | Done | `2b9d89e`, merge `e23f8c6`. Known gaps: no section unloading, flat shading (ticket H-F2). |
 | F3 | Kinematic scaffold | Done | `617c323`, merge `fdac843`; worker-thread streaming, parallel cold start |
 | F4 | Targeting and edits | **In review** | Branch `feat/f4-targeting`: `ad864ac` (F3 follow-ups), `638c1a2` (F4). Placed blocks and mined pits are hard to see, probably a mesher material issue. |
-| F5 | Client save/load | Not started | Client has no `--save` flag yet |
+| F5 | Client save/load | **In review** | Branch `feat/f5-client-save`: `--save DIR` on the client, the save on the sim thread (`crates/polytope-bridge/src/save.rs`), commands for the G7 menu (`crates/polytope-client/src/save.rs`). Kill test through the bridge |
 | F6 | Edit-replay gate | Not started | |
 | G1 | Scroll container | **In review** | `5e4b9fe` on `feat/g7-debug-overlay` |
 | G2 | Virtualized list and grid | **In review** | `521b025`, same branch. Entity count checked at 10,000 items; a headless frame costs the same as with 10 (4.8 ms and 4.7 ms). 60 fps with rendering on the medium tier is not measured (H1) |
@@ -295,7 +295,7 @@ save session today; what is missing is the gate that keeps it so.
 | G4 | Rich text | **In review** | `409b49b`, same branch |
 | G5 | Focus and navigation | **In review** | `accb853`, same branch. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
 | G6 | Theming | **In review** | `1302222`, same branch, with `cargo xtask lint-ui-colours` in CI |
-| G7 | M1 screens | **Partly in review** | `1187f35`: the debug overlay (F3). The material picker needs F4 and the save menu F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
+| G7 | M1 screens | **In review** | Debug overlay (F3) `1187f35`. `feat/g7-screens`: the material picker (M, or the gamepad's north button; it sets the same selection as the keys 1–9) and the save menu (F2, or start). Tests work both by keyboard alone and by gamepad alone, and check that the game gets no input meanwhile. The save menu lists the worlds in `saves/` and sends F5's commands, so the branch contains `feat/f5-client-save` at `b2d87b3` |
 | H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
 | H2 | Long-run soak (world) | Not started | M0 nightly covers testsim only (`.github/workflows/nightly.yml`) |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
@@ -355,9 +355,9 @@ cargo run --release --locked -p polytope-worldtool -- save-verify --dir <parent>
 ```
 
 Several commands listed in `.claude/CLAUDE.md` don't exist yet: `worldtool replay`,
-client `--save`, and `xtask crossplat-verify` for worldgen and edit-replay (today
+and `xtask crossplat-verify` for worldgen and edit-replay (today
 `crossplat-verify` compares the M0 testsim traces, and worldgen uses `worldtool
-verify`). WPs F5 and F6 add them. `worldtool sections` takes the save to read as well:
+verify`). WP F6 adds them. `worldtool sections` takes the save to read as well:
 `sections --save save.ptsave --chunk 0 --dump`.
 
 ### 4.3 Definition of done (every WP)
@@ -601,9 +601,11 @@ roots or breaks saved worlds.
 | Q11 | Fluids: PROJECT §3.11 (owner direction 2026-12-05) asks for a water material and a queryable water presence. Spec v1.0 has no fluid model. | `.claude/PROJECT.md` §3.11 | Needs a spec amendment before M2 (swimmer collision) and M3 (aquatic creatures) |
 | Q12 | Initial `params` = `ReferenceParams::reference_v3`; blend-profile field reserved | `worldgen/src/descriptor.rs`, `density/mod.rs` | Version bumps move goldens |
 | Q13 | Spec §17 says "Bevy UI only. No external dependency", but `README.md` "Bevy pin" step 6 talks about bumping `bevy_egui` "from phase G" | `README.md` | Pick one. Per the spec, the README step should go. |
-| Q14 | A load refuses to replay more than **30 days** of empty ticks towards a tick read from disk (`MAX_EMPTY_GAP`) | `crates/polytope-worldtool/src/persister.rs` | A chunk left idle longer than that without a checkpoint would not load. Any checkpoint interval avoids it; F5 has to set one |
+| Q14 | A load refuses to replay more than **30 days** of empty ticks towards a tick read from disk (`MAX_EMPTY_GAP`) | `crates/polytope-worldtool/src/persister.rs`, `crates/polytope-bridge/src/save.rs` | **Decided by F5:** the client checkpoints every 5 minutes, idle or not, and on save, quit and world creation, so the gap never gets near 30 days |
 | Q15 | The head record is stored twice, in the same commit; store **layout version 3** | `crates/polytope-store/src/store.rs` | **Decided 2026-12-27: breaking old saves is fine, M1 has not shipped.** Existing redb files (layouts 1 and 2) are refused with an error that says so. The canonical export and its golden are unchanged |
 | Q16 | `polytope-ui` uses the text editing of `bevy_text`; the keys reach it through `bevy_ui_widgets`, which Bevy marks **experimental** but its default features include | `crates/polytope-ui/src/text_input.rs` | Spec §17 says "no experimental crate". Nothing of ours names it. The alternative is about 350 lines of input glue of our own |
+| Q17 | The client commits the input log **once a second**, not once a tick, so a killed process loses at most the last second; after a failed save it retries every 30 s with a whole checkpoint | `crates/polytope-bridge/src/save.rs` | SPEC §10 sets no interval. A commit waits for the disk, on the sim thread |
+| Q18 | A save is a directory holding `world.redb`; `--save` without `--seed` or `--chunk` takes the save's, and with a different one is refused. A world is one chunk (Q8), so a save is too | `crates/polytope-client/src/save.rs`, `crates/polytope-bridge/src/save.rs` | SPEC §10 names no file layout |
 
 Inconsistencies between documents, for a docs pass (owner: engine lead):
 

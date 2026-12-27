@@ -16,6 +16,7 @@
 
 pub mod present;
 
+mod save;
 mod sim;
 mod source;
 mod world;
@@ -25,6 +26,7 @@ pub use polytope_sim_core::{
     Rejection, SOLID_DENSITY, TICK_HZ, VoxelCoord, Y_MIN, tick_to_nanos,
 };
 pub use polytope_voxel::SectionIndex;
+pub use save::{DEFAULT_WORLD, SaveMode, SaveRequest, SaveStatus};
 pub use source::SourceFactory;
 pub use world::{empty_source, worldgen_source};
 
