@@ -4545,6 +4545,7 @@ dependencies = [
  "polytope-f64",
  "polytope-field",
  "polytope-fixed",
+ "polytope-mesh",
  "polytope-rng",
  "polytope-sim-core",
  "polytope-testsim",
