@@ -38,7 +38,6 @@ fn store_with_records() -> InMemoryStore {
     s.put_snapshot(3, 0, b"snap0");
     s.append_delta(3, 5, b"d5");
     s.append_delta(3, 9, b"d9");
-    s.put_head(1, b"h1");
     s.commit().unwrap();
     s
 }
@@ -54,26 +53,25 @@ fn export_is_canonical_and_import_is_strict() {
     t.append_delta(3, 5, b"d5");
     t.append_delta(3, 9, b"d9");
     t.put_snapshot(3, 0, b"snap0");
-    t.put_head(1, b"h1");
     t.put_snapshot(3, 1, b"snap1");
     t.put_head(3, b"head");
     t.commit().unwrap();
     assert_eq!(export(&t).unwrap(), bytes);
     let mut u = InMemoryStore::new();
-    import(&mut u, &bytes).unwrap();
+    import(&mut u, 3, &bytes).unwrap();
     assert_eq!(export(&u).unwrap(), bytes);
     for cut in [0, 3, 11, bytes.len() - 1] {
         assert!(
-            import(&mut InMemoryStore::new(), &bytes[..cut]).is_err(),
+            import(&mut InMemoryStore::new(), 3, &bytes[..cut]).is_err(),
             "cut {cut}"
         );
     }
     let mut extra = bytes.clone();
     extra.push(0);
-    assert!(import(&mut InMemoryStore::new(), &extra).is_err());
+    assert!(import(&mut InMemoryStore::new(), 3, &extra).is_err());
     let mut ver = bytes.clone();
     ver[4] = 2;
-    assert!(import(&mut InMemoryStore::new(), &ver).is_err());
+    assert!(import(&mut InMemoryStore::new(), 3, &ver).is_err());
     // A repeated record: not strictly ascending.
     let mut one = InMemoryStore::new();
     one.put_head(3, b"h");
@@ -83,7 +81,24 @@ fn export_is_canonical_and_import_is_strict() {
     two[8] = 2;
     two.extend_from_slice(&a[12..]);
     two.extend_from_slice(&a[12..]);
-    assert!(import(&mut InMemoryStore::new(), &two).is_err());
+    assert!(import(&mut InMemoryStore::new(), 3, &two).is_err());
+}
+
+/// A record of another chunk, spliced in at its declared place, is refused by
+/// name, and nothing is committed.
+#[test]
+fn import_refuses_another_chunks_record() {
+    for other in [1, 7] {
+        let mut s = store_with_records();
+        s.put_head(other, b"h");
+        s.commit().unwrap();
+        let mut u = InMemoryStore::new();
+        assert_eq!(
+            import(&mut u, 3, &export(&s).unwrap()).unwrap_err(),
+            format!("record of chunk {other}, expected chunk 3")
+        );
+        assert!(u.chunks().unwrap().is_empty(), "nothing committed");
+    }
 }
 
 /// The real session (release only: the real leaf table is minutes in debug):

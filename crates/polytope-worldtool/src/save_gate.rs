@@ -427,9 +427,15 @@ pub fn export<S: ChunkStore>(store: &S) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Strict import into an empty `store`: wrong magic, version, order, length or
-/// trailing bytes are errors. Records stay opaque (the loader validates them).
-pub fn import<S: ChunkStore>(store: &mut S, bytes: &[u8]) -> Result<(), String> {
+/// Strict import of `expected`'s records into an empty `store`: wrong magic,
+/// version, order, length or trailing bytes, or a record of any other chunk, are
+/// errors, and nothing is committed. Records stay opaque (the loader validates
+/// them).
+pub fn import<S: ChunkStore>(
+    store: &mut S,
+    expected: ChunkKey,
+    bytes: &[u8],
+) -> Result<(), String> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
         let s = bytes.get(at..at.checked_add(n).ok_or("length overflow")?);
@@ -451,6 +457,11 @@ pub fn import<S: ChunkStore>(store: &mut S, bytes: &[u8]) -> Result<(), String> 
         let kind = take(1)?[0];
         let chunk: ChunkKey = u64_of(take(8)?);
         let key = u64_of(take(8)?);
+        if chunk != expected {
+            return Err(format!(
+                "record of chunk {chunk}, expected chunk {expected}"
+            ));
+        }
         let len = u32_of(take(4)?) as usize;
         let b = take(len)?.to_vec();
         let order = (chunk, kind, key);
@@ -523,7 +534,7 @@ fn load_export(
     let path = work.join("import.redb");
     let _ = fs::remove_file(&path);
     let mut store = RedbStore::open(&path).map_err(|e| e.to_string())?;
-    import(&mut store, export_bytes)?;
+    import(&mut store, u64::from(SAVE_CHUNK), export_bytes)?;
     let (w, rep) = load_world_report(
         &store,
         u64::from(SAVE_CHUNK),
