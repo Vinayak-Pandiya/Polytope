@@ -2,7 +2,9 @@
 //! Outside `src/` because a token set is made of the colours the crate itself may
 //! not contain.
 
+use crate::common::theme;
 use bevy::prelude::*;
+use bevy::text::TextCursorStyle;
 use polytope_ui::theme::*;
 
 const PAINTS: [Paint; 10] = [
@@ -23,54 +25,6 @@ const ROLES: [TextRole; 4] = [
     TextRole::Heading,
     TextRole::Mono,
 ];
-
-/// A token set in which every value differs from every other, and from the same
-/// token of any other `n`.
-fn theme(n: u8) -> Theme {
-    let c = |k: u8| Color::srgb_u8(n, k, 0);
-    let px = |k: u8| f32::from(n) * 100.0 + f32::from(k);
-    let font = |k: u8| TextFont {
-        font_size: px(k).into(),
-        ..default()
-    };
-    Theme {
-        colours: Colours {
-            surface: c(0),
-            raised: c(1),
-            sunken: c(2),
-            border: c(3),
-            text: c(4),
-            text_muted: c(5),
-            accent: c(6),
-            on_accent: c(7),
-            danger: c(8),
-            selection: c(9),
-        },
-        typography: Typography {
-            body: font(20),
-            small: font(21),
-            heading: font(22),
-            mono: font(23),
-        },
-        spacing: Spacing {
-            xs: px(30),
-            s: px(31),
-            m: px(32),
-            l: px(33),
-            xl: px(34),
-        },
-        radii: Radii {
-            s: px(40),
-            m: px(41),
-            l: px(42),
-        },
-        focus_ring: FocusRing {
-            colour: c(10),
-            width: px(50),
-            offset: px(51),
-        },
-    }
-}
 
 fn app() -> App {
     let mut app = App::new();
@@ -94,7 +48,9 @@ fn spawn_all(app: &mut App) -> Vec<Entity> {
                 radius: Some(corners[i % 3]),
                 focused: true,
             };
-            app.world_mut().spawn((Node::default(), style)).id()
+            app.world_mut()
+                .spawn((Node::default(), TextCursorStyle::default(), style))
+                .id()
         })
         .collect()
 }
@@ -121,6 +77,9 @@ fn assert_drawn_with(app: &App, entities: &[Entity], t: &Theme) {
             node.border_radius,
             BorderRadius::all(t.radius(s.radius.unwrap()))
         );
+        let caret = e.get::<TextCursorStyle>().unwrap();
+        assert_eq!(caret.color, t.colours.text);
+        assert_eq!(caret.selection_color, t.colours.selection);
         let ring = e.get::<Outline>().unwrap();
         assert_eq!(ring.color, t.focus_ring.colour);
         assert_eq!(ring.width, Val::Px(t.focus_ring.width));
