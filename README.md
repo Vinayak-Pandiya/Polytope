@@ -1,8 +1,10 @@
-# Polytope — M0 Foundation
+# Polytope
 
-The determinism foundation for the Polytope engine. It produces no game, no
-graphics and no world. It produces one guarantee: **identical inputs yield
-bit-identical outputs on every supported platform**, enforced in CI.
+A voxel world engine built on one guarantee: **identical inputs yield bit-identical
+outputs on every supported platform**, enforced in CI. M0 built that foundation; M1, in
+progress, puts a generated, editable, persistent world and a single-player Bevy client on
+top. [`docs/ROADMAP.md`](docs/ROADMAP.md) says what is done, what is open and how to work
+here.
 
 Start with `.claude/SPEC.md` (what), `.claude/PLAN.md` (in what order),
 `.claude/VERIFICATION.md` (when it is done) and `.claude/PROJECT.md` (why the
@@ -22,14 +24,14 @@ shape is what it is).
 | `crates/polytope-sim-core` | Tick loop, entity storage, canonical tree hashing. `no_std` + `alloc`. |
 | `crates/polytope-netsim` | Turmoil-based deterministic network harness. |
 | `crates/polytope-testsim` | Toy simulation, fixed-point and strict-`f64` variants, used only as a subject for the harness. |
-| `crates/polytope-voxel` | M1: voxels, sections, canonical form, section hashing, edits. `no_std` + `alloc`. Skeleton. |
-| `crates/polytope-worldgen` | M1: in-house noise, density pipeline, descriptors, deposits. `no_std` + `alloc`. Skeleton. |
-| `crates/polytope-store` | M1: canonical encoding and the `ChunkStore` trait. Skeleton. |
-| `crates/polytope-mesh` | M1: Surface Nets, LOD, skirts over sampled fields. Skeleton. |
-| `crates/polytope-ui` | M1: widget layer. Skeleton. |
-| `crates/polytope-bridge` | M1: sim thread, channels, snapshots — the only sim/presentation crossing. Skeleton. |
-| `crates/polytope-client` | M1: single-player Bevy client. Skeleton. |
-| `crates/polytope-worldtool` | M1: `gen` / `replay` / `sections` CLI. Skeleton; exits 1 until its subcommands land. |
+| `crates/polytope-voxel` | M1: voxels, sections, canonical form, section hashing, edits. `no_std` + `alloc`. |
+| `crates/polytope-worldgen` | M1: in-house noise, density pipeline, descriptors, deposits. `no_std` + `alloc`. |
+| `crates/polytope-store` | M1: canonical record encoding, the `ChunkStore` trait, redb and in-memory backends. |
+| `crates/polytope-mesh` | M1: Surface Nets, LOD, skirts over sampled fields. |
+| `crates/polytope-ui` | M1: widget layer on Bevy UI. |
+| `crates/polytope-bridge` | M1: sim thread, channels, snapshots — the only sim/presentation crossing. |
+| `crates/polytope-client` | M1: single-player Bevy client. |
+| `crates/polytope-worldtool` | M1: persistence and the world's command line: gate files, saves, inspection, fuzz. |
 | `xtask` | Determinism lint, cross-platform hash comparison, build-environment tooling. |
 
 ## First thing to run on a new machine
@@ -37,6 +39,11 @@ shape is what it is).
 ```bash
 cargo xtask preflight
 ```
+
+Rust comes from [rustup](https://rustup.rs), which installs the pinned compiler by itself.
+On Windows it needs the Visual Studio C++ build tools with a Windows SDK; on Linux, the
+packages in the "Install Bevy's Linux build dependencies" step of
+`.github/workflows/ci.yml`.
 
 It checks that your toolchain matches the pin, that this host has an explicit
 `-C target-cpu`, and that nothing in your environment has overridden the pinned
@@ -59,19 +66,21 @@ cargo xtask fingerprint                     # emit that environment as JSON
 cargo xtask lint-determinism                # source rules, layering, dependency audit
 cargo xtask lint-vocabulary                 # no "chunk" identifiers in mesh/voxel (say "section")
 cargo xtask lint-ui-colours                 # no colour values in polytope-ui (use Theme tokens)
-cargo xtask crossplat-verify                # not implemented yet -- PLAN.md F2
+cargo xtask crossplat-verify --dir <artifacts>  # compare the platforms' M0 replay traces
+
+cargo run -p polytope-client --release                      # the world, seed 42
+cargo run -p polytope-client --release -- --seed 7 --radius 12
+cargo run -p polytope-ui --example gallery                  # the widgets
+cargo run -p polytope-worldtool --release                   # lists its commands; see its README
 
 cargo run -p polytope-testsim -- record --seed 42 --ticks 10000 --out run.log
 cargo run -p polytope-testsim -- replay --log run.log --verify
 cargo run -p polytope-testsim -- hashes --log run.log > hashes.txt
 ```
 
-`crossplat-verify` **exits 1** until PLAN.md F2 lands. That is deliberate: a
-placeholder that exits 0 is the dangerous one, because someone enables the CI
-step to see whether it works, gets a green check from a command with no body, and
-the green-washing is now in CI history looking like coverage. A check that cannot
-fail is worse than no check, since the absence of a check is visible and a check
-that always passes is not.
+In the client: click to capture the mouse (Esc frees it), WASD to walk, Space to jump, F
+to toggle flying (Space up, left Shift down), Tab to switch between the player and a free
+camera.
 
 ## Crate classes
 
@@ -230,8 +239,8 @@ changed — the reference did not.
 
 **Bevy is pinned to exactly `0.19.1`** (`bevy = "=0.19.1"` in the root
 `[workspace.dependencies]`, locked in `Cargo.lock`), default features. Only
-`polytope-client` depends on it. No sim, determinism-relevant or boundary crate
-may reach Bevy, and the lint rejects it if one does. `polytope-bridge` holds the
+`polytope-client` and `polytope-ui` depend on it. No sim, determinism-relevant or
+boundary crate may reach Bevy, and the lint rejects it if one does. `polytope-bridge` holds the
 std channels and the sim thread with no Bevy in it. The client wraps it.
 
 Why 0.19.1 and not 0.20.x: Bevy 0.20 requires rustc 1.97.1, and the toolchain

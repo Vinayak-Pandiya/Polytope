@@ -494,7 +494,8 @@ is the verifier's. All are W1 unless marked.
 ### H-C8 — Worldgen gate gaps (medium, W1 + W7)
 - **State**: (2) is covered: `round_half_even_ties_go_to_even` and
   `quantize_clamps_and_puts_the_surface_on_128` in `density/tests.rs`. (1) the x seam is in
-  the gate set (chunks 0 and 3), the z seam (12↔0) is not and would change the golden. (3)
+  the gate set (chunks 0 and 3), the z seam (12↔0) is not and would change the golden; both are covered
+  by `wraps_across_the_world_seam`, same file. (3)
   and (4) wait for a green macOS release leg.
 - **Problem**: gaps found when C8 was verified. Check and close each: (1) the gate set
   doesn't include a chunk across the wrap seam (chunks 3↔0, 12↔0 per `layout.rs`);

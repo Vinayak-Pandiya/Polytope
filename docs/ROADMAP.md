@@ -602,7 +602,6 @@ Inconsistencies between documents, for a docs pass (owner: engine lead):
 
 - `.claude/PROJECT.md` marks M0 "Complete"; `M0-COMPLETION.md` says engineering is
   complete but not signed off.
-- `README.md` is still titled "Polytope — M0 Foundation".
 - `.claude/CLAUDE.md` lists commands that don't exist yet (§4.2).
 - Spec §3 says a chunk "divides into 32 meshing chunks of 32 voxels"; M1 calls these
   sections (SPEC.md §4 already overrides it). Spec §16's crate list (`polytope-render`,
