@@ -48,13 +48,13 @@
 //! through empty ticks to the head's last tick, which the log must not exceed
 //! (and which can only be past the log if it is the current snapshot's), and its
 //! state root must equal the head's. Ticks on disk are untrusted: a run of empty
-//! ticks longer than [`MAX_EMPTY_GAP`] is [`PersistError::TickGap`], not replayed. A head with no snapshot replays
-//! the whole log from the initial world. No head is "fresh" only if the store is
-//! entirely empty: any snapshot or delta without a head is
-//! [`PersistError::HeadMissing`]. If both slots fail the current slot's error is
-//! returned. Trailing empty ticks after the head's last tick are not in the
-//! log, so [`load_world`] takes the tick to end at; a [`Persister::checkpoint`]
-//! at shutdown makes the saved tick explicit.
+//! ticks longer than [`MAX_EMPTY_GAP`] is [`PersistError::TickGap`], not
+//! replayed. A head with no snapshot replays the whole log from the initial
+//! world. No head is "fresh" only if the store is entirely empty: any snapshot
+//! or delta without a head is [`PersistError::HeadMissing`]. If both slots fail
+//! the current slot's error is returned. Trailing empty ticks after the head's
+//! last tick are not in the log, so [`load_world`] takes the tick to end at; a
+//! [`Persister::checkpoint`] at shutdown makes the saved tick explicit.
 //!
 //! The store keeps the head twice. When the two differ, one was damaged at rest,
 //! and the load decides which: every field of a head is checked by loading with it
