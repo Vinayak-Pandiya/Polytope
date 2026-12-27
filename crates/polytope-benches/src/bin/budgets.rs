@@ -405,10 +405,7 @@ fn main() {
     let whole = resident_mib();
     let (sections, triangles) = (
         h.copies.len(),
-        h.meshes
-            .values()
-            .map(|m| m.3.len() / 3)
-            .sum::<usize>(),
+        h.meshes.values().map(|m| m.3.len() / 3).sum::<usize>(),
     );
     let mesh = h
         .meshes
