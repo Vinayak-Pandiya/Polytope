@@ -218,6 +218,19 @@ before that. A slower machine shows up in the "terrain meshed" row first.
 **Sim tick: the tail is generation.** The slowest ticks, about 1.1 ms, are consistent
 with the first edit in a section having to generate it.
 
+**LOD regions: no §15 row, but the cost blocks the 1 km view (H-LOD).** From E5's tester,
+in Docker on a developer PC with other builds running, two runs of `lod_timing`:
+
+| | Run 1 | Run 2 |
+|---|---|---|
+| Mesh one level 3 region, median | 159 ms | 204 ms |
+| Level 4 | 546 ms | 758 ms |
+| Level 5 | 2,726 ms | 2,078 ms |
+
+Meshing a full 1 km view takes 16 to 23 s on one thread. E5 recovered only 10–25% of the
+LOD build cost. A frame at 60 fps is 16.7 ms, so regions have to be built off the frame
+and reused; the options are in H-LOD, `docs/roadmap/m1-remaining.md`.
+
 ## What each row covers
 
 - **Generate**: every non-uniform section of a 64-column sample, each from a new

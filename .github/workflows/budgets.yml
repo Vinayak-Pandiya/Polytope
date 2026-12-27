@@ -8,13 +8,13 @@ name: Budgets
 on:
   push:
     branches: [feat/h1-budgets]
-    # A push cancels the run before it, and a macOS machine can be long in coming.
     paths-ignore: ['**.md']
   workflow_dispatch:
 
 concurrency:
   group: budgets-${{ github.ref }}
-  cancel-in-progress: true
+  # A newer push must not take the place of a run still waiting for a macOS machine.
+  cancel-in-progress: false
 
 permissions:
   contents: read
