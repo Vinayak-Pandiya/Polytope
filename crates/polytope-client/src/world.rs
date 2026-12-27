@@ -73,6 +73,18 @@ pub struct Streaming {
     pub idle_frames: u32,
     pub sections_loaded: usize,
     pub meshes_built: usize,
+    pub status: SimStatus,
+}
+
+/// What the last tick outputs said about the sim, for the debug overlay.
+#[derive(Default)]
+pub struct SimStatus {
+    pub tick: u64,
+    pub root: [u8; 32],
+    /// Commands rejected since the start.
+    pub rejected: u64,
+    /// Tick and reason of the latest one.
+    pub last_rejection: Option<(u64, String)>,
 }
 
 #[derive(Resource)]
@@ -146,6 +158,12 @@ pub fn pump_bridge(
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
 ) {
     for out in sim.bridge.drain_outputs() {
+        st.status.tick = out.tick;
+        st.status.root = out.world_root;
+        st.status.rejected += out.rejections.len() as u64 + out.rejections_dropped;
+        if let Some(r) = out.rejections.last() {
+            st.status.last_rejection = Some((r.tick, format!("{:?}", r.reason)));
+        }
         for (index, bytes) in &out.dirty_sections {
             match st.world.insert(*index, bytes) {
                 Ok(()) => {

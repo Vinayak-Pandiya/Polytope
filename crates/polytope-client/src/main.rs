@@ -27,6 +27,7 @@ mod camera;
 mod clock;
 mod input;
 mod interp;
+mod ui;
 mod world;
 
 use std::sync::Arc;
@@ -177,6 +178,7 @@ fn main() {
     .init_resource::<input::SentIntent>()
     .insert_resource(ViewRadius(args.radius))
     .init_resource::<Streaming>()
+    .add_plugins(ui::ScreensPlugin)
     .add_systems(
         Startup,
         (world::setup_palette, move |mut commands: Commands| {
