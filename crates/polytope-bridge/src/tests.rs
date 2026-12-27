@@ -38,15 +38,15 @@ impl SectionSource for Floor {
     }
 }
 
-fn floor() -> SourceFactory {
+pub(crate) fn floor() -> SourceFactory {
     Arc::new(|| Box::new(Floor))
 }
 
 #[derive(Default)]
-struct FakeClock(AtomicU64);
+pub(crate) struct FakeClock(AtomicU64);
 
 impl FakeClock {
-    fn set(&self, nanos: u64) {
+    pub(crate) fn set(&self, nanos: u64) {
         self.0.store(nanos, Ordering::SeqCst);
     }
 }
@@ -64,7 +64,7 @@ impl Clock for FakeClock {
 /// *should* take: under load it can be arbitrarily slow, and a fixed sleep
 /// (or a fixed number of virtual ticks) races it. The bound is only a hang
 /// guard (120 s at 1 ms a poll; longer where `sleep(1 ms)` rounds up).
-fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
+pub(crate) fn wait_for(what: &str, mut cond: impl FnMut() -> bool) {
     for _ in 0..120_000 {
         if cond() {
             return;

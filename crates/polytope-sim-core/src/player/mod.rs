@@ -391,6 +391,34 @@ impl CanonicalHash for Player {
     }
 }
 
+impl Player {
+    /// The player whose canonical field bytes (the [`CanonicalHash`] fields) are
+    /// `bytes`. `None` for a wrong length, a flag that is not 0 or 1, or a
+    /// position or velocity that is not finite, which no saved player has.
+    pub fn decode(bytes: &[u8]) -> Option<Player> {
+        let (floats, rest) = bytes.split_at_checked(48)?;
+        let &[x, y, z, jump, fly, on_ground] = rest else {
+            return None;
+        };
+        let mut f = [0.0; 6];
+        for (v, b) in f.iter_mut().zip(floats.chunks_exact(8)) {
+            *v = f64::from_bits(u64::from_le_bytes(b.try_into().ok()?));
+            if !v.is_finite() {
+                return None;
+            }
+        }
+        let flag = |b: u8| (b < 2).then_some(b == 1);
+        Some(Player {
+            pos: [f[0], f[1], f[2]],
+            vel: [f[3], f[4], f[5]],
+            dir: [x, y, z].map(|b| b as i8),
+            jump: flag(jump)?,
+            fly: flag(fly)?,
+            on_ground: flag(on_ground)?,
+        })
+    }
+}
+
 /// The tick system: steps every player against the world's terrain, in
 /// ascending entity id. Does nothing in a world without terrain.
 pub fn step_players(world: &mut World<Player>, _input: &TickInput) {

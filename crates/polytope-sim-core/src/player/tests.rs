@@ -538,3 +538,28 @@ fn movement_commands_round_trip_and_reject_unknown_flags() {
     let bad = crate::TickInput::new(bytes);
     assert!(decode_commands(&bad).is_err());
 }
+
+#[test]
+fn decode_reads_back_exactly_the_canonical_bytes() {
+    let p = Player {
+        pos: [512.3, -0.0, 7.0e-9],
+        vel: [-5.0, 9.0, 0.1],
+        dir: [-127, 0, 90],
+        jump: true,
+        fly: false,
+        on_ground: true,
+    };
+    let bytes = crate::hash::canonical_bytes(&p);
+    let back = Player::decode(&bytes).unwrap();
+    assert_eq!(back, p);
+    assert_eq!(crate::hash::canonical_bytes(&back), bytes);
+
+    assert!(Player::decode(&bytes[1..]).is_none());
+    assert!(Player::decode(&[&bytes[..], &[0]].concat()).is_none());
+    let mut flag = bytes.clone();
+    *flag.last_mut().unwrap() = 2;
+    assert!(Player::decode(&flag).is_none());
+    let mut nan = bytes;
+    nan[..8].copy_from_slice(&f64::NAN.to_bits().to_le_bytes());
+    assert!(Player::decode(&nan).is_none());
+}
