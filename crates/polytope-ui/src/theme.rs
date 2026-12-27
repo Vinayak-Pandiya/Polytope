@@ -190,6 +190,7 @@ pub struct Style {
 
 /// Resolves every [`Style`] in `PostUpdate`, before layout, so a change made this
 /// frame is drawn this frame.
+#[derive(Default)]
 pub struct ThemePlugin;
 
 impl Plugin for ThemePlugin {

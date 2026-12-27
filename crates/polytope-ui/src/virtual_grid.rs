@@ -59,6 +59,7 @@ struct Pool {
     items: Vec<Entity>,
 }
 
+#[derive(Default)]
 pub struct VirtualGridPlugin;
 
 impl Plugin for VirtualGridPlugin {

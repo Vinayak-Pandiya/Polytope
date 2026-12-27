@@ -57,6 +57,7 @@ pub struct Dismiss {
 #[derive(Component)]
 struct ReturnFocus(Option<Entity>);
 
+#[derive(Default)]
 pub struct FocusPlugin;
 
 impl Plugin for FocusPlugin {

@@ -63,6 +63,7 @@ pub fn text_input(node: Node, text: &str, lines: u16) -> impl Bundle {
     )
 }
 
+#[derive(Default)]
 pub struct TextInputPlugin;
 
 impl Plugin for TextInputPlugin {

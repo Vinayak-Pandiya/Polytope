@@ -15,3 +15,14 @@ pub mod scroll;
 pub mod text_input;
 pub mod theme;
 pub mod virtual_grid;
+
+bevy::app::plugin_group! {
+    /// Every widget and the theming, for an app that has `DefaultPlugins`.
+    pub struct WidgetPlugins {
+        theme:::ThemePlugin,
+        scroll:::ScrollPlugin,
+        virtual_grid:::VirtualGridPlugin,
+        text_input:::TextInputPlugin,
+        focus:::FocusPlugin,
+    }
+}

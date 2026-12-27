@@ -96,6 +96,7 @@ pub fn scrollbar(track: Node, area: Entity, axis: ScrollAxis, min_length: f32) -
 #[derive(Resource, Default)]
 pub(crate) struct DragScrolled(pub bool);
 
+#[derive(Default)]
 pub struct ScrollPlugin;
 
 impl Plugin for ScrollPlugin {
