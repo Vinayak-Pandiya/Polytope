@@ -116,7 +116,20 @@ jobs:
         run: cargo build --locked --workspace ${{ matrix.profile == 'release' && '--release' || '' }}
 
       - name: Test
-        run: cargo test --locked --workspace ${{ matrix.profile == 'release' && '--release' || '' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --no-fail-fast ${{ matrix.profile == 'release' && '--release' || '' }} 2>&1 | tee test.log
+
+      # Which test failed, and its assertion, on the run's summary page: the log
+      # of a leg is tens of thousands of lines and needs a login to open.
+      - name: Name the failed tests
+        if: failure() && hashFiles('test.log') != ''
+        run: |
+          {
+            grep -E '^test .* FAILED$' test.log || true
+            grep -E -A4 "^thread '.*panicked at" test.log || true
+          } | head -c 3000 | tr -d '\r' | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }' > failed.txt
+          echo "::error title=${{ matrix.triple }} ${{ matrix.profile }}::$(cat failed.txt)"
 
       - name: Environment fingerprint
         run: |
@@ -141,6 +154,9 @@ jobs:
 
       - name: Vocabulary lint (PLAN.md A4)
         run: cargo run --locked --release --quiet --package xtask -- lint-vocabulary
+
+      - name: UI colour lint (PLAN.md G6)
+        run: cargo run --locked --release --quiet --package xtask -- lint-ui-colours
 
       # ---------------------------------------------------------------------
       # PLAN.md F1 -- the cross-platform gate artifact.
@@ -222,7 +238,9 @@ jobs:
       - name: Save gate files (PLAN.md D5)
         if: matrix.profile == 'release'
         run: |
-          cargo run --locked --release --quiet -p polytope-worldtool --             save-gate --out-dir save-${{ matrix.triple }}
+          set -euo pipefail
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            save-gate --out-dir save-${{ matrix.triple }}
 
       - name: Upload the save gate files (PLAN.md D5)
         if: matrix.profile == 'release'
@@ -308,16 +326,25 @@ jobs:
 
       - name: Guard -- every platform uploaded its save
         run: |
-          count=$(find save-artifacts -name 'save.ptsave' | wc -l)
-          echo "found $count save(s)"
-          if [ "$count" -ne 3 ]; then
-            echo "expected 3 saves (one per platform), found $count." >&2
-            exit 1
-          fi
+          set -euo pipefail
+          # By name, not by count: a duplicated or renamed upload keeps the
+          # count at 3 while a platform goes unchecked.
+          failed=0
+          for triple in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            for file in save.ptsave save-report.txt; do
+              if [ ! -s "save-artifacts/save-$triple/$file" ]; then
+                echo "missing or empty: save-$triple/$file. A missing artifact is a failed upload, not a pass." >&2
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
 
       - name: Load every save here and compare (PLAN.md D5)
         run: |
-          cargo run --locked --release --quiet -p polytope-worldtool --             save-verify --dir save-artifacts --expect-platforms 3 --golden
+          set -euo pipefail
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            save-verify --dir save-artifacts --expect-platforms 3 --golden
 
   # ---------------------------------------------------------------------------
   # PLAN.md F2 and F3 -- the cross-platform replay gate.

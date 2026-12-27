@@ -59,6 +59,7 @@ fn conformance<S: ChunkStore>(mut s: S) {
         Some(&b"slot1"[..])
     );
     assert_eq!(s.get_head(1).unwrap().as_deref(), Some(&b"h"[..]));
+    assert_eq!(s.get_head_copy(1), s.get_head(1), "written twice");
     assert_eq!(s.get_head(2).unwrap(), None);
     s.put_head(1, b"lost");
     s.put_snapshot(1, 2, b"bad");
@@ -180,26 +181,36 @@ fn redb_reopen_reads_identical_bytes() {
     assert_eq!(s.chunks().unwrap(), [4]);
 }
 
+/// Versions 1 and 2 are the layouts before the head copies; 99 is a newer build's.
+/// A refused file keeps its version, so opening it twice does not adopt it.
 #[test]
-fn redb_rejects_unknown_layout_version() {
+fn redb_refuses_every_other_layout_version() {
     use redb::{Database, TableDefinition};
-    let f = TempFile::new();
-    drop(RedbStore::open(&f.0).unwrap());
-    {
-        let db = Database::create(&f.0).unwrap();
-        let t = db.begin_write().unwrap();
+    for version in [1u8, 2, 99] {
+        let f = TempFile::new();
         {
-            let mut m = t
-                .open_table(TableDefinition::<&[u8], &[u8]>::new("meta"))
-                .unwrap();
-            m.insert(b"layout".as_slice(), [99u8].as_slice()).unwrap();
+            let db = Database::create(&f.0).unwrap();
+            let t = db.begin_write().unwrap();
+            {
+                let mut m = t
+                    .open_table(TableDefinition::<&[u8], &[u8]>::new("meta"))
+                    .unwrap();
+                m.insert(b"layout".as_slice(), [version].as_slice())
+                    .unwrap();
+            }
+            t.commit().unwrap();
         }
-        t.commit().unwrap();
+        for _ in 0..2 {
+            let e = RedbStore::open(&f.0).err().expect("refused");
+            assert_eq!(e, StoreError::LayoutVersion(version));
+            let text = e.to_string();
+            assert!(
+                text.contains(&format!("layout version {version}")),
+                "{text}"
+            );
+            assert!(text.contains("start a new world"), "{text}");
+        }
     }
-    assert!(matches!(
-        RedbStore::open(&f.0),
-        Err(StoreError::LayoutVersion(99))
-    ));
 }
 
 #[test]
@@ -288,6 +299,7 @@ fn observe<S: ChunkStore>(s: &S) -> Vec<String> {
             out.push(format!("{:?}", s.get_snapshot(c, slot)));
         }
         out.push(format!("{:?}", s.get_head(c)));
+        out.push(format!("{:?}", s.get_head_copy(c)));
         out.push(format!("{:?}", s.deltas_from(c, 0)));
         out.push(format!("{:?}", s.deltas_from(c, 17)));
     }

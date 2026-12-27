@@ -16,8 +16,9 @@
 //! * the **parent** (this test) spawns a child per iteration on the SAME file
 //!   (so sessions resume across crashes), waits for a trigger line, spins a
 //!   random log-uniform number of iterations, `kill()`s it (`TerminateProcess`),
-//!   then loads the file itself and requires the root to be the last committed
-//!   state or the one in flight. The next child must load that same root.
+//!   then loads the file itself, half the time through a flipped bit in one of
+//!   the two heads, and requires the root to be the last committed state or the
+//!   one in flight. The next child must load that same root.
 //!
 //! Release only (`#[ignore]` in debug): a debug child is too slow to cover
 //! many windows. `PT_CRASH_ITERS` / `PT_CRASH_SEED` override the defaults.
@@ -31,6 +32,7 @@ use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
 
+use super::integrity_tests::DamagedHead;
 use super::tests::{CHUNK, Faulty, Rng, input_at, setup};
 use super::*;
 use crate::persist::tests::{descriptor, ore_voxels};
@@ -157,6 +159,7 @@ fn killing_the_process_at_random_points_never_yields_a_third_state() {
         (0u32, 0u32, 0u64, 0u64);
     // What the next child must report having loaded: the survivor's state.
     let mut expect_start = None;
+    let mut damaged = 0u32;
 
     for it in 0..iters {
         let tag = format!("seed {seed} iteration {it}");
@@ -261,6 +264,10 @@ fn killing_the_process_at_random_points_never_yields_a_third_state() {
 
         // Load the survivor.
         let store = RedbStore::open(&path).unwrap_or_else(|e| panic!("{tag}: reopen: {e}"));
+        // Half the time with a random bit of the head record or its copy flipped.
+        let mut store = DamagedHead::new(store, rng.next().is_multiple_of(2), 0);
+        store.bit = (rng.next().is_multiple_of(2)).then(|| rng.next() as usize % 2048);
+        damaged += u32::from(store.bit.is_some());
         let p = Persister::new(store, CHUNK, d.clone(), setup(&d, ore[0]), 0);
         let loaded = p.load(None).unwrap_or_else(|e| {
             panic!("{tag}: load failed: {e:?} (last window {})", window(&lines))
@@ -289,7 +296,7 @@ fn killing_the_process_at_random_points_never_yields_a_third_state() {
         "CRASH REPORT seed {seed}: {iters} kills, {checkpoints} checkpoints completed, max committed tick {max_tick}"
     );
     println!(
-        "  survivors: {at_committed} at last committed state, {at_pending} at in-flight state, 0 third states, 0 failed loads"
+        "  survivors: {at_committed} at last committed state, {at_pending} at in-flight state, 0 third states, 0 failed loads; {damaged} loaded with a damaged head"
     );
     for (w, n) in &windows {
         println!("  kills {n:4}  {w}");
