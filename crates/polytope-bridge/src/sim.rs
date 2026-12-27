@@ -75,11 +75,12 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::thread::JoinHandle;
 
 use polytope_sim_core::{
-    Actor, EntityId, Hash, InputCommand, Player, Rejection, Schedule, System, VoxelCoord, World,
-    advance_tick, apply_edits, encode_commands, step_players, tick_to_nanos,
+    Actor, EntityId, Hash, InputCommand, Player, Rejection, Schedule, VoxelCoord, World,
+    advance_tick, encode_commands, tick_to_nanos,
 };
 use polytope_voxel::SectionIndex;
 use polytope_worldtool::persister::Setup;
+use polytope_worldtool::replay::PLAYER_SCHEDULE;
 
 use crate::save::{self, Save, SaveRequest, SaveStatus, Status};
 use crate::source::{Leaves, SourceFactory, build_table};
@@ -381,8 +382,8 @@ impl Drop for Bridge {
     }
 }
 
-static SYSTEMS: [System<Player>; 2] = [apply_edits::<Player>, step_players];
-const SCHEDULE: Schedule<Player> = Schedule::new(&SYSTEMS);
+/// The replay of a recorded session runs the same one (PLAN.md F6).
+const SCHEDULE: Schedule<Player> = PLAYER_SCHEDULE;
 
 /// Generated sections finished by workers, awaiting delivery.
 type Arrived = Mutex<Vec<(SectionIndex, Arc<[u8]>)>>;

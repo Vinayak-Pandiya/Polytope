@@ -167,6 +167,22 @@ impl SectionSource for Cached {
     }
 }
 
+/// A bare world over `descriptor`'s worldgen, whose `leaves` (`leaves_of`) are
+/// already known.
+pub(crate) fn cached_world<C>(
+    seed: u64,
+    descriptor: &ChunkDescriptor,
+    leaves: &Arc<Vec<Hash>>,
+) -> World<C> {
+    World::with_terrain(
+        seed,
+        Box::new(Cached {
+            sections: WorldgenSections::new(descriptor),
+            leaves: leaves.clone(),
+        }),
+    )
+}
+
 /// Ore voxels (chunk coordinates) of the first ore-bearing section in the
 /// middle rows of the chunk, scan order.
 fn ore_voxels(d: &ChunkDescriptor) -> Result<Vec<VoxelCoord>, String> {
@@ -281,13 +297,7 @@ impl Fixture {
     }
 
     fn fresh(descriptor: &ChunkDescriptor, leaves: &Arc<Vec<Hash>>) -> World<Digger> {
-        World::with_terrain(
-            SAVE_SEED,
-            Box::new(Cached {
-                sections: WorldgenSections::new(descriptor),
-                leaves: leaves.clone(),
-            }),
-        )
+        cached_world(SAVE_SEED, descriptor, leaves)
     }
 
     fn setup(&self) -> Setup<Digger> {
@@ -509,17 +519,17 @@ pub fn import<S: ChunkStore>(
 /// A scratch directory under `work`, removed on drop, so an error leaves nothing
 /// behind either. Bind it before the store in it: Windows cannot remove an open
 /// file, and locals drop in reverse order.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(PathBuf);
 
 impl Scratch {
-    fn new(work: &Path, name: &str) -> Result<Self, String> {
+    pub(crate) fn new(work: &Path, name: &str) -> Result<Self, String> {
         let dir = work.join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         Ok(Self(dir))
     }
 
-    fn open(&self) -> Result<RedbStore, String> {
+    pub(crate) fn open(&self) -> Result<RedbStore, String> {
         RedbStore::open(self.0.join("store.redb")).map_err(|e| e.to_string())
     }
 }
@@ -596,7 +606,7 @@ fn load_export(
 pub const REPORT_FILE: &str = "save-report.txt";
 pub const EXPORT_FILE: &str = "save.ptsave";
 
-fn find(dir: &Path, name: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
+pub(crate) fn find(dir: &Path, name: &str, out: &mut Vec<PathBuf>) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
         let p = entry.map_err(|e| e.to_string())?.path();
         if p.is_dir() {

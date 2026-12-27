@@ -35,13 +35,15 @@ mod target;
 mod ui;
 mod world;
 
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, save_to_disk};
 use polytope_bridge::{
-    Bridge, BridgeConfig, Clock, DEFAULT_WORLD, SaveMode, VoxelCoord, worldgen_source,
+    Bridge, BridgeConfig, Clock, DEFAULT_WORLD, Header, Recorder, SaveMode, VoxelCoord,
+    worldgen_source,
 };
 
 use camera::{CameraMode, FlyCamera};
@@ -50,7 +52,7 @@ use world::{Sim, Streaming, ViewRadius};
 
 const USAGE: &str = "usage: polytope-client [--save DIR] [--seed N] [--chunk K] [--radius SECTIONS] \
      [--cam X,Y,Z,YAW_DEG,PITCH_DEG] [--spawn X,Y,Z] [--demo-step] [--demo-edit STEPS] \
-     [--after SECS] [--screenshot FILE.png]";
+     [--after SECS] [--screenshot FILE.png] [--record FILE.log]";
 
 struct Args {
     /// The directory the world is saved in: loaded if it holds one, else a new world.
@@ -68,6 +70,8 @@ struct Args {
     /// Earliest screenshot, seconds after start.
     after: f32,
     screenshot: Option<String>,
+    /// Write the session's input log here (`worldtool replay --log` reads it).
+    record: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -83,6 +87,7 @@ fn parse_args() -> Result<Args, String> {
         demo_edit: None,
         after: 0.0,
         screenshot: None,
+        record: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -101,6 +106,7 @@ fn parse_args() -> Result<Args, String> {
                 a.spawn = v.try_into().map_err(|_| bad("spawn (want 3 integers)"))?;
             }
             "--screenshot" => a.screenshot = Some(val()?),
+            "--record" => a.record = Some(val()?),
             "--cam" => {
                 let v: Vec<f32> = val()?.split(',').filter_map(|s| s.parse().ok()).collect();
                 a.cam = v.try_into().map_err(|_| bad("camera (want 5 numbers)"))?;
@@ -109,6 +115,27 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+/// `--record`: the log of the session's applied inputs. Dropping it ends the log.
+#[derive(Resource)]
+struct Recording(Recorder<File>);
+
+fn start_recording(args: &Args, sim: &Sim, spawn: VoxelCoord) -> Result<Option<Recording>, String> {
+    let Some(path) = &args.record else {
+        return Ok(None);
+    };
+    if sim.bridge.first_tick() != 0 {
+        return Err("--record needs a new world, and this save was loaded".into());
+    }
+    let header = Header {
+        seed: args.seed.unwrap_or(DEFAULT_WORLD.0),
+        chunk: args.chunk.unwrap_or(DEFAULT_WORLD.1),
+        players: vec![spawn],
+    };
+    // `create_new`: an earlier recording is not overwritten.
+    let file = File::create_new(path).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Some(Recording(Recorder::new(file, &header)?)))
 }
 
 /// `--screenshot`: save once loading has been idle for a while, then exit.
@@ -195,6 +222,14 @@ fn main() -> AppExit {
         std::process::exit(1);
     });
 
+    let recording = match start_recording(&args, &sim, spawn) {
+        Ok(recording) => recording,
+        Err(why) => {
+            eprintln!("error: {why}");
+            return AppExit::error();
+        }
+    };
+
     let [x, y, z, yaw, pitch] = args.cam;
     let mut app = App::new();
     app.add_plugins(DefaultPlugins.set(WindowPlugin {
@@ -267,6 +302,9 @@ fn main() -> AppExit {
         )
             .chain(),
     );
+    if let Some(recording) = recording {
+        app.insert_resource(recording);
+    }
     if args.demo_step {
         app.init_resource::<input::DemoStep>()
             .add_systems(Update, input::demo_step.after(world::pump_bridge));
