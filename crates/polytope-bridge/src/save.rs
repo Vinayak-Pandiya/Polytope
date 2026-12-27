@@ -68,8 +68,8 @@ pub struct SaveRequest {
     pub spawn: VoxelCoord,
 }
 
-/// Seed and chunk of a new world that names none.
-const DEFAULT_WORLD: (u64, u32) = (42, 0);
+/// Seed and initial-world chunk of a new world that names none.
+pub const DEFAULT_WORLD: (u64, u32) = (42, 0);
 
 /// How saving is going.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
