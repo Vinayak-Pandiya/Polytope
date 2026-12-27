@@ -446,3 +446,32 @@ fn the_game_gets_no_input_while_a_menu_is_open() {
     ui.settle();
     assert!(!still(&ui), "and walking works again");
 }
+
+/// Both at their fullest: a rejection adds a line to each.
+#[test]
+fn the_hud_and_the_debug_overlay_do_not_cover_each_other() {
+    let mut ui = game();
+    ui.app
+        .init_resource::<edit::Hud>()
+        .add_systems(Update, edit::hud_text);
+    let w = ui.app.world_mut();
+    w.run_system_cached(edit::setup_hud).unwrap();
+    let mut hud = w.resource_mut::<edit::Hud>();
+    hud.message = "Rejected: out of reach".into();
+    hud.at = f32::MAX;
+    w.resource_mut::<Streaming>().status.last_rejection = Some((1, "OutOfReach".into()));
+    ui.settle();
+    let w = ui.app.world_mut();
+    let rect = |(node, at): (&ComputedNode, &UiGlobalTransform)| {
+        Rect::from_center_size(at.translation, node.size)
+    };
+    let mut huds = w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<edit::HudText>>();
+    let hud = rect(huds.single(w).unwrap());
+    let mut overlays =
+        w.query_filtered::<(&ComputedNode, &UiGlobalTransform), With<super::debug::Overlay>>();
+    let overlay = rect(overlays.single(w).unwrap());
+    assert!(hud.height() > 40.0 && overlay.height() > 40.0, "laid out");
+    assert!(hud.intersect(overlay).is_empty(), "{hud:?} {overlay:?}");
+    let window = Rect::new(0.0, 0.0, 800.0, 600.0);
+    assert!(window.contains(hud.min) && window.contains(hud.max));
+}
