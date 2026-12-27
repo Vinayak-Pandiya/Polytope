@@ -215,6 +215,22 @@ fn redb_refuses_every_other_layout_version() {
     }
 }
 
+#[test]
+fn reading_changes_nothing_and_cannot_write() {
+    let f = TempFile::new();
+    let mut s = RedbStore::open(&f.0).unwrap();
+    s.append_delta(1, 5, b"five");
+    s.commit().unwrap();
+    drop(s);
+    let before = std::fs::read(&f.0).unwrap();
+    let mut s = RedbStore::open_to_read(&f.0).unwrap();
+    assert_eq!(s.deltas_from(1, 0).unwrap(), [(5, b"five".to_vec())]);
+    s.append_delta(1, 6, b"six");
+    assert!(s.commit().is_err());
+    drop(s);
+    assert!(std::fs::read(&f.0).unwrap() == before);
+}
+
 /// A file that is not a save, or only part of one, is an error, not a panic, and
 /// keeps every byte.
 #[test]
@@ -234,7 +250,11 @@ fn redb_refuses_damaged_and_foreign_files_untouched() {
     s.commit().unwrap();
     drop(s);
     let whole = std::fs::read(&f.0).unwrap();
-    for cut in [1, 100, 4096, 5000, whole.len() / 2, whole.len() - 1] {
+    let even = (1..40).map(|i| whole.len() / 40 * i);
+    for cut in [1, 100, 4096, 5000, whole.len() - 1]
+        .into_iter()
+        .chain(even)
+    {
         std::fs::write(&f.0, &whole[..cut]).unwrap();
         refused(&f, &format!("cut to {cut} of {}", whole.len()));
     }

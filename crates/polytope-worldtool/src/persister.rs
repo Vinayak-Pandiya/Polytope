@@ -71,12 +71,12 @@
 //! As the rest of this crate. The store sees opaque bytes only.
 
 use polytope_sim_core::{Hash, Schedule, TICK_HZ, TickInput, World, advance_tick};
+/// The backend saves use, so the bridge needs no edge to the store crate.
+pub use polytope_store::RedbStore;
 use polytope_store::{
     ChunkKey, ChunkStore, DeltaRecord, Head, LastCommit, SNAPSHOT_SLOTS, SlotRef, Snapshot,
     StoreError,
 };
-/// The backend saves use, so the bridge needs no edge to the store crate.
-pub use polytope_store::RedbStore;
 use polytope_voxel::section_leaf_hash;
 use polytope_worldgen::ChunkDescriptor;
 use polytope_worldgen::layout::initial_chunk;
