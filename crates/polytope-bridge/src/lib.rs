@@ -18,7 +18,6 @@ pub mod present;
 
 mod sim;
 mod source;
-mod view;
 mod world;
 
 pub use polytope_sim_core::{
@@ -27,7 +26,6 @@ pub use polytope_sim_core::{
 };
 pub use polytope_voxel::SectionIndex;
 pub use source::SourceFactory;
-pub use view::VoxelView;
 pub use world::{empty_source, worldgen_source};
 
 pub use sim::{

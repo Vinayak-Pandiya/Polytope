@@ -644,6 +644,9 @@ fn region_field_equals_the_independent_mean_field() {
         let (d, m) = lod::region_field(&r, terrain_section);
         assert!(d == want_d, "level {} density", r.level);
         assert!(m == want_m, "level {} material", r.level);
+        if r.level >= mips::FIRST {
+            assert_mips_match(&r, &(d, m));
+        }
         let vs = r.voxel_size();
         let want = surface_nets_owned(
             &Field {
@@ -662,6 +665,38 @@ fn region_field_equals_the_independent_mean_field() {
         assert!(got == want, "level {} mesh", r.level);
         let mats: std::collections::BTreeSet<_> = want_m.iter().collect();
         println!("level {}: materials {}", r.level, mats.len());
+    }
+}
+
+/// The field assembled from per-section downsamples is the one read voxel by
+/// voxel, bit for bit.
+fn assert_mips_match(r: &LodRegion, want: &(Vec<f32>, Vec<u16>)) {
+    let kept: BTreeMap<[i64; 3], mips::Mips> = (-1..=r.sections() + 1)
+        .flat_map(|y| (-1..=r.sections() + 1).map(move |z| (y, z)))
+        .flat_map(|(y, z)| (-1..=r.sections() + 1).map(move |x| [x, y, z]))
+        .map(|d| [0, 1, 2].map(|i| r.min[i] + d[i]))
+        .filter_map(|p| Some((p, mips::Mips::new(terrain_section(p)?))))
+        .collect();
+    let got = mips::mip_field(r, |p| kept.get(&p));
+    assert!(got == *want, "level {} downsamples", r.level);
+}
+
+/// Levels 4 and 5 too, against `region_field` (itself checked against the
+/// definition up to level 3 above).
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "minutes in debug (worldgen and meshing); run with --release"
+)]
+fn downsamples_give_the_same_field_at_every_level() {
+    for (level, min) in [
+        (2, [0, 12, 8]),
+        (3, [0, 16, 8]),
+        (4, [0, 0, 0]),
+        (5, [0, 0, 0]),
+    ] {
+        let r = LodRegion { level, min };
+        assert_mips_match(&r, &lod::region_field(&r, terrain_section));
     }
 }
 
@@ -1006,7 +1041,12 @@ impl RegionMeshes {
 /// Per camera: select, mesh with skirts, then rays from the camera to points
 /// two voxels (of the leaf there) under the true surface, at random and on
 /// skirted faces; the first thing hit must be a front face or a skirt.
-fn ray_holes(w: &World, cams: &[(V3, Option<V3>)], seed: u64) -> (usize, usize, Vec<String>) {
+fn ray_holes(
+    w: &World,
+    cams: &[(V3, Option<V3>)],
+    seed: u64,
+    rays_each: usize,
+) -> (usize, usize, Vec<String>) {
     let open = SectionBox {
         min: [-100_000, 0, -100_000],
         max: [100_000, BAND, 100_000],
@@ -1045,7 +1085,7 @@ fn ray_holes(w: &World, cams: &[(V3, Option<V3>)], seed: u64) -> (usize, usize, 
         };
         let mut targets: Vec<(V3, bool)> = fixed.into_iter().map(|q| (q, true)).collect();
         let mut tries = 0;
-        while targets.len() < 300 && tries < 20_000 {
+        while targets.len() < rays_each && tries < 60 * rays_each {
             tries += 1;
             let seam = targets.len() % 2 == 1;
             let (mut x, mut z) = (
@@ -1100,7 +1140,7 @@ fn ray_holes(w: &World, cams: &[(V3, Option<V3>)], seed: u64) -> (usize, usize, 
 }
 
 fn assert_no_holes(w: &World, cams: &[(V3, Option<V3>)], name: &str) {
-    let (rays, seam, holes) = ray_holes(w, cams, 5);
+    let (rays, seam, holes) = ray_holes(w, cams, 5, 300);
     println!(
         "{name}: {} cameras, {rays} rays ({seam} at seams), {} holes",
         cams.len(),
@@ -1160,4 +1200,38 @@ fn course_has_no_seam_holes() {
         ([850.0, 30.0, 300.0], None),
     ];
     assert_no_holes(&w, &cams, "course");
+}
+
+/// The scripted camera sweep of `VERIFICATION.md` 1.7: a grid of cameras over
+/// the course and over terrain, from just above the ground to high up.
+/// `SWEEP=n` cameras per world, `RAYS=n` rays per camera.
+#[test]
+#[ignore = "report: cargo test -p polytope-bridge --release lod_camera_sweep -- --ignored --nocapture"]
+fn lod_camera_sweep() {
+    let env = |name, default| {
+        std::env::var(name).map_or(default, |v| v.parse().expect("a number"))
+    };
+    let (n, rays_each): (usize, usize) = (env("SWEEP", 40), env("RAYS", 300));
+    let mut total = 0;
+    for (name, w) in [
+        ("course", World::from_fn(course)),
+        ("terrain 42", World::terrain(42)),
+    ] {
+        let mut rng = Lcg(99);
+        let cams: Vec<(V3, Option<V3>)> = (0..n)
+            .map(|i| {
+                let up = [3.0, 12.0, 40.0, 120.0][i % 4];
+                (([rng.next() * 1000.0, up, rng.next() * 1000.0]), None)
+            })
+            .collect();
+        for (i, chunk) in cams.chunks(4).enumerate() {
+            let (rays, seam, holes) = ray_holes(&w, chunk, 1000 + i as u64, rays_each);
+            println!(
+                "{name} {i}: {rays} rays ({seam} at seams), {} holes {holes:#?}",
+                holes.len()
+            );
+            total += holes.len();
+        }
+    }
+    println!("{total} holes");
 }

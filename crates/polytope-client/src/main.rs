@@ -17,9 +17,10 @@
 //! `Instant`-backed clock ([`clock`]); Bevy's `Time` is used only for camera
 //! movement. Per frame (`Update`, chained): `pump_bridge` drains tick outputs
 //! (decoding section copies, queueing remeshes, recording entity snapshots),
-//! `request_sections` streams the surface band around the camera,
-//! `remesh` meshes every edited section and a bounded number of streamed ones
-//! ([`dirty`]), `relight` takes the separate light path, and
+//! `request_sections` keeps the surface band around the camera loaded,
+//! `remesh` picks LOD regions ([`lod`]) and meshes every edited one and a
+//! bounded number of others ([`dirty`]), `relight` takes the separate light
+//! path, and
 //! `interpolate_entities` places entity markers by the sim's timeline
 //! ([`interp`]), and `follow_player` puts the camera behind the player.
 //! `player_input` turns keys into integer `Move` commands ([`input`]). No sim state lives in the ECS (invariant 9): meshes and
@@ -31,6 +32,7 @@ mod dirty;
 mod edit;
 mod input;
 mod interp;
+mod lod;
 mod target;
 mod ui;
 mod world;
@@ -68,7 +70,8 @@ fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         seed: 42,
         chunk: 0,
-        radius: 8,
+        // 1 km (SPEC.md 9.4).
+        radius: 32,
         // Mid-chunk, above the surface band, looking over the terrain.
         cam: [512.0, 140.0, 600.0, 0.0, -25.0],
         spawn: [512, 150, 600],
