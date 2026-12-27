@@ -1,11 +1,9 @@
 //! `PLAN.md` G4 acceptance: a styled paragraph with inline icons, wrapping
 //! correctly.
 
-mod common;
-
+use crate::common::{Ui, theme};
 use bevy::prelude::*;
 use bevy::ui::UiGlobalTransform;
-use common::{Ui, theme};
 use polytope_ui::rich_text::*;
 use polytope_ui::theme::*;
 

@@ -1,15 +1,13 @@
 //! `PLAN.md` G3: single and multi-line, cursor, selection, clipboard, IME. The IME
 //! part here is the messages an IME sends, not a real one: that needs a person.
 
-mod common;
-
+use crate::common::Ui;
 use bevy::clipboard::Clipboard;
 use bevy::input::ButtonState::{Pressed, Released};
 use bevy::input::keyboard::Key;
 use bevy::prelude::*;
 use bevy::text::EditableText;
 use bevy::window::{Ime, PrimaryWindow};
-use common::Ui;
 use polytope_ui::text_input::*;
 
 #[derive(Resource, Default)]

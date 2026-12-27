@@ -1,12 +1,10 @@
 //! `PLAN.md` G2 acceptance: 10,000 items, only the visible rows instantiated.
 
-mod common;
-
 use std::collections::BTreeMap;
 
+use crate::common::Ui;
 use bevy::input::mouse::MouseScrollUnit::Pixel;
 use bevy::prelude::*;
-use common::Ui;
 use polytope_ui::scroll::ScrollPlugin;
 use polytope_ui::virtual_grid::*;
 

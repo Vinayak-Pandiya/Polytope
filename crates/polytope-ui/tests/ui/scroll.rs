@@ -1,11 +1,9 @@
 //! `PLAN.md` G1 acceptance: nested scrolling, clipping, wheel and drag.
 
-mod common;
-
+use crate::common::Ui;
 use bevy::input::mouse::MouseScrollUnit::{Line, Pixel};
 use bevy::prelude::*;
 use bevy::ui::{ComputedNode, ScrollPosition, UiGlobalTransform};
-use common::Ui;
 use polytope_ui::scroll::*;
 
 fn sized(width: f32, height: f32) -> Node {

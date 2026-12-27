@@ -2,11 +2,9 @@
 //! Outside `src/` because a token set is made of the colours the crate itself may
 //! not contain.
 
-mod common;
-
+use crate::common::theme;
 use bevy::prelude::*;
 use bevy::text::TextCursorStyle;
-use common::theme;
 use polytope_ui::theme::*;
 
 const PAINTS: [Paint; 10] = [

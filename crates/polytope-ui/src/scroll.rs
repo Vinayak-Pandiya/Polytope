@@ -17,7 +17,7 @@
 //! experimental, which spec section 17 excludes for this layer.
 
 use bevy::input::mouse::MouseScrollUnit;
-use bevy::picking::events::{Drag, Pointer, Scroll};
+use bevy::picking::events::{Drag, Pointer, Press, Scroll};
 use bevy::picking::pointer::PointerButton;
 use bevy::prelude::*;
 use bevy::ui::{ScrollPosition, UiScale, UiSystems};
@@ -91,11 +91,18 @@ pub fn scrollbar(track: Node, area: Entity, axis: ScrollAxis, min_length: f32) -
     )
 }
 
+/// Whether the current press has scrolled something by dragging, so that letting go
+/// over a widget is not taken for a click on it.
+#[derive(Resource, Default)]
+pub(crate) struct DragScrolled(pub bool);
+
 pub struct ScrollPlugin;
 
 impl Plugin for ScrollPlugin {
     fn build(&self, app: &mut App) {
-        app.add_observer(on_wheel)
+        app.init_resource::<DragScrolled>()
+            .add_observer(on_press)
+            .add_observer(on_wheel)
             .add_observer(on_drag)
             .add_systems(PostUpdate, place_thumbs.before(UiSystems::Prepare));
     }
@@ -158,12 +165,17 @@ fn on_wheel(mut wheel: On<Pointer<Scroll>>, mut areas: Areas) {
     }
 }
 
+fn on_press(_: On<Pointer<Press>>, mut dragged: ResMut<DragScrolled>) {
+    dragged.0 = false;
+}
+
 fn on_drag(
     mut drag: On<Pointer<Drag>>,
     mut areas: Areas,
     thumbs: Query<(&ScrollThumb, &ComputedNode, &ChildOf)>,
     nodes: Query<&ComputedNode>,
     scale: Res<UiScale>,
+    mut dragged: ResMut<DragScrolled>,
 ) {
     if drag.event.button != PointerButton::Primary {
         return;
@@ -181,6 +193,7 @@ fn on_drag(
         }
         drag.propagate(false);
     } else if let Some(left) = scroll_by(&mut areas, target, -moved) {
+        dragged.0 |= left != -moved;
         // The content follows the pointer.
         drag.event_mut().event.delta = -left * scale.0;
         if left == Vec2::ZERO {

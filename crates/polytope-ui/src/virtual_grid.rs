@@ -19,6 +19,7 @@
 //! shortcut: items have one size; variable sizes need a prefix-sum of extents, when
 //! a screen wants them.
 
+use bevy::input_focus::{FocusCause, InputFocus};
 use bevy::prelude::*;
 use bevy::ui::{ScrollPosition, UiSystems};
 
@@ -111,6 +112,7 @@ fn recycle(
     mut grids: Grids,
     mut nodes: Query<&mut Node>,
     indices: Query<&ItemIndex>,
+    mut focus: ResMut<InputFocus>,
 ) {
     for (entity, grid, computed, position, mut pool) in &mut grids {
         if grid.item.min_element() <= 0.0 {
@@ -140,6 +142,11 @@ fn recycle(
             let index = first + (slot + count - first % count) % count;
             if !grid.is_changed() && indices.get(item) == Ok(&ItemIndex(index)) {
                 continue;
+            }
+            // Scrolled away with the focus on it: the list has it now, not
+            // whichever item this entity becomes.
+            if focus.get() == Some(item) && indices.get(item) != Ok(&ItemIndex(index)) {
+                focus.set(entity, FocusCause::Navigated);
             }
             let there = index < grid.len;
             commands.entity(item).insert((

@@ -1,11 +1,11 @@
 //! A headless app for widget tests: Bevy's real layout, picking and input, with no
 //! window system and no GPU. Tests drive it with the messages winit would send.
 
-// Each test file uses its own part of this.
-#![allow(dead_code)]
-
 use bevy::app::Plugins;
 use bevy::input::ButtonState;
+use bevy::input::gamepad::{
+    GamepadConnection, GamepadConnectionEvent, RawGamepadButtonChangedEvent, RawGamepadEvent,
+};
 use bevy::input::keyboard::{Key, KeyboardInput, NativeKeyCode};
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchPhase;
@@ -110,8 +110,12 @@ impl Ui {
     pub fn key_event(&mut self, key: Key, text: Option<&str>, state: ButtonState) {
         let window = self.window;
         self.app.world_mut().write_message(KeyboardInput {
-            // Only the logical key is read by the widgets.
-            key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
+            // Bevy's Tab navigation reads these; the rest goes by logical key.
+            key_code: match key {
+                Key::Tab => KeyCode::Tab,
+                Key::Shift => KeyCode::ShiftLeft,
+                _ => KeyCode::Unidentified(NativeKeyCode::Unidentified),
+            },
             logical_key: key,
             state,
             text: text.map(Into::into),
@@ -143,6 +147,37 @@ impl Ui {
             self.key_event(key, None, ButtonState::Released);
         }
         self.settle();
+    }
+
+    /// Presses and releases a button of the test's one gamepad.
+    pub fn pad(&mut self, button: GamepadButton) {
+        let w = self.app.world_mut();
+        let pad = match w.query_filtered::<Entity, With<Gamepad>>().single(w) {
+            Ok(pad) => pad,
+            Err(_) => {
+                let gamepad = w.spawn_empty().id();
+                w.write_message(GamepadConnectionEvent {
+                    gamepad,
+                    connection: GamepadConnection::Connected {
+                        name: "test".into(),
+                        vendor_id: None,
+                        product_id: None,
+                    },
+                });
+                self.settle();
+                gamepad
+            }
+        };
+        for value in [1.0, 0.0] {
+            self.app.world_mut().write_message(RawGamepadEvent::Button(
+                RawGamepadButtonChangedEvent {
+                    gamepad: pad,
+                    button,
+                    value,
+                },
+            ));
+            self.settle();
+        }
     }
 
     pub fn ime(&mut self, event: impl FnOnce(Entity) -> Ime) {
