@@ -34,7 +34,7 @@
 //! *Burial*: an edit that would put solid into any actor's body is rejected
 //! by the edit system (`RejectReason::WouldBury`), so a body is never buried
 //! by play. A body that starts buried (a spawn inside rock) is moved to the
-//! nearest free space by a bounded search, in a fixed order.
+//! first free space a bounded search finds, in a fixed order.
 
 use alloc::vec::Vec;
 
@@ -174,9 +174,11 @@ impl Player {
     }
 
     /// Safety net for a body that starts inside rock (an edit cannot bury it:
-    /// the sim rejects those, `RejectReason::WouldBury`). The nearest whole-voxel
-    /// shift to a free spot within [`UNBURY_RADIUS`], ties broken by scan order
-    /// (shell by shell, `y` then `z` then `x` ascending). `None` if there is none.
+    /// the sim rejects those, `RejectReason::WouldBury`). A whole-voxel
+    /// shift to a free spot within [`UNBURY_RADIUS`] per axis: the closest in the
+    /// first cube shell that has one, ties by scan order (`y`, `z`, `x` ascending).
+    /// A shell's corners are farther than the next shell's faces, so this is not
+    /// always the nearest spot of all. `None` if there is none.
     fn free_shift(&self, t: &Terrain) -> Option<[i64; 3]> {
         for shell in 1..=UNBURY_RADIUS {
             let mut best: Option<(i64, [i64; 3])> = None;
@@ -305,7 +307,7 @@ impl Player {
     /// Advances one tick (`1 / TICK_HZ` s).
     pub fn step(&mut self, t: &Terrain) {
         if self.buried(t) {
-            // Safety net: step to the nearest free space, else (nothing within
+            // Safety net: step to the free space found, else (nothing within
             // reach) rise a voxel per tick as a last resort.
             match self.free_shift(t) {
                 Some(d) => {

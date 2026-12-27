@@ -74,7 +74,7 @@ struct Args {
     record: Option<String>,
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut a = Args {
         save: None,
         seed: None,
@@ -89,7 +89,6 @@ fn parse_args() -> Result<Args, String> {
         screenshot: None,
         record: None,
     };
-    let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
         let mut val = || it.next().ok_or(format!("{flag} needs a value"));
         let bad = |what: &str| format!("{flag}: bad {what}");
@@ -104,6 +103,11 @@ fn parse_args() -> Result<Args, String> {
             "--spawn" => {
                 let v: Vec<i32> = val()?.split(',').filter_map(|s| s.parse().ok()).collect();
                 a.spawn = v.try_into().map_err(|_| bad("spawn (want 3 integers)"))?;
+                // Outside is solid at every height: the player would rise for ever.
+                let [x, y, z] = a.spawn;
+                if VoxelCoord::new(x, y, z).locate().is_none() {
+                    return Err(bad("spawn (x and z are 0 to 1023, y is -512 to 511)"));
+                }
             }
             "--screenshot" => a.screenshot = Some(val()?),
             "--record" => a.record = Some(val()?),
@@ -207,7 +211,7 @@ fn unsaved_world(args: &Args, spawn: VoxelCoord) -> Result<Sim, String> {
 }
 
 fn main() -> AppExit {
-    let args = parse_args().unwrap_or_else(|e| {
+    let args = parse_args(std::env::args().skip(1)).unwrap_or_else(|e| {
         eprintln!("error: {e}\n{USAGE}");
         std::process::exit(2);
     });
@@ -323,4 +327,20 @@ fn main() -> AppExit {
         .add_systems(Update, screenshot.after(world::remesh));
     }
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_spawn_outside_the_chunk_is_refused() {
+        let parse = |spawn: &str| parse_args(["--spawn", spawn].map(String::from).into_iter());
+        for good in ["0,-512,0", "1023,511,1023"] {
+            assert!(parse(good).is_ok(), "{good}");
+        }
+        for bad in ["1024,0,0", "0,0,-1", "0,512,0", "0,-513,0", "1,2", "x,2,3"] {
+            assert!(parse(bad).is_err_and(|e| e.contains("spawn")), "{bad}");
+        }
+    }
 }
