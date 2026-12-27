@@ -16,6 +16,7 @@
 
 pub mod present;
 
+mod save;
 mod sim;
 mod source;
 mod view;
@@ -28,6 +29,7 @@ pub use polytope_sim_core::{
 pub use polytope_voxel::SectionIndex;
 // `--record`: the log is written by the crate that reads it (PLAN.md F6).
 pub use polytope_worldtool::replay::{Header, Recorder};
+pub use save::{DEFAULT_WORLD, SaveMode, SaveRequest, SaveStatus};
 pub use source::SourceFactory;
 pub use view::VoxelView;
 pub use world::worldgen_source;

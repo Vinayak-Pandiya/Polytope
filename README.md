@@ -70,6 +70,7 @@ cargo xtask crossplat-verify --dir <artifacts>  # compare the platforms' M0 repl
 
 cargo run -p polytope-client --release                      # the world, seed 42
 cargo run -p polytope-client --release -- --seed 7 --radius 12
+cargo run -p polytope-client --release -- --save saves/dev   # load that world, or start it
 cargo run -p polytope-ui --example gallery                  # the widgets
 cargo run -p polytope-worldtool --release                   # lists its commands; see its README
 

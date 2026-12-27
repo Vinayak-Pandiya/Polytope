@@ -44,10 +44,12 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// Tick periods since the bridge origin.
+    /// Tick periods since the bridge origin, counted from the world's first tick
+    /// (a loaded world's is not 0).
     pub fn now_ticks(&self) -> f64 {
         use polytope_bridge::Clock;
         self.clock.now_nanos().saturating_sub(self.origin) as f64 * TICK_HZ as f64 / 1e9
+            + self.bridge.first_tick() as f64
     }
 }
 

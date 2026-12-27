@@ -52,6 +52,14 @@
 //! on several threads before the first tick (`source::build_table`); roots
 //! are unchanged.
 //!
+//! # Saving
+//!
+//! [`Bridge::open_save`] runs the world on a save file, which the sim thread
+//! owns; what is written when is in `save.rs`. A loaded world goes on from its
+//! saved tick: tick `first_tick + k` runs at `tick_to_nanos(k + 1)`. The inputs
+//! that reached the bridge before a [`Bridge::quit`] (or the drop) are run, in one
+//! last tick, and are in the save.
+//!
 //! # Health
 //!
 //! A panic on the sim thread (a bad `SectionSource`, a sim bug) is caught,
@@ -71,9 +79,12 @@ use polytope_sim_core::{
     advance_tick, encode_commands, tick_to_nanos,
 };
 use polytope_voxel::SectionIndex;
+use polytope_worldtool::persister::Setup;
 use polytope_worldtool::replay::PLAYER_SCHEDULE;
 
+use crate::save::{self, Save, SaveRequest, SaveStatus, Status};
 use crate::source::{Leaves, SourceFactory, build_table};
+use crate::world::worldgen_source;
 
 /// Most ticks run per wake when behind schedule.
 pub const MAX_CATCH_UP: u64 = 8;
@@ -157,6 +168,8 @@ pub struct BridgeConfig {
 enum Message {
     Input(Vec<InputCommand>),
     Sections(Vec<SectionIndex>),
+    Save,
+    Quit(Sender<Result<(), String>>),
 }
 
 type Queue = Mutex<VecDeque<TickOutput>>;
@@ -193,6 +206,8 @@ pub struct Bridge {
     outbox: Arc<Queue>,
     stop: Arc<AtomicBool>,
     actors: Vec<EntityId>,
+    first_tick: u64,
+    status: Status,
     thread: Option<JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
 }
@@ -201,19 +216,52 @@ impl Bridge {
     /// Spawns the sim thread, which builds and owns the world. Returns once
     /// the actors exist (their ids are needed to address commands).
     pub fn start(config: BridgeConfig) -> Bridge {
+        Bridge::spawn(config, None)
+    }
+
+    /// Loads the saved world, or starts a new one that is saved from its first
+    /// tick, as `request` says. The error is one line for the player, naming the
+    /// file; a refused file is not changed. Returns once the world is loaded, which
+    /// takes as long as a cold start plus the replay of the input log.
+    pub fn open_save(request: &SaveRequest, clock: Arc<dyn Clock>) -> Result<Bridge, String> {
+        Bridge::open_save_with(request, clock, worldgen_source)
+    }
+
+    pub(crate) fn open_save_with(
+        request: &SaveRequest,
+        clock: Arc<dyn Clock>,
+        source: impl Fn(u64, u32) -> Option<SourceFactory>,
+    ) -> Result<Bridge, String> {
+        let opened = save::open(request)?;
+        let config = BridgeConfig {
+            seed: opened.seed,
+            source: source(opened.seed, opened.chunk).ok_or("no such chunk")?,
+            actors: vec![request.spawn],
+            clock,
+        };
+        let bridge = Bridge::spawn(config, Some(opened));
+        bridge.health()?;
+        Ok(bridge)
+    }
+
+    fn spawn(config: BridgeConfig, opened: Option<save::Opened>) -> Bridge {
         let (inbox, rx) = channel();
         let (ready_tx, ready_rx) = channel();
         let outbox: Arc<Queue> = Arc::new(Mutex::new(VecDeque::new()));
         let stop = Arc::new(AtomicBool::new(false));
         let failure: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let status = Status::default();
         let origin = config.clock.now_nanos();
         let thread = {
             let (outbox, stop, failure) = (outbox.clone(), stop.clone(), failure.clone());
+            let status = status.clone();
             std::thread::Builder::new()
                 .name("polytope-sim".into())
                 .spawn(move || {
                     let caught = catch_unwind(AssertUnwindSafe(|| {
-                        run(config, origin, rx, ready_tx, &outbox, &stop, &failure)
+                        run(
+                            config, opened, status, origin, rx, ready_tx, &outbox, &stop, &failure,
+                        )
                     }));
                     if let Err(payload) = caught {
                         record(&failure, payload.as_ref());
@@ -221,12 +269,12 @@ impl Bridge {
                 })
                 .expect("spawning the sim thread")
         };
-        let (actors, thread) = match ready_rx.recv() {
-            Ok(actors) => (actors, Some(thread)),
+        let ((actors, first_tick), thread) = match ready_rx.recv() {
+            Ok(ready) => (ready, Some(thread)),
             // Died while building the world: join so `health` already knows.
             Err(_) => {
                 let _ = thread.join();
-                (Vec::new(), None)
+                ((Vec::new(), 0), None)
             }
         };
         Bridge {
@@ -234,9 +282,47 @@ impl Bridge {
             outbox,
             stop,
             actors,
+            first_tick,
+            status,
             thread,
             failure,
         }
+    }
+
+    /// The tick a loaded world goes on from; 0 for a new one.
+    pub fn first_tick(&self) -> u64 {
+        self.first_tick
+    }
+
+    /// Asks for a checkpoint now. The answer is in [`Bridge::save_status`].
+    pub fn save_now(&self) {
+        let _ = self.inbox.send(Message::Save);
+    }
+
+    pub fn save_status(&self) -> SaveStatus {
+        save::lock(&self.status).clone()
+    }
+
+    /// Runs the inputs sent so far, saves, and ends the sim thread. If the save
+    /// fails, says why and the sim goes on, so nothing is lost yet: quit again to
+    /// retry, or drop the bridge to give up (which tries once more). Blocks for the
+    /// time a checkpoint takes. A world without a save just ends.
+    pub fn quit(&mut self) -> Result<(), String> {
+        if self.thread.is_none() {
+            return self.health();
+        }
+        let (reply, answer) = channel();
+        let _ = self.inbox.send(Message::Quit(reply));
+        match answer.recv() {
+            Ok(Err(why)) => return Err(why),
+            Ok(Ok(())) => {}
+            // The thread died before it could answer; `health` knows why.
+            Err(_) => {}
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.health()
     }
 
     /// `Err(message)` once the sim thread has panicked: no further ticks will
@@ -302,11 +388,43 @@ const SCHEDULE: Schedule<Player> = PLAYER_SCHEDULE;
 /// Generated sections finished by workers, awaiting delivery.
 type Arrived = Mutex<Vec<(SectionIndex, Arc<[u8]>)>>;
 
+/// The actors' ids and the first tick to run.
+type Ready = (Vec<EntityId>, u64);
+
+/// Everything received and not yet acted on.
+#[derive(Default)]
+struct Inbox {
+    commands: Vec<InputCommand>,
+    requested: BTreeSet<SectionIndex>,
+    /// `save_now` requests to answer.
+    saves: u64,
+    /// Someone is quitting: nothing sent later is taken.
+    quit: Option<Sender<Result<(), String>>>,
+}
+
+impl Inbox {
+    fn drain(&mut self, rx: &Receiver<Message>) {
+        while self.quit.is_none()
+            && let Ok(message) = rx.try_recv()
+        {
+            match message {
+                Message::Input(c) => self.commands.extend(c),
+                Message::Sections(s) => self.requested.extend(s),
+                Message::Save => self.saves += 1,
+                Message::Quit(reply) => self.quit = Some(reply),
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)] // the thread's whole context, passed once.
 fn run(
     config: BridgeConfig,
+    opened: Option<save::Opened>,
+    status: Status,
     start: u64,
     rx: Receiver<Message>,
-    ready: Sender<Vec<EntityId>>,
+    ready: Sender<Ready>,
     outbox: &Queue,
     stop: &AtomicBool,
     failure: &Failure,
@@ -318,19 +436,52 @@ fn run(
         clock,
     } = config;
     let table = Arc::new(OnceLock::new());
-    let mut world: World<Player> =
-        World::with_terrain(seed, Box::new(Leaves::new(source(), table.clone())));
-    let ids: Vec<EntityId> = actors
-        .into_iter()
-        .map(|at| world.spawn(Player::at_voxel(at)))
-        .collect();
-    let _ = ready.send(ids);
+    let fresh = {
+        let (source, table) = (source.clone(), table.clone());
+        move || World::with_terrain(seed, Box::new(Leaves::new(source(), table.clone())))
+    };
+    let initial = move |world: &mut World<Player>| {
+        for at in &actors {
+            world.spawn(Player::at_voxel(*at));
+        }
+    };
+    let ids = |world: &World<Player>| world.iter().map(|(id, _)| id).collect();
+    // Without a save the ids are known at once, before the table's seconds of work.
+    let unsaved = opened.is_none().then(|| {
+        let mut world = fresh();
+        initial(&mut world);
+        let _ = ready.send((ids(&world), 0));
+        world
+    });
 
     let cores = std::thread::available_parallelism().map_or(1, usize::from);
     let Some(leaves) = build_table(&source, cores.min(MAX_THREADS), stop) else {
         return;
     };
     let _ = table.set(leaves);
+
+    let (mut save, mut world) = match (opened, unsaved) {
+        (Some(opened), _) => {
+            let setup = move || Setup {
+                schedule: SCHEDULE,
+                fresh: Box::new(fresh.clone()),
+                initial: Box::new(initial.clone()),
+            };
+            match Save::load(opened, Box::new(setup), status.clone()) {
+                Ok((save, world)) => {
+                    let _ = ready.send((ids(&world), world.tick()));
+                    (Some(save), world)
+                }
+                Err(why) => {
+                    record(failure, &why);
+                    return;
+                }
+            }
+        }
+        (None, Some(world)) => (None, world),
+        (None, None) => return,
+    };
+    let first_tick = world.tick();
 
     let arrived: Arrived = Mutex::new(Vec::new());
     let (jobs, job_rx) = channel::<SectionIndex>();
@@ -362,22 +513,46 @@ fn run(
             });
         }
 
-        let mut commands: Vec<InputCommand> = Vec::new();
-        let mut requested: BTreeSet<SectionIndex> = BTreeSet::new();
-        while !stop.load(Ordering::Acquire) {
-            let elapsed = clock.now_nanos().saturating_sub(start);
-            let mut ran = 0;
-            while ran < MAX_CATCH_UP && tick_to_nanos(world.tick() + 1) <= elapsed {
-                while let Ok(message) = rx.try_recv() {
-                    match message {
-                        Message::Input(c) => commands.extend(c),
-                        Message::Sections(s) => requested.extend(s),
+        let mut inbox = Inbox::default();
+        loop {
+            inbox.drain(&rx);
+            let stopping = stop.load(Ordering::Acquire);
+            if stopping || inbox.quit.is_some() || inbox.saves > 0 {
+                let mut result = Ok(());
+                if let Some(save) = &mut save {
+                    if !inbox.commands.is_empty() {
+                        let output =
+                            step_once(&mut world, &inbox.commands, &BTreeSet::new(), Vec::new());
+                        inbox.commands.clear();
+                        save.after_tick(&world, &output.inputs);
+                        push(outbox, output);
+                    }
+                    result = save.checkpoint(&world);
+                }
+                save::lock(&status).answered += std::mem::take(&mut inbox.saves);
+                let saved = result.is_ok();
+                if let (true, Err(why)) = (stopping, &result) {
+                    eprintln!("error: the world was not saved: {why}");
+                }
+                if let Some(reply) = inbox.quit.take() {
+                    let _ = reply.send(result);
+                    if saved {
+                        break;
                     }
                 }
+                if stopping {
+                    break;
+                }
+            }
+            let elapsed = clock.now_nanos().saturating_sub(start);
+            let due = |world: &World<Player>| tick_to_nanos(world.tick() + 1 - first_tick);
+            let mut ran = 0;
+            while ran < MAX_CATCH_UP && due(&world) <= elapsed {
+                inbox.drain(&rx);
                 // Unedited sections are the workers' job; only materialized
                 // ones are answered from the sim.
                 let terrain = world.terrain();
-                requested.retain(|&s| {
+                inbox.requested.retain(|&s| {
                     let edited = terrain.is_some_and(|t| t.is_materialized(s));
                     if !edited {
                         let _ = jobs.send(s);
@@ -385,14 +560,17 @@ fn run(
                     edited
                 });
                 let done = std::mem::take(&mut *arrived.lock().unwrap_or_else(|e| e.into_inner()));
-                let output = step_once(&mut world, &commands, &requested, done);
-                commands.clear();
-                requested.clear();
+                let output = step_once(&mut world, &inbox.commands, &inbox.requested, done);
+                inbox.commands.clear();
+                inbox.requested.clear();
+                if let Some(save) = &mut save {
+                    save.after_tick(&world, &output.inputs);
+                }
                 push(outbox, output);
                 ran += 1;
             }
             if ran == 0 {
-                clock.sleep_until(start.saturating_add(tick_to_nanos(world.tick() + 1)));
+                clock.sleep_until(start.saturating_add(due(&world)));
             }
         }
     });
