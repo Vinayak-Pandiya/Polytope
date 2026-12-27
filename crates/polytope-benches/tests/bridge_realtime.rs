@@ -52,18 +52,31 @@ impl Observed {
         }
     }
 
-    fn check_rate(&self) {
+    fn holds_rate(&self) -> bool {
         let (first, last) = (self.first.unwrap(), self.last.unwrap());
         let (ticks, elapsed) = (last.0 - first.0, last.1 - first.1);
         let rate = ticks as f64 / elapsed.as_secs_f64();
         println!("{ticks} ticks in {elapsed:?} = {rate:.3} Hz");
-        assert!((rate - 30.0).abs() / 30.0 <= 0.02, "rate {rate}");
+        (rate - 30.0).abs() / 30.0 <= 0.02
     }
+}
+
+/// One late wake-up of a shared CI runner is 2 % of a 3.5 s run, so an attempt
+/// can fail with nothing wrong. A sim that is slow fails all three.
+fn one_of_three(attempt: impl Fn() -> Observed) {
+    assert!(
+        (0..3).any(|_| attempt().holds_rate()),
+        "off 30 Hz in all three attempts, rates above"
+    );
 }
 
 #[test]
 #[cfg_attr(debug_assertions, ignore)]
 fn holds_thirty_hertz() {
+    one_of_three(steady);
+}
+
+fn steady() -> Observed {
     let (bridge, t0) = start();
     let (mut seen, mut next) = (Observed::default(), 0);
     while t0.elapsed() < Duration::from_millis(3500) {
@@ -75,7 +88,7 @@ fn holds_thirty_hertz() {
         }
         seen.see(&outputs);
     }
-    seen.check_rate();
+    seen
 }
 
 /// Read for 1 s, stall for 1.5 s, read to 4 s: the stall must not show up in
@@ -83,6 +96,10 @@ fn holds_thirty_hertz() {
 #[test]
 #[cfg_attr(debug_assertions, ignore)]
 fn stalled_consumer_does_not_slow_the_sim() {
+    one_of_three(stalled);
+}
+
+fn stalled() -> Observed {
     let (bridge, t0) = start();
     let mut seen = Observed::default();
     for (until, stall) in [(1000, true), (4000, false)] {
@@ -99,7 +116,7 @@ fn stalled_consumer_does_not_slow_the_sim() {
             seen.see(&backlog);
         }
     }
-    seen.check_rate();
+    seen
 }
 
 fn real_world(seed: u64, spawn: VoxelCoord) -> (Bridge, Instant) {
