@@ -110,10 +110,17 @@ impl Ui {
     pub fn key_event(&mut self, key: Key, text: Option<&str>, state: ButtonState) {
         let window = self.window;
         self.app.world_mut().write_message(KeyboardInput {
-            // Bevy's Tab navigation reads these; the rest goes by logical key.
-            key_code: match key {
+            // Bevy's Tab navigation reads the first two and the client's game keys
+            // are the rest; the widgets go by logical key.
+            key_code: match &key {
                 Key::Tab => KeyCode::Tab,
                 Key::Shift => KeyCode::ShiftLeft,
+                Key::Escape => KeyCode::Escape,
+                Key::Space => KeyCode::Space,
+                Key::F2 => KeyCode::F2,
+                Key::Character(c) if c == "m" => KeyCode::KeyM,
+                Key::Character(c) if c == "w" => KeyCode::KeyW,
+                Key::Character(c) if c == "2" => KeyCode::Digit2,
                 _ => KeyCode::Unidentified(NativeKeyCode::Unidentified),
             },
             logical_key: key,

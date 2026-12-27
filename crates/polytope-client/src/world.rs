@@ -111,7 +111,7 @@ pub struct EntityView {
 }
 
 /// Flat colours per `MaterialId`: 1 stone, 2 dirt, 3 deep stone, 4 iron, 5 copper.
-const COLOURS: [(u16, [f32; 3]); 5] = [
+pub const COLOURS: [(u16, [f32; 3]); 5] = [
     (1, [0.52, 0.52, 0.55]),
     (2, [0.42, 0.30, 0.18]),
     (3, [0.20, 0.22, 0.30]),
