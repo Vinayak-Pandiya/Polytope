@@ -13,6 +13,11 @@ pub struct Field<'a> {
     pub iso: f32,
     pub voxel_size: f32,
     pub origin: [f32; 3],
+    /// The density step between neighbouring samples from which the surface
+    /// between them is a hard face (a placed or mined voxel) instead of a slope.
+    /// A cell with such a step puts its vertex where the faces meet, so a lone
+    /// voxel is a cube and not a bump a third its size. Infinite: never.
+    pub hard: f32,
 }
 
 /// Render geometry. Counter-clockwise triangles face outward (towards lower
@@ -22,6 +27,10 @@ pub struct MeshData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub materials: Vec<u16>,
+    /// One per triangle: the material of the solid sample whose face it is.
+    /// [`Self::materials`] is the vertex's cell's dominant one, which at the
+    /// foot of a lone block is the ground's.
+    pub face_materials: Vec<u16>,
     pub indices: Vec<u32>,
 }
 
@@ -104,6 +113,9 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                 // Mean of the edge crossings, relative to the cell's corner 0
                 // (so it does not depend on where the cell sits in the field).
                 let (mut sum, mut cnt) = ([0.0f32; 3], 0.0f32);
+                // The same mean over the crossings along each axis alone, and
+                // which axes have a hard step.
+                let (mut own_sum, mut own_cnt, mut hard) = ([0.0f32; 3], [0.0f32; 3], [false; 3]);
                 for k in 0..8usize {
                     for bit in [1usize, 2, 4] {
                         if k & bit != 0 || ((mask >> k) ^ (mask >> (k | bit))) & 1 == 0 {
@@ -116,6 +128,10 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                             *si += lo + t * ((k | bit) >> i & 1) as f32 - t * lo;
                         }
                         cnt += 1.0;
+                        let axis = bit.trailing_zeros() as usize;
+                        own_sum[axis] += t;
+                        own_cnt[axis] += 1.0;
+                        hard[axis] |= (d1 - d0).abs() >= f.hard;
                     }
                 }
                 // Normal: central differences of the cell's corners (the field
@@ -151,7 +167,16 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                     [0.0, 1.0, 0.0]
                 };
                 vert[cell(x, y, z)] = out.positions.len() as u32;
-                let r = [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt];
+                let r = [0, 1, 2].map(|i| {
+                    if hard[i] {
+                        // The face between two voxels.
+                        0.5
+                    } else if hard.contains(&true) && own_cnt[i] > 0.0 {
+                        own_sum[i] / own_cnt[i]
+                    } else {
+                        sum[i] / cnt
+                    }
+                });
                 rel.push(r);
                 out.positions.push([
                     f.origin[0] + (x as f32 + r[0]) * f.voxel_size,
@@ -204,6 +229,10 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                     let (d02, d13) = ([[0, 1, 2], [0, 2, 3]], [[0, 1, 3], [1, 2, 3]]);
                     let bad = |d: &[[usize; 3]; 2]| d.iter().filter(|t| flat(t)).count();
                     let d = if bad(&d13) < bad(&d02) { d13 } else { d02 };
+                    let mut end = p;
+                    end[axis] += usize::from(!lo);
+                    let face = f.material[at(end[0], end[1], end[2])];
+                    out.face_materials.extend([face; 2]);
                     for [a, b, c] in d {
                         let (b, c) = if lo { (b, c) } else { (c, b) };
                         out.indices.extend([ids[a], ids[b], ids[c]]);

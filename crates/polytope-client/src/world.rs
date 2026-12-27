@@ -133,13 +133,19 @@ pub struct EntityView {
     interp: Interpolator,
 }
 
-/// Flat colours per `MaterialId`: 1 stone, 2 dirt, 3 deep stone, 4 iron, 5 copper.
-const COLOURS: [(u16, [f32; 3]); 5] = [
+/// Flat colours per `MaterialId`. 1 stone, 2 dirt, 3 deep stone, 4 iron and 5
+/// copper are generated; 6 to 9 only a player places (keys 1-9), so each needs
+/// a colour of its own (magenta is for unknown ids).
+const COLOURS: [(u16, [f32; 3]); 9] = [
     (1, [0.52, 0.52, 0.55]),
     (2, [0.42, 0.30, 0.18]),
     (3, [0.20, 0.22, 0.30]),
     (4, [0.78, 0.42, 0.22]),
     (5, [0.20, 0.62, 0.55]),
+    (6, [0.85, 0.75, 0.25]),
+    (7, [0.70, 0.18, 0.18]),
+    (8, [0.25, 0.40, 0.80]),
+    (9, [0.90, 0.90, 0.88]),
 ];
 
 pub fn setup_palette(
@@ -379,7 +385,10 @@ fn ready(r: &LodRegion, at: [i32; 3], radius: i32, front: i32) -> bool {
 /// The regions to show from `eye` with their skirts.
 fn select(eye: Vec3, view: f64, world: SectionBox) -> Vec<(LodRegion, Depth)> {
     let leaves = select_regions(region_space(eye), view, LOD_BASE, &world);
-    leaves.iter().map(|r| (*r, skirt_depths(r, &leaves))).collect()
+    leaves
+        .iter()
+        .map(|r| (*r, skirt_depths(r, &leaves)))
+        .collect()
 }
 
 /// Meshes every region an edit changed, then up to [`REMESH_BUDGET`] others,
@@ -426,7 +435,7 @@ pub fn remesh(
     });
     let mut put = |region: &LodRegion, parts: Parts| -> Vec<Entity> {
         let at = Transform::from_translation(region_origin(region));
-        let spawn = |(material, mesh)| {
+        let spawn = |(material, mesh): (u16, Mesh)| {
             let handle = palette.materials.get(&material).unwrap_or(&palette.unknown);
             let mesh = Mesh3d(meshes.add(mesh));
             commands
@@ -443,7 +452,10 @@ pub fn remesh(
             continue;
         }
         let entities = put(&region, parts);
-        let shown = lod.shown.get_mut(&region).expect("queued regions are shown");
+        let shown = lod
+            .shown
+            .get_mut(&region)
+            .expect("queued regions are shown");
         gone.extend(std::mem::replace(&mut shown.entities, entities));
         if let Work::Edited(frame) = why {
             st.edit_latency.record(st.frame - frame + 1);
@@ -453,7 +465,12 @@ pub fn remesh(
     if !lod.queue.new.iter().any(is_ready) {
         let (off, on) = lod.change();
         for region in &off {
-            gone.extend(lod.shown.remove(region).into_iter().flat_map(|s| s.entities));
+            gone.extend(
+                lod.shown
+                    .remove(region)
+                    .into_iter()
+                    .flat_map(|s| s.entities),
+            );
             lod.queue.forget(region);
         }
         for region in on {
@@ -480,12 +497,16 @@ pub fn remesh(
         commands.entity(entity).despawn();
     }
     let settled = st.missing.is_empty() && st.selecting.is_none() && lod.queue.is_empty();
-    st.idle_frames = if settled { st.idle_frames.saturating_add(1) } else { 0 };
+    st.idle_frames = if settled {
+        st.idle_frames.saturating_add(1)
+    } else {
+        0
+    };
 }
 
-/// One triangle list per material. A triangle takes the material of its first
-/// vertex (surface-nets vertices carry one material each, so a triangle across
-/// a boundary is coloured by one side); vertices are not shared across groups.
+/// One triangle list per material. A triangle takes the material of the voxel
+/// whose face it is, so a placed block has its own colour down to its foot;
+/// vertices are not shared across groups.
 fn split_by_material(m: &MeshData) -> Parts {
     #[derive(Default)]
     struct Group {
@@ -493,8 +514,8 @@ fn split_by_material(m: &MeshData) -> Parts {
         normals: Vec<[f32; 3]>,
     }
     let mut groups: BTreeMap<u16, Group> = BTreeMap::new();
-    for tri in m.indices.chunks_exact(3) {
-        let g = groups.entry(m.materials[tri[0] as usize]).or_default();
+    for (tri, material) in m.indices.chunks_exact(3).zip(&m.face_materials) {
+        let g = groups.entry(*material).or_default();
         for &i in tri {
             g.positions.push(m.positions[i as usize]);
             g.normals.push(m.normals[i as usize]);

@@ -154,10 +154,7 @@ mod tests {
         assert!(q.is_empty());
         // A new region waits until it is ready, a nearer one or not.
         q.new.extend([at(1), at(2)]);
-        assert_eq!(
-            q.take(9, distance, |r| *r == at(2)),
-            [(at(2), Work::New)]
-        );
+        assert_eq!(q.take(9, distance, |r| *r == at(2)), [(at(2), Work::New)]);
         assert!(!q.is_empty());
     }
 }

@@ -5,6 +5,8 @@
 use polytope_mesh::{Field, LodRegion, MeshData, add_skirts, surface_nets_owned};
 use polytope_voxel::{LocalPos, Representation, Section};
 
+use super::HARD;
+
 /// Samples per axis of a region field: 32 own, one border sample on the low side
 /// and two on the high side (the second serves [`mesh_region`]'s extension).
 pub(super) const N: usize = 35;
@@ -60,6 +62,7 @@ pub(super) fn mesh_field<'a>(
             density,
             material,
             iso: 128.0,
+            hard: HARD,
             voxel_size: vs,
             origin: [-vs + (vs - 1.0) / 2.0; 3],
         },

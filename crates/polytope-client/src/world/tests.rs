@@ -63,9 +63,15 @@ fn app_on(
     ));
     let relight = crate::dirty::relight;
     if swapped {
-        app.add_systems(Update, (request_sections, remesh, pump_bridge, relight).chain());
+        app.add_systems(
+            Update,
+            (request_sections, remesh, pump_bridge, relight).chain(),
+        );
     } else {
-        app.add_systems(Update, (pump_bridge, request_sections, remesh, relight).chain());
+        app.add_systems(
+            Update,
+            (pump_bridge, request_sections, remesh, relight).chain(),
+        );
     }
     app
 }
@@ -75,7 +81,13 @@ fn on_screen(app: &App, shown: &Shown) -> Vec<Vec<[f32; 3]>> {
     let meshes = app.world().resource::<Assets<Mesh>>();
     let entities = shown.entities.iter();
     entities
-        .map(|&e| positions(meshes.get(&app.world().get::<Mesh3d>(e).unwrap().0).unwrap()))
+        .map(|&e| {
+            positions(
+                meshes
+                    .get(&app.world().get::<Mesh3d>(e).unwrap().0)
+                    .unwrap(),
+            )
+        })
         .collect()
 }
 
@@ -218,7 +230,10 @@ fn a_long_walk_keeps_a_bounded_number_of_sections() {
     }
     load(&mut app);
     let st = app.world().resource::<Streaming>();
-    println!("{start} sections at the start, at most {most} on the way, {} at the end", st.world.len());
+    println!(
+        "{start} sections at the start, at most {most} on the way, {} at the end",
+        st.world.len()
+    );
     // A 5 x 5 view and 2 sections of slack all round, 11 rows and the extra
     // near ones.
     assert!(start > 0 && most <= 9 * 9 * 11 + 9 * 9 * 9);
@@ -272,7 +287,11 @@ fn a_kilometre_of_terrain_loads_and_edits_show_at_once() {
             t0.elapsed(),
             st.world.len(),
             st.lod.shown.len(),
-            st.lod.shown.values().filter(|s| !s.entities.is_empty()).count(),
+            st.lod
+                .shown
+                .values()
+                .filter(|s| !s.entities.is_empty())
+                .count(),
             st.meshes_built,
             rss(),
             frames.len(),
@@ -304,7 +323,11 @@ fn a_kilometre_of_terrain_loads_and_edits_show_at_once() {
     let sim = app.world().resource::<Sim>();
     let actor = sim.player.unwrap();
     let mut placed = 0;
-    let walk = |dir| InputCommand::Move { actor, dir, jump: false };
+    let walk = |dir| InputCommand::Move {
+        actor,
+        dir,
+        jump: false,
+    };
     sim.bridge.send_input(vec![walk([127, 0, 0])]);
     for f in 0..900 {
         let [x, y, z] = app.world().resource::<Streaming>().player_at;
@@ -314,14 +337,18 @@ fn a_kilometre_of_terrain_loads_and_edits_show_at_once() {
         if f % 9 == 0 {
             let at = VoxelCoord::new(x + placed % 5 - 2, y - 2, z + 2 + placed % 3);
             let sim = app.world().resource::<Sim>();
-            sim.bridge.send_input(vec![InputCommand::Mine { actor, at }]);
+            sim.bridge
+                .send_input(vec![InputCommand::Mine { actor, at }]);
             placed += 1;
         }
         timed(&mut app, &mut frames);
     }
     report("walked and edited", &app, &mut frames);
     let st = app.world().resource::<Streaming>();
-    println!("player at {:?}, {} rejected", st.player_at, st.status.rejected);
+    println!(
+        "player at {:?}, {} rejected",
+        st.player_at, st.status.rejected
+    );
     assert!(st.edit_latency.meshes >= 50);
     assert_eq!(st.edit_latency.worst, 1);
 }

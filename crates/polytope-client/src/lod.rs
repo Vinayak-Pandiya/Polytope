@@ -174,7 +174,11 @@ mod tests {
     #[test]
     fn retargeting_keeps_what_is_still_right() {
         let mut v = view(&[leaf(0, 0)]);
-        v.retarget(vec![(leaf(0, 0), NONE), (leaf(0, 1), NONE), (leaf(0, 2), NONE)]);
+        v.retarget(vec![
+            (leaf(0, 0), NONE),
+            (leaf(0, 1), NONE),
+            (leaf(0, 2), NONE),
+        ]);
         assert_eq!(v.queue.new.len(), 2, "one is on screen already");
         build(&mut v, leaf(0, 1));
         build(&mut v, leaf(0, 2));
@@ -182,7 +186,10 @@ mod tests {
         skirted[1][0] = 4.0;
         v.retarget(vec![(leaf(0, 1), NONE), (leaf(0, 2), skirted)]);
         assert!(v.staged.contains_key(&leaf(0, 1)));
-        assert_eq!(v.queue.new.iter().copied().collect::<Vec<_>>(), [leaf(0, 2)]);
+        assert_eq!(
+            v.queue.new.iter().copied().collect::<Vec<_>>(),
+            [leaf(0, 2)]
+        );
     }
 
     #[test]

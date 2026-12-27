@@ -167,6 +167,7 @@ impl Region {
                 density: &density,
                 material: &material,
                 iso: 128.0,
+                hard: crate::present::HARD,
                 voxel_size: 1.0,
                 origin: [-1.0; 3],
             },

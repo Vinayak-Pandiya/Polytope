@@ -173,7 +173,9 @@ mod tests {
     /// A uniform region next to a differing one still has its surface.
     #[test]
     fn a_surface_between_uniform_sections_is_meshed() {
-        let stone = Section::uniform(Voxel::new(MaterialId(1), 255).unwrap()).canonical().to_vec();
+        let stone = Section::uniform(Voxel::new(MaterialId(1), 255).unwrap())
+            .canonical()
+            .to_vec();
         let mut world = RenderWorld::default();
         for x in 0..8 {
             for z in 0..8 {

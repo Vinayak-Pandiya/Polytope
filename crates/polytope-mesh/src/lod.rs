@@ -312,11 +312,14 @@ pub fn add_skirts(
                     .sum::<f32>();
                 let len = cr.iter().map(|c| c * c).sum::<f32>().sqrt();
                 let cos = dot / (len * 3.0).max(1e-12);
+                let face = m.materials[i as usize];
                 if cos >= -EDGE_ON {
                     m.indices.extend([i, j, k]);
+                    m.face_materials.push(face);
                 }
                 if cos <= EDGE_ON {
                     m.indices.extend([j, i, k]);
+                    m.face_materials.push(face);
                 }
             }
         }
@@ -463,6 +466,7 @@ mod tests {
             normals: vec![[0.0, 1.0, 0.0]; 4],
             materials: vec![1, 2, 3, 4],
             indices: vec![0, 2, 1, 1, 2, 3],
+            ..Default::default()
         };
         let mut m = strip();
         add_skirts(&mut m, 32.0, 1.0, [[0.0; 3]; 2], &|p, _, _| Some(p));
@@ -507,6 +511,7 @@ mod tests {
             normals: vec![[0.0, 1.0, 0.0]; 3],
             materials: vec![1; 3],
             indices: vec![0, 2, 1],
+            ..Default::default()
         };
         let depth = [[8.0, 0.0, 0.0], [0.0; 3]];
         for (x, flaps) in [(0.0, true), (1.0, true), (1.4, true), (2.0, false)] {
@@ -525,6 +530,7 @@ mod tests {
             normals: vec![[0.0, 1.0, 0.0]; 3],
             materials: vec![1; 3],
             indices: vec![0, 1, 2],
+            ..Default::default()
         };
         // Face y = 0, depth 8: the edge 0-1 lies in it; the triangle is toward +z.
         add_skirts(
