@@ -602,7 +602,7 @@ roots or breaks saved worlds.
 | Q12 | Initial `params` = `ReferenceParams::reference_v3`; blend-profile field reserved | `worldgen/src/descriptor.rs`, `density/mod.rs` | Version bumps move goldens |
 | Q13 | Spec §17 says "Bevy UI only. No external dependency", but `README.md` "Bevy pin" step 6 talks about bumping `bevy_egui` "from phase G" | `README.md` | Pick one. Per the spec, the README step should go. |
 | Q14 | A load refuses to replay more than **30 days** of empty ticks towards a tick read from disk (`MAX_EMPTY_GAP`) | `crates/polytope-worldtool/src/persister.rs` | A chunk left idle longer than that without a checkpoint would not load. Any checkpoint interval avoids it; F5 has to set one |
-| Q15 | The head record is stored twice, in the same commit; store **layout version 3** | `crates/polytope-store/src/store.rs` | Existing redb files (layout 2) are refused. The canonical export and its golden are unchanged |
+| Q15 | The head record is stored twice, in the same commit; store **layout version 3** | `crates/polytope-store/src/store.rs` | **Decided 2026-12-27: breaking old saves is fine, M1 has not shipped.** Existing redb files (layouts 1 and 2) are refused with an error that says so. The canonical export and its golden are unchanged |
 | Q16 | `polytope-ui` uses the text editing of `bevy_text`; the keys reach it through `bevy_ui_widgets`, which Bevy marks **experimental** but its default features include | `crates/polytope-ui/src/text_input.rs` | Spec §17 says "no experimental crate". Nothing of ours names it. The alternative is about 350 lines of input glue of our own |
 
 Inconsistencies between documents, for a docs pass (owner: engine lead):

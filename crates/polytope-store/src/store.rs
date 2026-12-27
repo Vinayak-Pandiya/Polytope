@@ -106,9 +106,12 @@ impl fmt::Display for StoreError {
                 "delta tick {tick} for chunk {chunk} is not above the logged tick {last}"
             ),
             Self::BadSlot(s) => write!(f, "snapshot slot {s} out of range"),
-            Self::LayoutVersion(v) => {
-                write!(f, "store layout version {v}, expected {LAYOUT_VERSION}")
-            }
+            Self::LayoutVersion(v) => write!(
+                f,
+                "this save has store layout version {v}, and this build reads only version \
+                 {LAYOUT_VERSION}; saves are not converted, so start a new world or use the \
+                 build that wrote it"
+            ),
             Self::Backend(m) => write!(f, "store backend: {m}"),
         }
     }
