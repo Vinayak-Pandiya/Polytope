@@ -237,7 +237,7 @@ fn a_hostile_tick_on_disk_is_an_error_not_a_hang() {
     };
 
     // The head's last tick alone, with and without a log to contradict it.
-    let mut h = good.clone();
+    let mut h = good;
     h.last.tick = u64::MAX;
     for keep in [true, false] {
         assert_eq!(
