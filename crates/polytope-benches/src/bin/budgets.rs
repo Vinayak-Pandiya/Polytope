@@ -13,10 +13,12 @@ use polytope_bridge::present::RenderWorld;
 use polytope_bridge::{Bridge, BridgeConfig, Clock, TickOutput, worldgen_source};
 use polytope_mesh::MeshData;
 use polytope_sim_core::{
-    Actor, EntityId, InputCommand, MaterialId, Player, Schedule, System, VoxelCoord, World, advance_tick,
-    apply_edits, encode_commands, step_players,
+    Actor, EntityId, InputCommand, MaterialId, Player, Schedule, System, VoxelCoord, World,
+    advance_tick, apply_edits, encode_commands, step_players,
 };
-use polytope_voxel::{LocalPos, Representation, Section, SectionIndex, Voxel, VoxelBranch, section_leaf_hash};
+use polytope_voxel::{
+    LocalPos, Representation, Section, SectionIndex, Voxel, VoxelBranch, section_leaf_hash,
+};
 use polytope_worldgen::Generator;
 use polytope_worldgen::layout::initial_chunk;
 use std::collections::{BTreeMap, BTreeSet};
@@ -229,7 +231,11 @@ fn edit_near(at: VoxelCoord, i: usize) -> VoxelCoord {
         let d = (i * k % 26) as i32 - 13;
         if d >= 0 { d + 2 } else { d - 1 }
     };
-    VoxelCoord::new(at.x + spread(5), at.y + (i % 7) as i32 - 3, at.z + spread(11))
+    VoxelCoord::new(
+        at.x + spread(5),
+        at.y + (i % 7) as i32 - 3,
+        at.z + spread(11),
+    )
 }
 
 fn set_voxel(actor: EntityId, at: VoxelCoord, i: usize) -> InputCommand {
@@ -351,7 +357,11 @@ fn sim_ticks() -> Vec<f64> {
             if i % 60 == 0 {
                 let dir = [[127, 0, 0], [0, 0, 127], [-127, 0, 0], [0, 0, -127]][i / 60 % 4];
                 // Jumping, so the edits' own blocks do not end the walk.
-                commands.push(InputCommand::Move { actor, dir, jump: true });
+                commands.push(InputCommand::Move {
+                    actor,
+                    dir,
+                    jump: true,
+                });
             }
             let input = encode_commands(&commands);
             let start = Instant::now();
@@ -385,7 +395,10 @@ fn main() {
     let whole = resident_mib();
     let (sections, triangles) = (
         h.copies.len(),
-        h.meshes.values().map(|m| m.indices.len() / 3).sum::<usize>(),
+        h.meshes
+            .values()
+            .map(|m| m.indices.len() / 3)
+            .sum::<usize>(),
     );
     let mesh = h
         .meshes
@@ -412,18 +425,78 @@ fn main() {
         dense.set(LocalPos::from_index(i * 6).unwrap(), v);
     }
 
-    row("Generate one surface section (cold column)", 2.0, "ms", All, generate);
-    row("Mesh one section, LOD 0, with borders", 1.0, "ms", All, mesh);
-    row("Edit to visible: decode and remesh, CPU (limit: one 60 fps frame)", 16.667, "ms", Part, remesh);
-    row("Sim tick, player walking + 1 edit", 5.0, "ms", All, sim_ticks());
-    row("Rehash after a one-voxel edit, surface section", 0.2, "ms", All, rehash(sections_made.last().unwrap().clone()));
+    row(
+        "Generate one surface section (cold column)",
+        2.0,
+        "ms",
+        All,
+        generate,
+    );
+    row(
+        "Mesh one section, LOD 0, with borders",
+        1.0,
+        "ms",
+        All,
+        mesh,
+    );
+    row(
+        "Edit to visible: decode and remesh, CPU (limit: one 60 fps frame)",
+        16.667,
+        "ms",
+        Part,
+        remesh,
+    );
+    row(
+        "Sim tick, player walking + 1 edit",
+        5.0,
+        "ms",
+        All,
+        sim_ticks(),
+    );
+    row(
+        "Rehash after a one-voxel edit, surface section",
+        0.2,
+        "ms",
+        All,
+        rehash(sections_made.last().unwrap().clone()),
+    );
     let (encode, hash, bytes) = rehash_parts(dense.clone());
-    row("Rehash after a one-voxel edit, dense section (worst case)", 0.2, "ms", All, rehash(dense));
-    row("Memory, default view (radius 8), CPU, no renderer", 1536.0, "MiB", Part, vec![near]);
-    row("Memory, whole chunk at LOD 0 (radius 32), CPU, no renderer", 1536.0, "MiB", Part, vec![whole]);
+    row(
+        "Rehash after a one-voxel edit, dense section (worst case)",
+        0.2,
+        "ms",
+        All,
+        rehash(dense),
+    );
+    row(
+        "Memory, default view (radius 8), CPU, no renderer",
+        1536.0,
+        "MiB",
+        Part,
+        vec![near],
+    );
+    row(
+        "Memory, whole chunk at LOD 0 (radius 32), CPU, no renderer",
+        1536.0,
+        "MiB",
+        Part,
+        vec![whole],
+    );
     let [loaded, walkable] = [0, 1].map(|k| cold.iter().map(|c| c[k]).collect());
-    row("Cold start to terrain around the spawn meshed, no window", 10.0, "s", Part, loaded);
-    row("Cold start to walkable (includes the fall from the spawn), no window", 10.0, "s", Part, walkable);
+    row(
+        "Cold start to terrain around the spawn meshed, no window",
+        10.0,
+        "s",
+        Part,
+        loaded,
+    );
+    row(
+        "Cold start to walkable (includes the fall from the spawn), no window",
+        10.0,
+        "s",
+        Part,
+        walkable,
+    );
 
     let mut arrive = arrive;
     arrive.sort_by(f64::total_cmp);
@@ -460,7 +533,10 @@ mod tests {
     #[test]
     fn verdicts_never_call_a_partial_row_met() {
         assert_eq!(verdict(Covers::All, 2.0, 1.0, 1.5), "met");
-        assert_eq!(verdict(Covers::All, 2.0, 1.0, 2.5), "met at the median, p90 over");
+        assert_eq!(
+            verdict(Covers::All, 2.0, 1.0, 2.5),
+            "met at the median, p90 over"
+        );
         assert_eq!(verdict(Covers::All, 2.0, 2.0, 2.5), "**NOT MET**");
         assert_eq!(verdict(Covers::Part, 2.0, 1.0, 1.0), "part only");
         assert_eq!(verdict(Covers::Part, 2.0, 3.0, 3.0), "**NOT MET**");
