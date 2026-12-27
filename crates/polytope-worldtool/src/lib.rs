@@ -16,6 +16,7 @@
 //!
 //! As the binary: every source rule of the determinism lint applies.
 
+pub mod fuzz;
 pub mod gate;
 
 use polytope_sim_core::{Deposit, DepositId, Hash, SectionSource};

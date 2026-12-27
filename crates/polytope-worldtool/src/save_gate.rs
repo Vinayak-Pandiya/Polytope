@@ -81,6 +81,16 @@ pub struct Digger {
     z: i32,
 }
 
+impl Digger {
+    pub(crate) fn at(v: VoxelCoord) -> Self {
+        Self {
+            x: v.x,
+            y: v.y,
+            z: v.z,
+        }
+    }
+}
+
 impl Component for Digger {
     fn decode(b: &[u8]) -> Option<Self> {
         let w = |i: usize| Some(i32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
@@ -189,10 +199,19 @@ fn ore_voxels(d: &ChunkDescriptor) -> Result<Vec<VoxelCoord>, String> {
 }
 
 /// SplitMix64: a pure function of the seed.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Uniform enough in `0..n` for a script; `n` must not be 0.
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
+        (self.next() >> 8) % n
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -204,7 +223,7 @@ impl Rng {
 /// The scripted inputs: mine at the start, then mining and voxel writes around
 /// the ore about every other tick.
 fn inputs(ore: &[VoxelCoord]) -> Vec<TickInput> {
-    let mut rng = Rng(SAVE_SEED);
+    let mut rng = Rng::new(SAVE_SEED);
     (0..SESSION_TICKS as usize)
         .map(|t| {
             if t < 3 {
@@ -252,6 +271,15 @@ impl Fixture {
         })
     }
 
+    pub fn descriptor(&self) -> &ChunkDescriptor {
+        &self.descriptor
+    }
+
+    /// The session's world before anything is in it.
+    pub fn world(&self) -> World<Digger> {
+        Self::fresh(&self.descriptor, &self.leaves)
+    }
+
     fn fresh(descriptor: &ChunkDescriptor, leaves: &Arc<Vec<Hash>>) -> World<Digger> {
         World::with_terrain(
             SAVE_SEED,
@@ -269,11 +297,7 @@ impl Fixture {
             schedule: SCHEDULE,
             fresh: Box::new(move || Self::fresh(&d1, &l1)),
             initial: Box::new(move |w| {
-                w.spawn(Digger {
-                    x: at.x,
-                    y: at.y,
-                    z: at.z,
-                });
+                w.spawn(Digger::at(at));
             }),
         }
     }
@@ -519,7 +543,7 @@ pub fn run_session(fx: &Fixture, work: &Path) -> Result<(Report, Vec<u8>), Strin
         fx.setup(),
         SNAPSHOT_EVERY,
     );
-    let mut world = Fixture::fresh(&fx.descriptor, &fx.leaves);
+    let mut world = fx.world();
     (fx.setup().initial)(&mut world);
     let mut roots = Vec::new();
     for input in inputs(&fx.ore) {

@@ -8,6 +8,7 @@
 //! worldtool save-gate   --out-dir DIR [--golden-out FILE]   the D5 session: report + export
 //! worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
 //! worldtool sections --save FILE.ptsave --chunk K [--dump]  what a save holds
+//! worldtool fuzz --from SEED --count N [--ticks T]          edits against a model (PLAN.md H3)
 //! ```
 //!
 //! `gate` is what each CI platform runs; `verify` is what the comparison job
@@ -26,12 +27,13 @@
 //! history that covers nothing.
 
 use std::fs;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use polytope_store::InMemoryStore;
 use polytope_worldtool::gate::{GATE_SEED, GATE_SET, GOLDEN, GateFile, golden_line, verify};
-use polytope_worldtool::{save_gate, sections};
+use polytope_worldtool::{fuzz, save_gate, sections};
 
 const USAGE: &str = "usage:
   worldtool gen    --seed N --chunk K --out FILE
@@ -39,7 +41,8 @@ const USAGE: &str = "usage:
   worldtool verify --dir DIR [--expect-platforms N] [--golden]
   worldtool save-gate   --out-dir DIR [--golden-out FILE]
   worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
-  worldtool sections --save FILE.ptsave --chunk K [--dump]";
+  worldtool sections --save FILE.ptsave --chunk K [--dump]
+  worldtool fuzz --from SEED --count N [--ticks T]";
 
 /// `--flag value` pairs and bare `--flag`s; anything else is an error.
 fn flags(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<(String, String)>, String> {
@@ -155,6 +158,37 @@ fn run(args: &[String]) -> Result<(), String> {
                 "{}",
                 sections::report(&store, chunk, get(&f, "--dump").is_some())?
             );
+        }
+        "fuzz" => {
+            let f = flags(rest, &["--from", "--count", "--ticks"], &[])?;
+            let from: u64 = num(need(&f, "--from")?, "seed")?;
+            let count: u64 = num(need(&f, "--count")?, "count")?;
+            let ticks: u64 = num(get(&f, "--ticks").unwrap_or("256"), "ticks")?;
+            if count == 0 || ticks < 8 {
+                return Err("a sweep needs --count >= 1 and --ticks >= 8".into());
+            }
+            let fx = save_gate::Fixture::new()?;
+            let fresh = || fx.world();
+            let mut seen = fuzz::Coverage::default();
+            let mut failed = 0;
+            for i in 0..count {
+                let seed = from.wrapping_add(i);
+                // A panic is a finding like any other, and must name its seed.
+                let run = AssertUnwindSafe(|| fuzz::run(&fresh, fx.descriptor(), seed, ticks));
+                match catch_unwind(run).unwrap_or_else(|_| Err("panicked (above)".into())) {
+                    Ok(c) => seen.add(&c),
+                    Err(e) => {
+                        failed += 1;
+                        println!(
+                            "FAILED seed {seed}: {e}\n  reproduce: cargo run --release --locked -p polytope-worldtool -- fuzz --from {seed} --count 1 --ticks {ticks}"
+                        );
+                    }
+                }
+            }
+            println!("{count} seeds from {from}, {ticks} ticks each, {failed} failed: {seen:?}");
+            if failed > 0 {
+                return Err(format!("{failed} of {count} seeds failed"));
+            }
         }
         other => return Err(format!("unknown command {other}")),
     }

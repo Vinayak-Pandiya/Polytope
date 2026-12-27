@@ -7,6 +7,7 @@ worldtool gen    --seed 42 --chunk 0 --out chunk0.root   # one chunk: root + all
 worldtool gate   --out-dir DIR [--golden-out FILE]       # the fixed gate set (seed 42, chunks 0, 3, 5)
 worldtool verify --dir DIR --expect-platforms 3 --golden # compare platforms and the golden roots
 worldtool sections --save save.ptsave --chunk 0 --dump   # canonical form of every stored section
+worldtool fuzz --from 0 --count 64                      # edits and canonical form against a model (src/fuzz.rs)
 ```
 
 Chunk `k` of the initial world is `polytope_worldgen::layout::initial_chunk(seed, k)`
