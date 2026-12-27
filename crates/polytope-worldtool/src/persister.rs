@@ -56,9 +56,9 @@
 //! log, so [`load_world`] takes the tick to end at; a [`Persister::checkpoint`]
 //! at shutdown makes the saved tick explicit.
 //!
-//! A checkpoint whose current slot no longer matches its checksum writes into
-//! that slot and keeps the good previous slot as previous, so a corrupt slot is
-//! never kept as the fallback.
+//! A checkpoint whose current slot a load would refuse (the same check, by the
+//! same function) writes into that slot and keeps the good previous slot as
+//! previous, so a bad slot is never kept as the fallback.
 //!
 //! # Class: sim
 //!
@@ -404,14 +404,22 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
         Ok(())
     }
 
-    /// Whether `slot`'s stored bytes still match what the head recorded.
-    fn slot_intact(&self, slot: u8, want: &SlotRef) -> bool {
-        matches!(self.store.get_snapshot(self.chunk, slot),
-            Ok(Some(b)) if checksum(&b) == want.checksum)
+    /// Whether a load would accept `slot`: the same check, not a cheaper one,
+    /// so a checkpoint never keeps a slot as the fallback that a load refuses.
+    fn slot_loads(&self, slot: u8, want: &SlotRef) -> bool {
+        load_slot(
+            &self.store,
+            self.chunk,
+            slot,
+            want,
+            &self.descriptor,
+            &self.setup,
+        )
+        .is_ok()
     }
 
     /// Snapshot into the spare slot, verify, promote, then compact (see the
-    /// module docs). If the current slot no longer matches its checksum, the
+    /// module docs). If a load would refuse the current slot, the
     /// snapshot replaces it and the good previous slot stays previous.
     pub fn checkpoint(&mut self, world: &World<C>) -> Result<(), PersistError> {
         self.flush()?;
@@ -419,7 +427,7 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
         let tick = world.tick();
         let (chunk_root, state_root) = (world.chunk_root(), world.state_root());
         let (slot, keep) = match &old.current {
-            Some(cur) if !self.slot_intact(old.slot(), cur) => (old.slot(), old.previous),
+            Some(cur) if !self.slot_loads(old.slot(), cur) => (old.slot(), old.previous),
             cur => (old.spare_slot(), *cur),
         };
         let written = snapshot_world(world, &self.descriptor)?.encode();

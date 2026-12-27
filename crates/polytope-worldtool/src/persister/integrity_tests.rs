@@ -281,3 +281,40 @@ fn a_fallback_replays_the_empty_ticks_before_the_checkpoint() {
     assert_eq!(w.tick(), live.tick());
     assert_eq!(roots(&w), roots(&live));
 }
+
+/// A current slot whose bytes match the head's checksum but which a load still
+/// refuses (wrong tick, or a chunk root its content does not have): load and
+/// checkpoint must agree it is bad. Were it "intact" to the checkpoint, the new
+/// snapshot would overwrite the good previous slot and keep the bad one.
+#[test]
+fn load_and_checkpoint_agree_on_a_bad_slot_with_a_good_checksum() {
+    for wrong_root in [false, true] {
+        let (mut p, live) = two_checkpoints(InMemoryStore::new());
+        let mut h = head_of(p.store()).unwrap();
+        let good_previous = p.store().get_snapshot(CHUNK, h.previous_slot()).unwrap();
+        let bytes = p.store().get_snapshot(CHUNK, h.slot()).unwrap().unwrap();
+        let mut snap = Snapshot::decode(&bytes).unwrap();
+        if wrong_root {
+            snap.chunk_root[0] ^= 1;
+        } else {
+            snap.tick -= 1;
+        }
+        let bad = snap.encode();
+        h.current.as_mut().unwrap().checksum = checksum(&bad);
+        p.store.put_head(CHUNK, &h.encode());
+        overwrite(&mut p, h.slot(), &bad);
+
+        let (w, report) = p.load_report(None).unwrap();
+        assert!(report.fell_back, "wrong_root {wrong_root}");
+        assert_eq!(roots(&w), roots(&live));
+
+        p.checkpoint(&live).unwrap();
+        let after = head_of(p.store()).unwrap();
+        assert_eq!(after.slot(), h.slot(), "the bad slot is the one rewritten");
+        assert_eq!(after.previous, h.previous, "the good slot stays previous");
+        assert_eq!(
+            p.store().get_snapshot(CHUNK, h.previous_slot()).unwrap(),
+            good_previous
+        );
+    }
+}
