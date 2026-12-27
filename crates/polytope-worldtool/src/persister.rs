@@ -75,8 +75,11 @@ use polytope_store::{
     ChunkKey, ChunkStore, DeltaRecord, Head, LastCommit, SNAPSHOT_SLOTS, SlotRef, Snapshot,
     StoreError,
 };
+/// The backend saves use, so the bridge needs no edge to the store crate.
+pub use polytope_store::RedbStore;
 use polytope_voxel::section_leaf_hash;
 use polytope_worldgen::ChunkDescriptor;
+use polytope_worldgen::layout::initial_chunk;
 
 use crate::persist::{
     Component, PersistError, delta_input, delta_record, restore_snapshot, snapshot_world,
@@ -166,6 +169,30 @@ fn advance_empty<C: Component + 'static>(
         advance_tick(world, schedule, &empty);
     }
     Ok(())
+}
+
+/// The seed and initial-world chunk of the world saved in `store`, or `None` if
+/// it holds none: what a caller has to know to build the descriptor and
+/// [`Setup`] a load needs. When the head and its copy disagree, the one whose
+/// descriptor is really its seed's is believed.
+pub fn saved_world<S: ChunkStore>(store: &S) -> Result<Option<(u64, u32)>, PersistError> {
+    let Some(&key) = store.chunks()?.first() else {
+        return Ok(None);
+    };
+    let chunk = u32::try_from(key).map_err(|_| PersistError::DescriptorMismatch)?;
+    let mut found = Err(PersistError::HeadMissing);
+    for bytes in head_bytes(store, key)?.iter().flatten() {
+        let head = Head::decode(bytes).map_err(PersistError::Record);
+        if let Ok(h) = &head
+            && initial_chunk(h.seed, chunk).is_some_and(|d| d.hash() == h.descriptor_hash)
+        {
+            return Ok(Some((h.seed, chunk)));
+        }
+        if found.is_err() {
+            found = head.map(|h| (h.seed, chunk));
+        }
+    }
+    found.map(Some)
 }
 
 /// What a load had to do.
@@ -408,19 +435,33 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
     pub fn tick(&mut self, world: &mut World<C>, input: &TickInput) -> Result<Hash, PersistError> {
         let at = world.tick();
         let root = advance_tick(world, self.setup.schedule, input);
-        if !input.bytes().is_empty() {
-            let r = delta_record(at, world.state_root(), input)?;
-            self.store.append_delta(self.chunk, r.tick, &r.encode());
-            let last = LastCommit {
-                tick: world.tick(),
-                root: r.root,
-            };
-            self.pending = Some((world.seed(), last));
-        }
+        self.record(world, at, input)?;
         if self.snapshot_every != 0 && world.tick().is_multiple_of(self.snapshot_every) {
             self.checkpoint(world)?;
         }
         Ok(root)
+    }
+
+    /// Queues the delta record of tick `at`, which `world` has just run with
+    /// `input`, if the input is non-empty: [`tick`](Self::tick) for a caller that
+    /// runs the tick itself.
+    pub fn record(
+        &mut self,
+        world: &World<C>,
+        at: u64,
+        input: &TickInput,
+    ) -> Result<(), PersistError> {
+        if input.bytes().is_empty() {
+            return Ok(());
+        }
+        let r = delta_record(at, world.state_root(), input)?;
+        self.store.append_delta(self.chunk, r.tick, &r.encode());
+        let last = LastCommit {
+            tick: world.tick(),
+            root: r.root,
+        };
+        self.pending = Some((world.seed(), last));
+        Ok(())
     }
 
     /// The committed head, checked against this persister's seed and descriptor.
@@ -470,7 +511,9 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
     }
 
     /// Commits queued deltas, and in the same commit the head's last committed
-    /// tick and root.
+    /// tick and root. A failed commit drops the queued deltas, here and in
+    /// [`checkpoint`](Self::checkpoint), so the log then has a gap: go on with a new
+    /// persister over the reopened store and a checkpoint, never with this one.
     pub fn flush(&mut self) -> Result<(), PersistError> {
         if let Some((seed, last)) = self.pending {
             let h = self.base_head(seed)?;

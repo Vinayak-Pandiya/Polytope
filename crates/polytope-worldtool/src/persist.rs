@@ -31,8 +31,11 @@
 //!
 //! As the rest of this crate: every source rule of the determinism lint applies.
 
+use std::fmt;
+
 use polytope_sim_core::{
-    CanonicalHash, DepositId, EntityId, Hash, RestoreError, TickInput, World, canonical_bytes,
+    CanonicalHash, DepositId, EntityId, Hash, Player, RestoreError, TickInput, World,
+    canonical_bytes,
 };
 use polytope_store::{DeltaRecord, DepositCounter, RecordError, Snapshot, StoreError};
 use polytope_voxel::{DecodeError, Section};
@@ -114,6 +117,45 @@ pub enum PersistError {
     },
 }
 
+/// What a player can do something about is said in words; anything else means the
+/// file is damaged, and names the check that failed.
+impl fmt::Display for PersistError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(e) => write!(f, "{e}"),
+            Self::SeedMismatch { saved, given } => write!(
+                f,
+                "this save is of the world with seed {saved}, not seed {given}"
+            ),
+            Self::DescriptorMismatch => write!(
+                f,
+                "this save was made with a different world generation or chunk than this build \
+                 uses for it; saves are not converted, so start a new world or use the build \
+                 that wrote it"
+            ),
+            Self::Record(RecordError::UnknownVersion { version, .. }) => write!(
+                f,
+                "this save holds a record of format version {version}, which this build does not \
+                 read; saves are not converted, so start a new world or use the build that \
+                 wrote it"
+            ),
+            Self::Verify(_) | Self::VerifyMismatch => write!(
+                f,
+                "the snapshot did not read back as it was written ({self:?})"
+            ),
+            _ => write!(f, "this save is damaged ({self:?})"),
+        }
+    }
+}
+
+impl std::error::Error for PersistError {}
+
+impl From<StoreError> for PersistError {
+    fn from(e: StoreError) -> Self {
+        PersistError::Store(e)
+    }
+}
+
 impl From<RecordError> for PersistError {
     fn from(e: RecordError) -> Self {
         PersistError::Record(e)
@@ -125,6 +167,12 @@ impl From<RecordError> for PersistError {
 /// `decode` must accept exactly what `canonical_bytes` produces.
 pub trait Component: CanonicalHash + Sized {
     fn decode(bytes: &[u8]) -> Option<Self>;
+}
+
+impl Component for Player {
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        Player::decode(bytes)
+    }
 }
 
 /// The snapshot of `world`'s chunk at its current tick: every materialized
