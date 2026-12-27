@@ -101,6 +101,32 @@ fn import_refuses_another_chunks_record() {
     }
 }
 
+/// Names of what is in `d`, sorted.
+fn entries(d: &Path) -> Vec<String> {
+    let mut v: Vec<String> = fs::read_dir(d)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    v.sort();
+    v
+}
+
+/// The scratch store goes away with its guard while the store is still in scope,
+/// as on an early return.
+#[test]
+fn a_scratch_store_is_removed_on_an_early_return() {
+    let d = tmp("scratch");
+    let failing = || -> Result<(), String> {
+        let scratch = Scratch::new(&d, "import")?;
+        let mut store = scratch.open()?;
+        assert_eq!(entries(&d).len(), 1);
+        import(&mut store, 3, b"not an export")
+    };
+    assert!(failing().is_err());
+    assert!(entries(&d).is_empty(), "{:?}", entries(&d));
+    fs::remove_dir_all(&d).unwrap();
+}
+
 /// The real session (release only: the real leaf table is minutes in debug):
 /// two "platforms" that agree pass and equal the golden; a perturbed tick root
 /// is named by tick; a perturbed export byte fails; a missing platform fails.
@@ -142,5 +168,8 @@ fn session_verifies_and_perturbations_are_named() {
     r2.save = section_leaf_hash(&flipped);
     put("b", &r2, &flipped);
     assert!(verify(&d, Some(2), None, &d).is_err());
+
+    // Every run above, passing or failing, cleaned up its stores.
+    assert_eq!(entries(&d), ["a", "b"]);
     let _ = fs::remove_dir_all(&d);
 }

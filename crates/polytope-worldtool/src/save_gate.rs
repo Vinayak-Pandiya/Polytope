@@ -482,12 +482,35 @@ pub fn import<S: ChunkStore>(
     store.commit().map_err(|e| e.to_string())
 }
 
+/// A scratch directory under `work`, removed on drop, so an error leaves nothing
+/// behind either. Bind it before the store in it: Windows cannot remove an open
+/// file, and locals drop in reverse order.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(work: &Path, name: &str) -> Result<Self, String> {
+        let dir = work.join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn open(&self) -> Result<RedbStore, String> {
+        RedbStore::open(self.0.join("store.redb")).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Runs the session through a redb-backed persister in `work`, self-checks the
 /// load, and returns the report and the export. `work` is left clean.
 pub fn run_session(fx: &Fixture, work: &Path) -> Result<(Report, Vec<u8>), String> {
-    let path = work.join("session.redb");
-    let _ = fs::remove_file(&path);
-    let store = RedbStore::open(&path).map_err(|e| e.to_string())?;
+    let scratch = Scratch::new(work, "session")?;
+    let store = scratch.open()?;
     let key = u64::from(SAVE_CHUNK);
     let mut p = Persister::new(
         store,
@@ -510,8 +533,6 @@ pub fn run_session(fx: &Fixture, work: &Path) -> Result<(Report, Vec<u8>), Strin
         return Err("the session does not load back to its own roots".into());
     }
     let bytes = export(p.store())?;
-    drop(p);
-    let _ = fs::remove_file(&path);
     let report = Report {
         seed: SAVE_SEED,
         chunk: SAVE_CHUNK,
@@ -531,9 +552,8 @@ fn load_export(
     ticks: u64,
     work: &Path,
 ) -> Result<(Hash, Hash), String> {
-    let path = work.join("import.redb");
-    let _ = fs::remove_file(&path);
-    let mut store = RedbStore::open(&path).map_err(|e| e.to_string())?;
+    let scratch = Scratch::new(work, "import")?;
+    let mut store = scratch.open()?;
     import(&mut store, u64::from(SAVE_CHUNK), export_bytes)?;
     let (w, rep) = load_world_report(
         &store,
@@ -543,8 +563,6 @@ fn load_export(
         Some(ticks),
     )
     .map_err(|e| format!("load: {e:?}"))?;
-    drop(store);
-    let _ = fs::remove_file(&path);
     if rep.fell_back {
         return Err("load fell back to the previous snapshot".into());
     }
