@@ -62,7 +62,8 @@ pub(super) fn mesh_field<'a>(
             density,
             material,
             iso: 128.0,
-            hard: HARD,
+            // A coarse field steps this much over ordinary ground.
+            hard: if r.level == 0 { HARD } else { f32::INFINITY },
             voxel_size: vs,
             origin: [-vs + (vs - 1.0) / 2.0; 3],
         },

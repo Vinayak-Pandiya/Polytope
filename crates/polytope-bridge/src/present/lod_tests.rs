@@ -293,7 +293,11 @@ impl Scene {
                 if let Some(t) = self.hit_tri(i, o, d) {
                     let tri = &self.tris[i as usize];
                     let n = cross(sub(tri.p[1], tri.p[0]), sub(tri.p[2], tri.p[0]));
-                    let front = tri.skirt || dot(d, n) < 0.0;
+                    let front = dot(d, n) < 0.0;
+                    // A flap seen from behind is not drawn.
+                    if tri.skirt && !front {
+                        continue;
+                    }
                     if best.is_none_or(|b| t < b.0 - 1e-7 || (t < b.0 + 1e-7 && front && !b.2)) {
                         best = Some((t, i, front));
                     }
@@ -654,7 +658,7 @@ fn region_field_equals_the_independent_mean_field() {
                 density: &want_d,
                 material: &want_m,
                 iso: 128.0,
-                hard: crate::present::HARD,
+                hard: f32::INFINITY,
                 voxel_size: vs,
                 origin: [-vs + (vs - 1.0) / 2.0; 3],
             },
@@ -1167,6 +1171,11 @@ fn terrain_seed_7_has_no_seam_holes() {
         ([60.0, 3.0, 300.0], None),
         ([700.0, 120.0, 900.0], None),
         ([300.0, 40.0, 100.0], None),
+        // E5's snapping left both regions at the face x = 512 without a flap.
+        (
+            [755.7593640063428, 552.0, 580.7875304398868],
+            Some([66.0, 499.0, 512.0]),
+        ),
     ];
     assert_no_holes(&w, &cams, "terrain seed 7");
 }
@@ -1199,6 +1208,24 @@ fn course_has_no_seam_holes() {
         ([100.0, 3.0, 200.0], None),
         ([400.0, 60.0, 700.0], None),
         ([850.0, 30.0, 300.0], None),
+        // Corners where two cliffs lie in two mixed faces (the diagonal flaps),
+        // found by `lod_camera_sweep`.
+        (
+            [54.47900221407254, 420.0, 805.277258255991],
+            Some([510.0, 442.0, 1024.0]),
+        ),
+        (
+            [389.73555354117207, 420.0, 387.4287090316322],
+            Some([511.0, 442.0, 512.0]),
+        ),
+        (
+            [446.9663578830241, 570.0, 169.96852357340086],
+            Some([-523.0, 418.0, 0.0]),
+        ),
+        (
+            [504.50633040677417, 303.0, 768.707324985445],
+            Some([401.0, 359.0, 896.0]),
+        ),
     ];
     assert_no_holes(&w, &cams, "course");
 }
@@ -1210,27 +1237,26 @@ fn course_has_no_seam_holes() {
 #[ignore = "report: cargo test -p polytope-bridge --release lod_camera_sweep -- --ignored --nocapture"]
 fn lod_camera_sweep() {
     let env = |name, default| std::env::var(name).map_or(default, |v| v.parse().expect("a number"));
-    let (n, rays_each): (usize, usize) = (env("SWEEP", 40), env("RAYS", 300));
+    let (n, rays_each): (usize, usize) = (env("SWEEP", 60), env("RAYS", 300));
     let mut total = 0;
     for (name, w) in [
-        ("course", World::from_fn(course)),
+        ("terrain 7", World::terrain(7)),
         ("terrain 42", World::terrain(42)),
+        ("course", World::from_fn(course)),
     ] {
         let mut rng = Lcg(99);
         let cams: Vec<(V3, Option<V3>)> = (0..n)
             .map(|i| {
-                let up = [3.0, 12.0, 40.0, 120.0][i % 4];
-                (([rng.next() * 1000.0, up, rng.next() * 1000.0]), None)
+                let up = [2.0, 10.0, 40.0, 120.0][i % 4];
+                ([rng.next() * 1024.0, up, rng.next() * 1024.0], None)
             })
             .collect();
-        for (i, chunk) in cams.chunks(4).enumerate() {
-            let (rays, seam, holes) = ray_holes(&w, chunk, 1000 + i as u64, rays_each);
-            println!(
-                "{name} {i}: {rays} rays ({seam} at seams), {} holes {holes:#?}",
-                holes.len()
-            );
-            total += holes.len();
-        }
+        let (rays, seam, holes) = ray_holes(&w, &cams, 1234, rays_each);
+        println!(
+            "SWEEP {name}: {n} cameras, {rays} rays ({seam} at seams), {} holes {holes:#?}",
+            holes.len()
+        );
+        total += holes.len();
     }
     println!("{total} holes");
 }
