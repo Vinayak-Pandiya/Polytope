@@ -119,14 +119,20 @@ pub struct TickOutput {
     /// Sections changed by accepted commands, or requested with
     /// [`Bridge::request_sections`]: canonical bytes, ascending index.
     pub dirty_sections: Vec<(SectionIndex, Arc<[u8]>)>,
-    /// Sections whose render mesh may have changed: the changed sections, plus
-    /// every neighbour that reads one of their border voxels (the mesher
-    /// samples a one-voxel border, so an edit on a section's face, edge or
-    /// corner voxel changes the adjacent section's mesh too). Ascending,
-    /// unique, within the chunk. A section newly delivered by
-    /// [`Bridge::request_sections`] lists only itself: the client knows what it
-    /// has loaded and dirties the neighbours of an arrival itself.
+    /// Sections whose render mesh an accepted edit may have changed: the
+    /// edited sections, plus every neighbour that reads one of their border
+    /// voxels (the mesher samples a one-voxel border, so an edit on a section's
+    /// face, edge or corner voxel changes the adjacent section's mesh too).
+    /// Ascending, unique, within the chunk. Sections delivered only because of
+    /// [`Bridge::request_sections`] are not listed: an edit must be remeshed on
+    /// the next frame, an arrival need not be (`SPEC.md` 9.5), and the client
+    /// knows what it has loaded.
     pub remesh: Vec<SectionIndex>,
+    /// Sections whose lighting an accepted edit may have changed: those holding
+    /// an edited voxel. Its own path, not derived from `remesh` (`SPEC.md`
+    /// 9.5): how far light reaches is the light system's business (M10), not
+    /// the mesher's border. Ascending, unique.
+    pub light_dirty: Vec<SectionIndex>,
     /// The exact `TickInput` bytes applied, as `(tick, bytes)`, ascending, for
     /// this tick and any earlier ticks folded into it. Ticks with no commands
     /// have the empty input and no record: replaying the records, with the
@@ -409,7 +415,11 @@ fn step_once(
 
     let rejected: BTreeSet<u32> = rejections.iter().map(|r| r.index).collect();
     let mut touched = requested.clone();
-    let mut remesh = requested.clone();
+    let (mut remesh, mut light) = (BTreeSet::new(), BTreeSet::new());
+    let mut note = |at: VoxelCoord| {
+        note_edit(at, &mut touched, &mut remesh);
+        light.extend(at.locate().map(|(section, _)| section));
+    };
     for (i, command) in commands.iter().enumerate() {
         if rejected.contains(&u32::try_from(i).unwrap_or(u32::MAX)) {
             continue;
@@ -417,13 +427,13 @@ fn step_once(
         match *command {
             InputCommand::SetVoxel { at, .. }
             | InputCommand::Mine { at, .. }
-            | InputCommand::Place { at, .. } => note_edit(at, &mut touched, &mut remesh),
+            | InputCommand::Place { at, .. } => note(at),
             InputCommand::FillBox { min, max, .. } => {
                 // Accepted, so at most MAX_FILL_VOLUME voxels.
                 for x in min.x.min(max.x)..=min.x.max(max.x) {
                     for y in min.y.min(max.y)..=min.y.max(max.y) {
                         for z in min.z.min(max.z)..=min.z.max(max.z) {
-                            note_edit(VoxelCoord::new(x, y, z), &mut touched, &mut remesh);
+                            note(VoxelCoord::new(x, y, z));
                         }
                     }
                 }
@@ -436,7 +446,6 @@ fn step_once(
         // A worker's copy is the generated content: valid only while the
         // section is still unedited, else the sim's bytes replace it.
         for (s, bytes) in arrived {
-            remesh.insert(s);
             let current = terrain.is_materialized(s);
             sections.insert(
                 s,
@@ -473,6 +482,7 @@ fn step_once(
         rejections,
         dirty_sections,
         remesh: remesh.into_iter().collect(),
+        light_dirty: light.into_iter().collect(),
         inputs,
         entities,
         coalesced: 0,
@@ -542,13 +552,12 @@ fn fold(old: TickOutput, next: &mut TickOutput) {
     rejections.drain(..excess);
     next.rejections = rejections;
 
-    next.remesh = old
-        .remesh
-        .into_iter()
-        .chain(std::mem::take(&mut next.remesh))
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect();
+    let union = |a: Vec<SectionIndex>, b: &mut Vec<SectionIndex>| {
+        let all: BTreeSet<_> = a.into_iter().chain(std::mem::take(b)).collect();
+        *b = all.into_iter().collect();
+    };
+    union(old.remesh, &mut next.remesh);
+    union(old.light_dirty, &mut next.light_dirty);
     let mut inputs = old.inputs;
     inputs.append(&mut next.inputs);
     next.inputs = inputs;

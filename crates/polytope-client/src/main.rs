@@ -18,7 +18,8 @@
 //! movement. Per frame (`Update`, chained): `pump_bridge` drains tick outputs
 //! (decoding section copies, queueing remeshes, recording entity snapshots),
 //! `request_sections` streams the surface band around the camera,
-//! `remesh` meshes a bounded number of dirty sections, and
+//! `remesh` meshes every edited section and a bounded number of streamed ones
+//! ([`dirty`]), `relight` takes the separate light path, and
 //! `interpolate_entities` places entity markers by the sim's timeline
 //! ([`interp`]), and `follow_player` puts the camera behind the player.
 //! `player_input` turns keys into integer `Move` commands ([`input`]). No sim state lives in the ECS (invariant 9): meshes and
@@ -26,6 +27,7 @@
 
 mod camera;
 mod clock;
+mod dirty;
 mod edit;
 mod input;
 mod interp;
@@ -191,6 +193,7 @@ fn main() {
     .init_resource::<edit::Hud>()
     .insert_resource(ViewRadius(args.radius))
     .init_resource::<Streaming>()
+    .init_resource::<dirty::Relight>()
     .add_plugins(ui::ScreensPlugin)
     .add_systems(
         Startup,
@@ -232,6 +235,7 @@ fn main() {
             world::pump_bridge,
             world::request_sections,
             world::remesh,
+            dirty::relight,
             world::interpolate_entities,
             camera::follow_player,
             edit::aim,

@@ -288,6 +288,10 @@ pub fn demo_edit(
         // The last edit is on its way back: let it remesh, then say so.
         if rel >= demo.steps as f64 * STEP_TICKS + STEP_TICKS / 2.0 {
             demo.done = true;
+            info!(
+                "edit remesh: {:?} (worst is frames after the tick)",
+                st.edit_latency
+            );
         }
         return;
     }

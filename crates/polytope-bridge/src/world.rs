@@ -16,6 +16,12 @@ pub fn worldgen_source(seed: u64, chunk: u32) -> Option<SourceFactory> {
     }))
 }
 
+/// A world with nothing in it: starts at once, for client tests (a generated
+/// world hashes 32768 sections before its first tick).
+pub fn empty_source() -> SourceFactory {
+    std::sync::Arc::new(|| Box::new(polytope_sim_core::EmptySections::new()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -12,6 +12,7 @@ use std::sync::Arc;
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::tasks::{ComputeTaskPool, TaskPool};
 use bevy::window::PrimaryWindow;
 use polytope_bridge::present::RenderWorld;
 use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, VoxelView, Y_MIN};
@@ -19,6 +20,7 @@ use polytope_mesh::MeshData;
 
 use crate::camera::FlyCamera;
 use crate::clock::InstantClock;
+use crate::dirty::{EditLatency, MeshQueue, Relight};
 use crate::edit::{Hud, announce};
 use crate::interp::Interpolator;
 
@@ -27,7 +29,7 @@ const EDGE: i32 = 32;
 /// Section rows requested around the surface: the reference world's surface is
 /// within about +-100 m of y = 0, which is section row 16.
 const Y_BAND: std::ops::RangeInclusive<i32> = 11..=21;
-/// Most sections meshed per frame.
+/// Most streamed-in sections meshed per frame. Edited ones are not limited.
 pub const REMESH_BUDGET: usize = 16;
 /// Most sections requested from the sim per tick period.
 const REQUESTS_PER_TICK: usize = 48;
@@ -62,7 +64,10 @@ pub struct Streaming {
     pub voxels: VoxelView,
     requested: BTreeSet<SectionIndex>,
     to_request: Vec<SectionIndex>,
-    dirty: BTreeSet<SectionIndex>,
+    dirty: MeshQueue,
+    /// Frames pumped so far.
+    frame: u64,
+    pub edit_latency: EditLatency,
     meshes: BTreeMap<SectionIndex, Vec<Entity>>,
     column: Option<(i32, i32)>,
     last_request_tick: f64,
@@ -163,8 +168,11 @@ pub fn pump_bridge(
     mut views: Query<&mut EntityView>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut hud: ResMut<Hud>,
+    mut light: ResMut<Relight>,
     time: Res<Time>,
 ) {
+    let st = &mut *st;
+    st.frame += 1;
     for out in sim.bridge.drain_outputs() {
         st.status.tick = out.tick;
         st.status.root = out.world_root;
@@ -179,7 +187,11 @@ pub fn pump_bridge(
             if let Err(e) = st.voxels.insert(*index, bytes) {
                 error!("undecodable section {index:?}: {e}");
             }
+            // A section already here changed by an edit, and `remesh` says
+            // whose meshes that touches.
+            let arrival = !st.world.contains(*index);
             match st.world.insert(*index, bytes) {
+                Ok(()) if !arrival => {}
                 Ok(()) => {
                     st.sections_loaded = st.world.len();
                     // Neighbours of an arrival were meshed without it.
@@ -188,7 +200,7 @@ pub fn pump_bridge(
                         if let Some(n) =
                             RenderWorld::offset(*index, o).filter(|n| st.world.contains(*n))
                         {
-                            st.dirty.insert(n);
+                            st.dirty.streamed(n);
                         }
                     }
                 }
@@ -197,9 +209,10 @@ pub fn pump_bridge(
         }
         for index in &out.remesh {
             if st.world.contains(*index) {
-                st.dirty.insert(*index);
+                st.dirty.edited(*index, st.frame);
             }
         }
+        light.dirty.extend(&out.light_dirty);
         for e in &out.entities {
             // Exact sub-voxel position from the sim's integers; the marker's
             // origin is the box centre, 0.9 m above the feet.
@@ -295,7 +308,9 @@ pub fn request_sections(
     sim.bridge.request_sections(batch);
 }
 
-/// Meshes up to [`REMESH_BUDGET`] dirty sections, nearest the camera first.
+/// Meshes every edited section, then up to [`REMESH_BUDGET`] streamed ones,
+/// nearest the camera first. In parallel: one edit dirties up to 7 sections and
+/// a `FillBox` more, and all of them belong in this frame (`SPEC.md` 9.5).
 pub fn remesh(
     mut commands: Commands,
     mut st: ResMut<Streaming>,
@@ -304,24 +319,24 @@ pub fn remesh(
     cam: Query<&Transform, With<FlyCamera>>,
 ) {
     let eye = cam.single().map(|t| t.translation).unwrap_or(Vec3::ZERO);
+    let st = &mut *st;
     let busy = !st.dirty.is_empty() || !st.to_request.is_empty();
-    for _ in 0..REMESH_BUDGET {
-        let Some(&next) = st.dirty.iter().min_by(|a, b| {
-            let d =
-                |i: &SectionIndex| (section_origin(*i) + Vec3::splat(16.0)).distance_squared(eye);
-            d(a).total_cmp(&d(b))
-        }) else {
-            break;
-        };
-        st.dirty.remove(&next);
+    let work = st.dirty.take(REMESH_BUDGET, |i| {
+        (section_origin(i) + Vec3::splat(16.0)).distance_squared(eye)
+    });
+    let world = &st.world;
+    let built = ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
+        for &(index, _) in &work {
+            scope.spawn(async move { world.mesh(index).map(|m| split_by_material(&m)) });
+        }
+    });
+    for ((next, edited_in), parts) in work.into_iter().zip(built) {
         for old in st.meshes.remove(&next).unwrap_or_default() {
             commands.entity(old).despawn();
         }
-        let Some(data) = st.world.mesh(next) else {
-            continue;
-        };
+        let Some(parts) = parts else { continue };
         let mut entities = Vec::new();
-        for (material, mesh) in split_by_material(&data) {
+        for (material, mesh) in parts {
             let handle = palette.materials.get(&material).unwrap_or(&palette.unknown);
             entities.push(
                 commands
@@ -334,6 +349,9 @@ pub fn remesh(
             );
         }
         st.meshes_built += 1;
+        if let Some(frame) = edited_in {
+            st.edit_latency.record(st.frame - frame + 1);
+        }
         if !entities.is_empty() {
             st.meshes.insert(next, entities);
         }
@@ -378,3 +396,6 @@ fn split_by_material(m: &MeshData) -> BTreeMap<u16, Mesh> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;
