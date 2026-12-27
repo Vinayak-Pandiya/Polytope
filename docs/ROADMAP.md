@@ -289,7 +289,7 @@ M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 | G4 | Rich text | **In review** | `feat/g4-rich-text` |
 | G5 | Focus and navigation | **In review** | `feat/g5-focus-navigation`. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
 | G6 | Theming | **In review** | `feat/g6-theme`, with `cargo xtask lint-ui-colours` in CI |
-| G7 | M1 screens | Not started | Needs F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
+| G7 | M1 screens | **Partly in review** | `feat/g7-debug-overlay`: the debug overlay (F3). The material picker needs F4 and the save menu F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
 | H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
 | H2 | Long-run soak (world) | Not started | M0 nightly covers testsim only (`.github/workflows/nightly.yml`) |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
@@ -305,7 +305,7 @@ M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 | `integrate/2026-12-27` | — | Awaiting verification | Everything in the next rows, merged and through the definition of done on Linux. Verify and merge this one branch, or its parts in the order given |
 | `fix/h-d5-hang-bounded-load` → `fix/h-d5-slot-one-predicate` → `fix/h-d4-head-copy` | — | Awaiting verification | H-D5-HANG, H-D5-SLOT, H-D4-HEAD, each on top of the one before |
 | `fix/h-d5-import-expected-chunk` → `fix/h-tmp-session-store-guard` → `fix/h-d5-untested-gate-checks` → `feat/t-sections` → `feat/h3-world-fuzz` | — | Awaiting verification | H-D5-IMPORT, H-TMP, H-D5-UNTESTED, T-SECTIONS, H3, each on top of the one before |
-| `feat/g6-theme` → `feat/g1-…` → `feat/g2-…` → `feat/g3-…` → `feat/g4-…` → `feat/g5-focus-navigation` | — | Awaiting verification | G6, then G1–G5, each on top of the one before |
+| `feat/g6-theme` → `feat/g1-…` → `feat/g2-…` → `feat/g3-…` → `feat/g4-…` → `feat/g5-focus-navigation` → `feat/g7-debug-overlay` | — | Awaiting verification | G6, G1–G5 and the first G7 screen, each on top of the one before |
 | `fix/h-savegate-yaml`, `fix/ci-name-failed-tests` | — | Awaiting verification | H-SAVEGATE-YAML, the D1 deferral text; CI diagnostics |
 
 ---

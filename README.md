@@ -80,7 +80,7 @@ cargo run -p polytope-testsim -- hashes --log run.log > hashes.txt
 
 In the client: click to capture the mouse (Esc frees it), WASD to walk, Space to jump, F
 to toggle flying (Space up, left Shift down), Tab to switch between the player and a free
-camera.
+camera, F3 to show or hide the debug overlay.
 
 ## Crate classes
 
