@@ -217,3 +217,94 @@ jobs:
                 body,
               });
             }
+
+  world-fuzz:
+    name: world fuzz (edits, canonical form)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    # PLAN.md H3, VERIFICATION.md 1.10: random edit sequences on worldgen terrain
+    # against an independent model, with palettes grown past every width step and
+    # into the dense form and back, then a save, a load and a replay of the rest.
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      - name: Preflight
+        run: cargo run --locked --release --quiet --package xtask -- preflight
+
+      # Same rule as the replay fuzz above: the window comes from the date and is
+      # in the log.
+      - name: Choose tonight's seed window
+        id: window
+        run: |
+          day=$(date -u +%j)
+          year=$(date -u +%Y)
+          from=$(( (year * 366 + 10#$day) * 2048 ))
+          echo "from=$from" >> "$GITHUB_OUTPUT"
+          echo "sweeping seeds $from..$(( from + 2048 ))"
+
+      - name: Fuzz sweep
+        run: |
+          set -o pipefail
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            fuzz --from ${{ steps.window.outputs.from }} --count 2048 \
+            2>&1 | tee world-fuzz.log
+
+      - name: Upload the sweep log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: world-fuzz-log
+          path: world-fuzz.log
+          retention-days: 30
+
+      - name: File an issue (PLAN.md H3)
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const marker = '<!-- polytope-nightly-world-fuzz -->';
+            let log = '';
+            try { log = fs.readFileSync('world-fuzz.log', 'utf8'); } catch (e) { log = '(no log captured)'; }
+            const tail = log.split('\n').slice(-60).join('\n');
+
+            const existing = await github.rest.issues.listForRepo({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'nightly-fuzz',
+              per_page: 100,
+            });
+            const open = existing.data.find(i => i.body && i.body.includes(marker));
+
+            const body = [
+              marker,
+              `The nightly world fuzz failed on \`${context.sha.slice(0, 12)}\`.`,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              '',
+              'Each FAILED line names its seed and the command that reproduces it.',
+              '',
+              '```',
+              tail,
+              '```',
+            ].join('\n');
+
+            if (open) {
+              // One issue per outage, as above.
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: open.number,
+                body,
+              });
+            } else {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: 'Nightly world fuzz found a difference',
+                labels: ['nightly-fuzz'],
+                body,
+              });
+            }

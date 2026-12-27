@@ -81,6 +81,16 @@ pub struct Digger {
     z: i32,
 }
 
+impl Digger {
+    pub(crate) fn at(v: VoxelCoord) -> Self {
+        Self {
+            x: v.x,
+            y: v.y,
+            z: v.z,
+        }
+    }
+}
+
 impl Component for Digger {
     fn decode(b: &[u8]) -> Option<Self> {
         let w = |i: usize| Some(i32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?));
@@ -189,10 +199,19 @@ fn ore_voxels(d: &ChunkDescriptor) -> Result<Vec<VoxelCoord>, String> {
 }
 
 /// SplitMix64: a pure function of the seed.
-struct Rng(u64);
+pub(crate) struct Rng(u64);
 
 impl Rng {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn new(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    /// Uniform enough in `0..n` for a script; `n` must not be 0.
+    pub(crate) fn below(&mut self, n: u64) -> u64 {
+        (self.next() >> 8) % n
+    }
+
+    pub(crate) fn next(&mut self) -> u64 {
         self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut z = self.0;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
@@ -204,7 +223,7 @@ impl Rng {
 /// The scripted inputs: mine at the start, then mining and voxel writes around
 /// the ore about every other tick.
 fn inputs(ore: &[VoxelCoord]) -> Vec<TickInput> {
-    let mut rng = Rng(SAVE_SEED);
+    let mut rng = Rng::new(SAVE_SEED);
     (0..SESSION_TICKS as usize)
         .map(|t| {
             if t < 3 {
@@ -252,6 +271,15 @@ impl Fixture {
         })
     }
 
+    pub fn descriptor(&self) -> &ChunkDescriptor {
+        &self.descriptor
+    }
+
+    /// The session's world before anything is in it.
+    pub fn world(&self) -> World<Digger> {
+        Self::fresh(&self.descriptor, &self.leaves)
+    }
+
     fn fresh(descriptor: &ChunkDescriptor, leaves: &Arc<Vec<Hash>>) -> World<Digger> {
         World::with_terrain(
             SAVE_SEED,
@@ -269,11 +297,7 @@ impl Fixture {
             schedule: SCHEDULE,
             fresh: Box::new(move || Self::fresh(&d1, &l1)),
             initial: Box::new(move |w| {
-                w.spawn(Digger {
-                    x: at.x,
-                    y: at.y,
-                    z: at.z,
-                });
+                w.spawn(Digger::at(at));
             }),
         }
     }
@@ -427,9 +451,15 @@ pub fn export<S: ChunkStore>(store: &S) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Strict import into an empty `store`: wrong magic, version, order, length or
-/// trailing bytes are errors. Records stay opaque (the loader validates them).
-pub fn import<S: ChunkStore>(store: &mut S, bytes: &[u8]) -> Result<(), String> {
+/// Strict import of `expected`'s records into an empty `store`: wrong magic,
+/// version, order, length or trailing bytes, or a record of any other chunk, are
+/// errors, and nothing is committed. Records stay opaque (the loader validates
+/// them).
+pub fn import<S: ChunkStore>(
+    store: &mut S,
+    expected: ChunkKey,
+    bytes: &[u8],
+) -> Result<(), String> {
     let mut at = 0usize;
     let mut take = |n: usize| -> Result<&[u8], String> {
         let s = bytes.get(at..at.checked_add(n).ok_or("length overflow")?);
@@ -451,6 +481,11 @@ pub fn import<S: ChunkStore>(store: &mut S, bytes: &[u8]) -> Result<(), String> 
         let kind = take(1)?[0];
         let chunk: ChunkKey = u64_of(take(8)?);
         let key = u64_of(take(8)?);
+        if chunk != expected {
+            return Err(format!(
+                "record of chunk {chunk}, expected chunk {expected}"
+            ));
+        }
         let len = u32_of(take(4)?) as usize;
         let b = take(len)?.to_vec();
         let order = (chunk, kind, key);
@@ -471,12 +506,35 @@ pub fn import<S: ChunkStore>(store: &mut S, bytes: &[u8]) -> Result<(), String> 
     store.commit().map_err(|e| e.to_string())
 }
 
+/// A scratch directory under `work`, removed on drop, so an error leaves nothing
+/// behind either. Bind it before the store in it: Windows cannot remove an open
+/// file, and locals drop in reverse order.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(work: &Path, name: &str) -> Result<Self, String> {
+        let dir = work.join(format!("{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        Ok(Self(dir))
+    }
+
+    fn open(&self) -> Result<RedbStore, String> {
+        RedbStore::open(self.0.join("store.redb")).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Runs the session through a redb-backed persister in `work`, self-checks the
 /// load, and returns the report and the export. `work` is left clean.
 pub fn run_session(fx: &Fixture, work: &Path) -> Result<(Report, Vec<u8>), String> {
-    let path = work.join("session.redb");
-    let _ = fs::remove_file(&path);
-    let store = RedbStore::open(&path).map_err(|e| e.to_string())?;
+    let scratch = Scratch::new(work, "session")?;
+    let store = scratch.open()?;
     let key = u64::from(SAVE_CHUNK);
     let mut p = Persister::new(
         store,
@@ -485,7 +543,7 @@ pub fn run_session(fx: &Fixture, work: &Path) -> Result<(Report, Vec<u8>), Strin
         fx.setup(),
         SNAPSHOT_EVERY,
     );
-    let mut world = Fixture::fresh(&fx.descriptor, &fx.leaves);
+    let mut world = fx.world();
     (fx.setup().initial)(&mut world);
     let mut roots = Vec::new();
     for input in inputs(&fx.ore) {
@@ -499,8 +557,6 @@ pub fn run_session(fx: &Fixture, work: &Path) -> Result<(Report, Vec<u8>), Strin
         return Err("the session does not load back to its own roots".into());
     }
     let bytes = export(p.store())?;
-    drop(p);
-    let _ = fs::remove_file(&path);
     let report = Report {
         seed: SAVE_SEED,
         chunk: SAVE_CHUNK,
@@ -520,10 +576,9 @@ fn load_export(
     ticks: u64,
     work: &Path,
 ) -> Result<(Hash, Hash), String> {
-    let path = work.join("import.redb");
-    let _ = fs::remove_file(&path);
-    let mut store = RedbStore::open(&path).map_err(|e| e.to_string())?;
-    import(&mut store, export_bytes)?;
+    let scratch = Scratch::new(work, "import")?;
+    let mut store = scratch.open()?;
+    import(&mut store, u64::from(SAVE_CHUNK), export_bytes)?;
     let (w, rep) = load_world_report(
         &store,
         u64::from(SAVE_CHUNK),
@@ -532,8 +587,6 @@ fn load_export(
         Some(ticks),
     )
     .map_err(|e| format!("load: {e:?}"))?;
-    drop(store);
-    let _ = fs::remove_file(&path);
     if rep.fell_back {
         return Err("load fell back to the previous snapshot".into());
     }
@@ -564,6 +617,17 @@ pub fn verify(
     golden: Option<&str>,
     work: &Path,
 ) -> Result<String, String> {
+    verify_with(&Fixture::new()?, dir, expect_platforms, golden, work)
+}
+
+/// [`verify`] with the fixture (seconds to build) supplied.
+fn verify_with(
+    fx: &Fixture,
+    dir: &Path,
+    expect_platforms: Option<usize>,
+    golden: Option<&str>,
+    work: &Path,
+) -> Result<String, String> {
     let mut reports = Vec::new();
     find(dir, REPORT_FILE, &mut reports)?;
     reports.sort();
@@ -579,7 +643,6 @@ pub fn verify(
     if reports.is_empty() {
         return Err(format!("no {REPORT_FILE} under {}", dir.display()));
     }
-    let fx = Fixture::new()?;
     let mut base: Option<(String, Report, Vec<u8>)> = None;
     for rp in &reports {
         let name = rp
@@ -600,7 +663,7 @@ pub fn verify(
                 "{name}: export does not match its report's save digest"
             ));
         }
-        match load_export(&fx, &bytes, rep.ticks(), work) {
+        match load_export(fx, &bytes, rep.ticks(), work) {
             Ok((chunk, state)) => {
                 if chunk != rep.chunk_root || state != rep.state_root {
                     problems.push(format!(
