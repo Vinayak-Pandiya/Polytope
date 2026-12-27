@@ -152,8 +152,48 @@ fn cold_start_to_walkable() {
     assert_eq!(bridge.health(), Ok(()));
 }
 
+/// The most the sim is behind while this loop runs for `time`, or until every one
+/// of `band` has been requested (48 a pass) and delivered.
+fn max_lag(
+    bridge: &Bridge,
+    t0: Instant,
+    last: &mut u64,
+    time: Duration,
+    band: &[SectionIndex],
+) -> u64 {
+    let (mut sent, mut worst, mut delivered) = (0, 0, 0usize);
+    let begin = Instant::now();
+    while begin.elapsed() < time && (band.is_empty() || delivered < band.len()) {
+        std::thread::sleep(Duration::from_millis(3));
+        if sent < band.len() {
+            let end = (sent + 48).min(band.len());
+            bridge.request_sections(band[sent..end].to_vec());
+            sent = end;
+        }
+        for o in bridge.drain_outputs() {
+            *last = o.tick;
+            delivered += o.dirty_sections.len();
+            assert_eq!(o.coalesced, 0);
+        }
+        worst = worst.max(lag(t0, *last));
+    }
+    println!(
+        "{delivered}/{} sections in {:?}, max sim lag {worst} ticks",
+        band.len(),
+        begin.elapsed()
+    );
+    assert_eq!(delivered, band.len());
+    worst
+}
+
 /// F2 finding F-1: streaming the surface band at the client's 48 sections per
 /// tick must not make the sim fall behind (generation is off the sim thread).
+///
+/// Behind what it is with nothing to stream: GitHub's macOS runners take up to
+/// 75 ms over a 3 ms sleep, so an idle sim is 3 ticks late there, and an absolute
+/// limit measures the runner. Where idling costs nothing the limit is 2 ticks. A
+/// single hiccup in either half can still fail an attempt; a sim that streaming
+/// does slow fails all three.
 #[test]
 #[cfg_attr(debug_assertions, ignore)]
 fn streaming_does_not_slow_the_sim() {
@@ -161,7 +201,12 @@ fn streaming_does_not_slow_the_sim() {
     // Past the cold start: the first tick comes only after the leaf table, and
     // the sim then catches up the ticks it owes.
     let mut last = 0;
+    let caught_up = Instant::now();
     while last == 0 || lag(t0, last) > 1 {
+        assert!(
+            caught_up.elapsed() < Duration::from_secs(120),
+            "never caught up"
+        );
         std::thread::sleep(Duration::from_millis(5));
         last = bridge.drain_outputs().last().map_or(last, |o| o.tick);
     }
@@ -171,28 +216,13 @@ fn streaming_does_not_slow_the_sim() {
                 .flat_map(move |z| (10..20u8).filter_map(move |y| SectionIndex::new(x, y, z).ok()))
         })
         .collect();
-    let (mut sent, mut max_lag, mut delivered) = (0, 0, 0usize);
-    let begin = Instant::now();
-    while delivered < band.len() && begin.elapsed() < Duration::from_secs(120) {
-        std::thread::sleep(Duration::from_millis(3));
-        if sent < band.len() {
-            let end = (sent + 48).min(band.len());
-            bridge.request_sections(band[sent..end].to_vec());
-            sent = end;
-        }
-        for o in bridge.drain_outputs() {
-            last = o.tick;
-            delivered += o.dirty_sections.len();
-            assert_eq!(o.coalesced, 0);
-        }
-        max_lag = max_lag.max(lag(t0, last));
-    }
-    println!(
-        "streamed {delivered}/{} sections in {:?}, max sim lag {max_lag} ticks",
-        band.len(),
-        begin.elapsed()
-    );
-    assert_eq!(delivered, band.len());
-    assert!(max_lag <= 2, "sim fell {max_lag} ticks behind");
+    let mut attempts = Vec::new();
+    let kept_up = (0..3).any(|_| {
+        let idle = max_lag(&bridge, t0, &mut last, Duration::from_secs(3), &[]);
+        let streaming = max_lag(&bridge, t0, &mut last, Duration::from_secs(120), &band);
+        attempts.push((idle, streaming));
+        streaming <= idle.max(1) + 1
+    });
+    assert!(kept_up, "(idle, streaming) lag in ticks: {attempts:?}");
     assert_eq!(bridge.health(), Ok(()));
 }
