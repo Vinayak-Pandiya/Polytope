@@ -22,7 +22,6 @@ use crate::world::{Sim, Streaming};
 
 /// What a menu can ask for.
 #[derive(Message, Clone, Debug, PartialEq, Eq)]
-#[allow(dead_code)] // until the save menu (G7) sends them; `Quit` is the window's.
 pub enum SaveCommand {
     SaveNow,
     /// Save, then close the game.

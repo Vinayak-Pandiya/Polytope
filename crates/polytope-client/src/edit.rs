@@ -16,9 +16,11 @@
 use bevy::prelude::*;
 use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow};
 use polytope_bridge::{EYE_HEIGHT, MaterialId, REACH, RejectReason, Rejection};
+use polytope_ui::theme::{Corner, Paint, Space, Style, TextRole};
 
 use crate::camera::{CameraMode, FlyCamera};
 use crate::target::{Action, Hit, command, raycast};
+use crate::ui::materials::name;
 use crate::world::{PlayerMarker, Sim, Streaming};
 
 /// How far the highlight ray looks, metres: beyond the sim's reach on purpose.
@@ -32,7 +34,7 @@ const MARKER_TO_EYE: f32 = EYE_HEIGHT as f32 - 0.9;
 #[derive(Resource, Default)]
 pub struct Target(pub Option<Hit>);
 
-/// The material `Place` uses (keys 1-9).
+/// The material `Place` uses: keys 1-9, or the picker (`ui/materials.rs`).
 #[derive(Resource)]
 pub struct Held(pub u16);
 
@@ -80,14 +82,18 @@ pub fn setup_hud(mut commands: Commands) {
     commands.spawn((
         HudText,
         Text::new(""),
-        TextFont {
-            font_size: 20.0.into(),
+        Style {
+            background: Some(Paint::Surface),
+            text: Some(Paint::Text),
+            font: Some(TextRole::Body),
+            padding: Some(Space::S),
+            radius: Some(Corner::S),
             ..default()
         },
-        TextColor(Color::WHITE),
+        // The debug overlay has the top.
         Node {
             position_type: PositionType::Absolute,
-            top: px(8),
+            bottom: px(8),
             left: px(8),
             ..default()
         },
@@ -202,8 +208,8 @@ pub fn hud_text(
         None => "-".into(),
     };
     let mut s = format!(
-        "material {} (keys 1-9)   LMB mine   RMB place   target {aimed}   reach {REACH} m",
-        held.0
+        "{} (keys 1-9, M)   LMB mine   RMB place   F2 worlds   target {aimed}   reach {REACH} m",
+        name(held.0)
     );
     if time.elapsed_secs() - hud.at < MESSAGE_SECS && !hud.message.is_empty() {
         s.push('\n');

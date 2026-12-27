@@ -13,7 +13,7 @@ use crate::camera::{CameraMode, FlyCamera};
 use crate::world::{Sim, Streaming};
 
 /// Last intent sent, so unchanged frames send nothing.
-#[derive(Resource, Default)]
+#[derive(Resource, Default, PartialEq, Debug)]
 pub struct SentIntent {
     dir: [i8; 3],
     jump: bool,

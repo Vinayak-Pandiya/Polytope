@@ -295,7 +295,7 @@ save session today; what is missing is the gate that keeps it so.
 | G4 | Rich text | **In review** | `409b49b`, same branch |
 | G5 | Focus and navigation | **In review** | `accb853`, same branch. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
 | G6 | Theming | **In review** | `1302222`, same branch, with `cargo xtask lint-ui-colours` in CI |
-| G7 | M1 screens | **Partly in review** | `1187f35`: the debug overlay (F3). The material picker needs F4 and the save menu F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
+| G7 | M1 screens | **In review** | Debug overlay (F3) `1187f35`. `feat/g7-screens`: the material picker (M, or the gamepad's north button; it sets the same selection as the keys 1–9) and the save menu (F2, or start). Tests work both by keyboard alone and by gamepad alone, and check that the game gets no input meanwhile. The save menu lists the worlds in `saves/` and sends F5's commands, so the branch contains `feat/f5-client-save` at `b2d87b3` |
 | H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
 | H2 | Long-run soak (world) | **In review** | Branch `feat/f6-edit-replay`: `worldtool soak` and the nightly `world-soak` job. **Deviation, needs the owner's approval:** an edit addresses one chunk (Q8), so the 25 chunks are 25 separate worlds and nobody walks from one into the next. The two weeks of green nights start when it is on `master` |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |

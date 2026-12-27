@@ -81,22 +81,27 @@ impl Ui {
 
     pub fn button(&mut self, state: ButtonState) {
         let window = self.window;
-        self.send(WindowEvent::MouseButtonInput(MouseButtonInput {
+        let event = MouseButtonInput {
             button: MouseButton::Left,
             state,
             window,
-        }));
+        };
+        // As winit does: for `ButtonInput`, and for picking.
+        self.app.world_mut().write_message(event);
+        self.send(WindowEvent::MouseButtonInput(event));
     }
 
     pub fn wheel(&mut self, unit: MouseScrollUnit, x: f32, y: f32) {
         let window = self.window;
-        self.send(WindowEvent::MouseWheel(MouseWheel {
+        let event = MouseWheel {
             unit,
             x,
             y,
             window,
             phase: TouchPhase::Moved,
-        }));
+        };
+        self.app.world_mut().write_message(event);
+        self.send(WindowEvent::MouseWheel(event));
     }
 
     pub fn drag(&mut self, from: Vec2, to: Vec2) {
@@ -110,10 +115,17 @@ impl Ui {
     pub fn key_event(&mut self, key: Key, text: Option<&str>, state: ButtonState) {
         let window = self.window;
         self.app.world_mut().write_message(KeyboardInput {
-            // Bevy's Tab navigation reads these; the rest goes by logical key.
-            key_code: match key {
+            // Bevy's Tab navigation reads the first two and the client's game keys
+            // are the rest; the widgets go by logical key.
+            key_code: match &key {
                 Key::Tab => KeyCode::Tab,
                 Key::Shift => KeyCode::ShiftLeft,
+                Key::Escape => KeyCode::Escape,
+                Key::Space => KeyCode::Space,
+                Key::F2 => KeyCode::F2,
+                Key::Character(c) if c == "m" => KeyCode::KeyM,
+                Key::Character(c) if c == "w" => KeyCode::KeyW,
+                Key::Character(c) if c == "2" => KeyCode::Digit2,
                 _ => KeyCode::Unidentified(NativeKeyCode::Unidentified),
             },
             logical_key: key,
