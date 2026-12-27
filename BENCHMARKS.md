@@ -165,36 +165,38 @@ table.
 ## Machines
 
 Numbers below are from GitHub's hosted runners: shared, virtual, and without a GPU. They
-are neither the reference machine nor the medium tier. Commit `e236056`, Budgets run
-52183265694, one run per platform, release profile.
+are neither the reference machine nor the medium tier. Release profile, one run per
+platform. Linux and Windows: commit `e236056`, Budgets run 52183265694. macOS: commit
+`6aee504`, Budgets run 52181723408; the later macOS jobs got no machine. The code measured
+is the same in both; only the report changed, gaining the "terrain meshed" row and the
+split of the dense rehash, so macOS has neither.
 
 | | Linux | Windows | macOS |
 |---|---|---|---|
 | Runner | `ubuntu-24.04` | `windows-2025` | `macos-15` |
-| CPU | AMD EPYC 7763, 4 threads | AMD EPYC 7763, 4 threads | _from CI_ |
-| RAM | 16 GB | 16 GB | _from CI_ |
+| CPU | AMD EPYC 7763, 4 threads | AMD EPYC 7763, 4 threads | Apple M1 (virtual), 3 threads |
+| RAM | 16 GB | 16 GB | 7 GB |
 
 ## Results
 
-Median / p90. **_from CI_ means the macOS job had not been given a machine when this was
-written, not that it passed.**
+Median / p90.
 
-| Budget | Limit | Linux | Windows | macOS | Verdict (Linux, Windows) |
+| Budget | Limit | Linux | Windows | macOS | Verdict |
 |---|---|---|---|---|---|
-| Generate one surface section, cold column | < 2 ms | 0.832 / 1.053 ms | 0.890 / 1.117 ms | _from CI_ | met |
-| Mesh one section, LOD 0 | < 1 ms | 0.285 / 0.453 ms | 0.361 / 0.577 ms | _from CI_ | met |
-| Edit to visible: decode and remesh, CPU part | one frame, 16.7 ms | 0.556 / 0.651 ms | 0.699 / 0.863 ms | _from CI_ | part only |
-| Sim tick, walking + 1 edit | < 5 ms | 0.017 / 0.018 ms | 0.018 / 0.019 ms | _from CI_ | met |
-| Rehash after a one-voxel edit, generated section | < 0.2 ms | 0.016 / 0.092 ms | 0.017 / 0.095 ms | _from CI_ | met |
-| Rehash after a one-voxel edit, dense section | < 0.2 ms | 0.517 / 0.538 ms | 0.498 / 0.529 ms | _from CI_ | **not met** |
-| Memory, default view (radius 8), no renderer | < 1.5 GB | 205 MiB | 202 MiB | _from CI_ | part only |
-| Memory, whole chunk at LOD 0, no renderer | < 1.5 GB | 682 MiB | 689 MiB | _from CI_ | part only |
-| Cold start to terrain meshed, no window | < 10 s | 2.56 / 2.56 s | 2.76 / 2.76 s | _from CI_ | part only |
-| Cold start to walkable, no window | < 10 s | 3.93 / 3.93 s | 3.94 / 3.94 s | _from CI_ | part only |
+| Generate one surface section, cold column | < 2 ms | 0.832 / 1.053 ms | 0.890 / 1.117 ms | 0.716 / 1.192 ms | met |
+| Mesh one section, LOD 0 | < 1 ms | 0.285 / 0.453 ms | 0.361 / 0.577 ms | 0.235 / 0.401 ms | met |
+| Edit to visible: decode and remesh, CPU part | one frame, 16.7 ms | 0.556 / 0.651 ms | 0.699 / 0.863 ms | 0.471 / 0.709 ms | part only |
+| Sim tick, walking + 1 edit | < 5 ms | 0.017 / 0.018 ms | 0.018 / 0.019 ms | 0.028 / 0.044 ms | met |
+| Rehash after a one-voxel edit, generated section | < 0.2 ms | 0.016 / 0.092 ms | 0.017 / 0.095 ms | 0.027 / 0.126 ms | met |
+| Rehash after a one-voxel edit, dense section | < 0.2 ms | 0.517 / 0.538 ms | 0.498 / 0.529 ms | 0.543 / 0.966 ms | **not met** |
+| Memory, default view (radius 8), no renderer | < 1.5 GB | 205 MiB | 202 MiB | 220 MiB | part only |
+| Memory, whole chunk at LOD 0, no renderer | < 1.5 GB | 682 MiB | 689 MiB | 757 MiB | part only |
+| Cold start to terrain meshed, no window | < 10 s | 2.56 / 2.56 s | 2.76 / 2.76 s | not measured yet | part only |
+| Cold start to walkable, no window | < 10 s | 3.93 / 3.93 s | 3.94 / 3.94 s | 3.95 / 3.95 s | part only |
 
 ## Analysis
 
-**Rehash, dense section: missed, at about 2.5 times the limit.** A section is dense when it holds
+**Rehash, dense section: missed on all three, at 2.5 to 2.7 times the limit.** A section is dense when it holds
 more than 4,096 distinct (material, density) pairs. A smaller section patches its
 canonical bytes in place after an edit; a dense one is re-encoded in full. That encoding
 is the cost: 0.46 ms on Linux and 0.44 ms on Windows, against 0.03 ms to hash the
@@ -212,10 +214,11 @@ times 28 bytes (position, normal, index), which is 762 MiB in RAM and the same a
 the GPU. Measure this one first on a real machine at `--radius 32`.
 
 **Cold start: walkable time is the fall, not the load.** The player drops 150 m from the
-default spawn and lands on a fixed tick, so both platforms give 3.93 s. Terrain is meshed
+default spawn and lands on a fixed tick, so all three platforms give 3.93 to 3.95 s. Terrain is meshed
 before that. A slower machine shows up in the "terrain meshed" row first.
 
-**Sim tick: the tail is generation.** The slowest ticks, about 1.1 ms, are consistent
+**Sim tick: the tail is generation.** The slowest ticks, 1.0 to 1.1 ms on
+Linux and Windows and 2.8 ms on macOS, are consistent
 with the first edit in a section having to generate it.
 
 **LOD regions: no §15 row, but the cost blocks the 1 km view (H-LOD).** From E5's tester,
