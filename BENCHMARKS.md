@@ -164,15 +164,59 @@ table.
 
 ## Machines
 
-_To be filled from the first three-platform run._
+Numbers below are from GitHub's hosted runners: shared, virtual, and without a GPU. They
+are neither the reference machine nor the medium tier. Commit `e236056`, Budgets run
+52183265694, one run per platform, release profile.
+
+| | Linux | Windows | macOS |
+|---|---|---|---|
+| Runner | `ubuntu-24.04` | `windows-2025` | `macos-15` |
+| CPU | AMD EPYC 7763, 4 threads | AMD EPYC 7763, 4 threads | _from CI_ |
+| RAM | 16 GB | 16 GB | _from CI_ |
 
 ## Results
 
-_To be filled from the first three-platform run._
+Median / p90. **_from CI_ means the macOS job had not been given a machine when this was
+written, not that it passed.**
+
+| Budget | Limit | Linux | Windows | macOS | Verdict (Linux, Windows) |
+|---|---|---|---|---|---|
+| Generate one surface section, cold column | < 2 ms | 0.832 / 1.053 ms | 0.890 / 1.117 ms | _from CI_ | met |
+| Mesh one section, LOD 0 | < 1 ms | 0.285 / 0.453 ms | 0.361 / 0.577 ms | _from CI_ | met |
+| Edit to visible: decode and remesh, CPU part | one frame, 16.7 ms | 0.556 / 0.651 ms | 0.699 / 0.863 ms | _from CI_ | part only |
+| Sim tick, walking + 1 edit | < 5 ms | 0.017 / 0.018 ms | 0.018 / 0.019 ms | _from CI_ | met |
+| Rehash after a one-voxel edit, generated section | < 0.2 ms | 0.016 / 0.092 ms | 0.017 / 0.095 ms | _from CI_ | met |
+| Rehash after a one-voxel edit, dense section | < 0.2 ms | 0.517 / 0.538 ms | 0.498 / 0.529 ms | _from CI_ | **not met** |
+| Memory, default view (radius 8), no renderer | < 1.5 GB | 205 MiB | 202 MiB | _from CI_ | part only |
+| Memory, whole chunk at LOD 0, no renderer | < 1.5 GB | 682 MiB | 689 MiB | _from CI_ | part only |
+| Cold start to terrain meshed, no window | < 10 s | 2.56 / 2.56 s | 2.76 / 2.76 s | _from CI_ | part only |
+| Cold start to walkable, no window | < 10 s | 3.93 / 3.93 s | 3.94 / 3.94 s | _from CI_ | part only |
 
 ## Analysis
 
-_To be filled from the first three-platform run._
+**Rehash, dense section: missed, about 2.5 times over.** A section is dense when it holds
+more than 4,096 distinct (material, density) pairs. A smaller section patches its
+canonical bytes in place after an edit; a dense one is re-encoded in full. That encoding
+is the cost: 0.46 ms on Linux and 0.44 ms on Windows, against 0.03 ms to hash the
+98,306 bytes. None of the 398 non-uniform sections in the sample is dense, and the miss
+is a tenth of the 5 ms tick, so this is a worst case to know about, not something to fix
+for M1. The fix, if a real world produces dense sections, is to patch the three bytes of
+the changed voxel and keep a count per distinct value, so that the encoder still notices
+when the section fits a palette again.
+
+**Memory: not missed, but the CPU rows understate the client.** The report holds indexed
+meshes. The client splits each mesh by material without sharing vertices
+(`split_by_material`) and keeps its copy after upload (`RenderAssetUsages::default()`).
+By arithmetic, not measurement: the whole chunk is 9,506,168 triangles, times 3 vertices,
+times 28 bytes (position, normal, index), which is 762 MiB in RAM and the same again on
+the GPU. Measure this one first on a real machine at `--radius 32`.
+
+**Cold start: walkable time is the fall, not the load.** The player drops 150 m from the
+default spawn and lands on a fixed tick, so both platforms give 3.93 s. Terrain is meshed
+before that. A slower machine shows up in the "terrain meshed" row first.
+
+**Sim tick: the tail is generation.** The slowest ticks, about 1.1 ms, are consistent
+with the first edit in a section having to generate it.
 
 ## What each row covers
 
@@ -191,8 +235,8 @@ _To be filled from the first three-platform run._
   on a generated section and on a synthetic one with 5,000 distinct voxels.
 - **Memory**: resident memory of a process holding the sim, the decoded copies and the
   LOD 0 meshes. No Bevy, no GPU buffers, no LOD regions.
-- **Cold start**: from `Bridge::start` to the player on the ground with the 3 × 3 columns
-  around them decoded and meshed. It includes the 150 m drop from the default spawn. It
+- **Cold start**: from `Bridge::start` to the 3 × 3 columns around the spawn decoded and
+  meshed, and to the player standing there after the drop from the default spawn. It
   has no window, renderer or shader compilation, and the runs share one process, so only
   the first can meet a cold disk cache.
 
