@@ -1,5 +1,5 @@
-//! `gen` / `gate` / `verify` -- the world's command-line tooling. `replay` and
-//! `sections` arrive with phase D.
+//! `gen` / `gate` / `verify` / `sections` -- the world's command-line tooling.
+//! `replay` arrives with PLAN.md F6.
 //!
 //! ```text
 //! worldtool gen    --seed N --chunk K --out FILE     one chunk's gate file
@@ -7,6 +7,7 @@
 //! worldtool verify --dir DIR [--expect-platforms N] [--golden]
 //! worldtool save-gate   --out-dir DIR [--golden-out FILE]   the D5 session: report + export
 //! worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
+//! worldtool sections --save FILE.ptsave --chunk K [--dump]  what a save holds
 //! ```
 //!
 //! `gate` is what each CI platform runs; `verify` is what the comparison job
@@ -28,15 +29,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use polytope_store::InMemoryStore;
 use polytope_worldtool::gate::{GATE_SEED, GATE_SET, GOLDEN, GateFile, golden_line, verify};
-use polytope_worldtool::save_gate;
+use polytope_worldtool::{save_gate, sections};
 
 const USAGE: &str = "usage:
   worldtool gen    --seed N --chunk K --out FILE
   worldtool gate   --out-dir DIR [--golden-out FILE]
   worldtool verify --dir DIR [--expect-platforms N] [--golden]
   worldtool save-gate   --out-dir DIR [--golden-out FILE]
-  worldtool save-verify --dir DIR [--expect-platforms N] [--golden]";
+  worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
+  worldtool sections --save FILE.ptsave --chunk K [--dump]";
 
 /// `--flag value` pairs and bare `--flag`s; anything else is an error.
 fn flags(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<(String, String)>, String> {
@@ -139,6 +142,18 @@ fn run(args: &[String]) -> Result<(), String> {
             println!(
                 "{}",
                 save_gate::verify(Path::new(need(&f, "--dir")?), n, golden, &work)?
+            );
+        }
+        "sections" => {
+            let f = flags(rest, &["--save", "--chunk"], &["--dump"])?;
+            let path = need(&f, "--save")?;
+            let bytes = fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+            let chunk = num(need(&f, "--chunk")?, "chunk")?;
+            let mut store = InMemoryStore::new();
+            save_gate::import(&mut store, chunk, &bytes)?;
+            print!(
+                "{}",
+                sections::report(&store, chunk, get(&f, "--dump").is_some())?
             );
         }
         other => return Err(format!("unknown command {other}")),

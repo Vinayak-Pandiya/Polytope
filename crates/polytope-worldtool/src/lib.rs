@@ -25,6 +25,7 @@ use polytope_worldgen::{ChunkDescriptor, Generator};
 pub mod persist;
 pub mod persister;
 pub mod save_gate;
+pub mod sections;
 
 /// Generated sections of one chunk, `worldgen(descriptor, section_index)`.
 ///
