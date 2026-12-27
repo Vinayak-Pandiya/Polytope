@@ -36,11 +36,11 @@ falls, and what state Vivarium is in. It is not Vivarium's plan; that lives in
 | **Skinning** (bone-distance / bone-heat weights) | `src/skin.rs` | `polytope-anim`, or a presentation module of morphogen | Presentation |
 | **Rig description**: limbs with `Role` (`Leg, Arm, Wing, Fin, Tail, Head, Antenna`), side, station (−1 rear … +1 front), bone chain, reach, rest direction, effector, mass, web area; spine, torso, look chain, joint limits, body length, hip height, mass, volume, wing span | `src/rig.rs` (`Rig`, `LimbRig`, `JointRig`, `Effector`) | Derived from the sim skeleton. Rig *geometry* that feeds capabilities and hitboxes is sim; using the rig for posing is presentation. | Split |
 | **Generalized motion clips**: curves over normalised time for root, spine and per-role effector goals in limb-normalised space, selected by role/side/station | `src/motion/clip.rs` (`Clip`, `Curve`, `Channel`, `Select`), `assets/motions/{idle,run,turn,walk}.ron` | Clip library as content-addressed data; evaluator in `polytope-anim` | Presentation (pose only) |
-| **Locomotion synthesis and IK** (shared cycle per creature, duty factor from speed, one ground query per plant, chain IK) | `src/motion/{mod.rs,chain.rs}`, `src/ik.rs`, `src/fabrik.rs` | `polytope-anim` (spec §10: gait, IK, balance). **Foot IK with ground raycasts is presentation only**, the standard game technique. | Presentation. Ground rays read the sim density field through a bridge read-only view. |
+| **Locomotion synthesis and IK** (shared cycle per creature, duty factor from speed, one ground query per plant, chain IK) | `src/motion/{mod.rs,chain.rs}` (the older `ik.rs`/`fabrik.rs` are deleted) | `polytope-anim` (spec §10: gait, IK, balance). **Foot IK with ground raycasts is presentation only**, the standard game technique. | Presentation. Ground rays read the sim density field through a bridge read-only view. |
 | **Root dynamics**: jump, strike, swim, fly controllers; `Body` summary (mass, body length, hip height, leg reach, wing span/area, fin area, volume, undulation, spring) | `src/dynamics/{jump,strike,swim,fly}.rs`, `src/dynamics/mod.rs` | Root motion that changes where a creature *is* is **sim**: it drives the creature's **capsule character controller** (M2-PLAYER / M9) in strict `f64`. Limb poses stay presentation. | Split, see §3 |
 | **Capability envelope and traits**: max step-up/down, gap span, slope, ledge, cruise/top speed, turning radius, safe fall, plus swim speed, dive depth, flight ceiling, glide ratio; named traits with thresholds | Vivarium PLAN 4b.1–4b.3, 6.4, 7.5 (analytic in `src/dynamics/*`: `max_jump`, `max_safe_drop`, `can_clear`, `swim_speed`, `flight_ceiling`, `can_fly`) | Per-creature values derived from the genome → controller parameters (**step offset = max step-up, slope limit = max slope**) → **racial abilities and disabilities** (PROJECT §3.11) → authority grants/denies (spec §7, §14) and capability-aware routing (M9) | **Sim** |
 | **Hitboxes** (proposal, owner direction 2026-12-27) | Bone chain and flesh radius per bone from `rig.rs` / `volume.rs` | Per-bone capsule (or box) hitboxes generated from the skeleton and girth genes, used for combat hit detection (M6) | **Sim** (hit detection is arbitrated) |
-| **LOD tables**: distant creatures play a per-species baked joint table (no IK) at ≤ 5 µs | Vivarium PLAN 7 (runtime budget), 7.5 | `polytope-anim` LOD, content-addressed by `hash(genome, LOD)` (spec §9) | Presentation |
+| **Baked tables (bake once, play back + foot IK)**: each creature's walk/run/fly cycles are baked once (~190 ms) and played back with foot IK (~2.5 µs) or without it at LOD (~1.3 µs); no per-frame simulation in game | `src/motion/lod.rs` (`Baked`, `Table`, `Lod`, `Fade`), versioned encoding + disk cache in `src/bake_io.rs` | `polytope-anim` LOD, content-addressed by `hash(genome, LOD)` (spec §9) | Presentation |
 | **Objective metrics and the random-sample method**: mesh validity, locomotion metrics, gene-space validity, the rejects folder | `Vivarium/.claude/VERIFICATION.md` §1, `src/motion/metrics.rs` | M3 test suites: random genomes per body plan with thresholds (≥ 90% valid meshes, ≥ 80% locomotion pass) | Test method |
 | **Authored-timing rule**: wind-up/active/recovery frame counts constant across body proportions | Vivarium SPEC §6, PLAN 4.4 | Move definitions in M5/M6 combat; spec §10 | Sim (timing), presentation (pose) |
 
@@ -94,11 +94,25 @@ direction 2026-12-26) replaces the Phase 3 runtime with Spore-style motion retar
 | 3–4, 4b | Original gait runtime, generalization, capabilities | Done, then superseded by Phase 7 (Phase 3 runtime deleted in the 7.1 fixes, `586029c`) |
 | 6 | Aquatic and flying (genes, swimming, flight) | Folded into 7.1 (genes) and 7.4 (runtime) |
 | 7.1 | Morphology v2: per-limb genes, 11 example body plans | **Done** (merges `46adca2`, `d71d1ec`, `d224d70`; mesh failures 0/8000) |
-| 7.2 | Motion core: rig, clips, evaluator, IK, locomotion, blending; walk/run/turn/idle | **Merged with open items** (merge `1acc64e`) |
-| 7.3 | Actions: jump, strike/punch, grab, idle variations, look-at | **In verification** (root controllers merged `457bb5d`, fixes `25f3da8`) |
-| 7.4 | Media: swim and fly as clips on the same core | **In verification** |
-| 7.5 | Geometric capability envelope + traits, routing on the new locomotion, baked LOD tables, legacy deletion | **Next** |
+| 7.2 | Motion core: rig, clips, evaluator, IK, locomotion, blending; walk/run/turn/idle; baked playback + foot IK as default runtime | **Done** (main `735bbbc`; stepped course 42/42 walk and run within 5 cm, holds on 40 unseen seeds) |
+| 7.3 | Actions: jump, strike/punch, grab, idle variations, look-at | **Done** (merge `661cad9`) |
+| 7.4 | Media: swim and fly as clips on the same core | **Done** (merge `5e4a9f6`) |
+| 7.5 | Geometric capability envelope + traits, routing on the new locomotion, baked LOD tables, legacy deletion | **Done** (merge `5214834`). Phase 7 accepted 2026-12-27, PASS WITH FINDINGS |
 | 5 | Decision: sampling at scale (150 genomes), clip capture, blinded review panel, written decision | Not started; runs after Phase 7 |
+
+Integration surface (main `735bbbc`): Vivarium is a library crate (`src/lib.rs`,
+`vivarium::build` → creature + `Baked`), with a `Ground` trait in `src/ground.rs` and a
+byte-stable bake encoding in `src/bake_io.rs`. **Blocking for Polytope integration:** the
+`Ground` trait exists but nothing uses it yet; `Animator`, `Lod`, `Action`, `Media` and
+`Router` still take the concrete `&Terrain` (about 15 public functions) and `route::Map`
+reads arena boxes directly. Switch them to `&dyn Ground` before the bridge hooks up voxel
+ground.
+
+Open findings from the Phase 7 acceptance (game-grade, not blocking): swing shin clips the
+ridge on some fast runs; swing-foot snaps over drops on big runners; land creatures swim
+upright; wing tips dip through the ground on take-off/landing (worst 48 cm); wing T-pose on
+spot turns; torso clips step corners on high-step routes; wide creatures advertise a 0 gap
+jump; two seeds over-advertise a route they can't carry out.
 
 Vivarium budgets that become M3 inputs: genome → posed creature < 500 ms;
 skeleton+volume+mesh < 200 ms; < 15,000 triangles at full LOD; < 120 bones (Vivarium
