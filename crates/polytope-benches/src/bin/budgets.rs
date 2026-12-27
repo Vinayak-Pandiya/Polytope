@@ -9,7 +9,7 @@
 //! The world is the one the client starts in: seed 42, chunk 0, the default
 //! spawn.
 
-use polytope_bridge::present::RenderWorld;
+use polytope_bridge::present::{LodRegion, RenderSection, RenderWorld};
 use polytope_bridge::{Bridge, BridgeConfig, Clock, TickOutput, worldgen_source};
 use polytope_sim_core::{
     Actor, EntityId, InputCommand, MaterialId, Player, Schedule, System, VoxelCoord, World,
@@ -165,7 +165,10 @@ impl Headless {
 
     /// Rebuilds and holds the mesh of a loaded section.
     fn mesh(&mut self, i: SectionIndex) {
-        let m = self.copies.mesh(i).unwrap();
+        let min = [i.x(), i.y(), i.z()].map(i64::from);
+        let m = self
+            .copies
+            .mesh(&LodRegion { level: 0, min }, [[0.0; 3]; 2]);
         self.meshes
             .insert(i, (m.positions, m.normals, m.materials, m.indices));
     }
@@ -205,7 +208,7 @@ impl Headless {
         let mut last = self.next_output();
         loop {
             for (i, bytes) in &last.dirty_sections {
-                self.copies.insert(*i, bytes).unwrap();
+                self.copies.insert(*i, RenderSection::decode(bytes).unwrap());
             }
             if want.iter().all(|&i| self.copies.contains(i)) {
                 break;
@@ -273,7 +276,7 @@ fn edits(h: &mut Headless, mut last: TickOutput) -> (Vec<f64>, Vec<f64>) {
         arrive.push(ms(start.elapsed()));
         let start = Instant::now();
         for (index, bytes) in &last.dirty_sections {
-            h.copies.insert(*index, bytes).unwrap();
+            h.copies.insert(*index, RenderSection::decode(bytes).unwrap());
         }
         for &index in &last.remesh {
             if h.copies.contains(index) {
@@ -523,8 +526,8 @@ fn main() {
         "\n### Not measured here\n
 | Budget | Why |
 |---|---|
-| Edit to visible remesh on the first frame after the tick | not landed yet: E4 (edits still share the client's 16-per-frame remesh queue with streaming, and no frame counter exists) and a renderer |
-| Memory with the LOD view, medium tier | the client does not draw LOD regions yet, and GPU memory needs a real machine |
+| Edit to visible remesh on the first frame after the tick | the client counts it (`EditLatency`, tested to be 1 without a renderer); what a screen shows needs a renderer |
+| Memory with the LOD view, medium tier | GPU memory needs a real machine |
 | 60 fps at 1 km view distance, medium tier | needs a GPU |
 | Cold start to walkable with a window, medium tier | needs a GPU; the row above has no window, renderer or shader compilation |
 | Cold start from a save | not landed yet: F5 (the client cannot load a save yet) |
