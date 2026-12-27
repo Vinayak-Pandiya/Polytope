@@ -1,5 +1,5 @@
 use super::*;
-use polytope_store::InMemoryStore;
+use polytope_store::{DeltaRecord, Head, InMemoryStore};
 
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ptsg-{name}-{}", std::process::id()));
@@ -29,6 +29,11 @@ fn report_round_trips_and_is_strict() {
     assert!(Report::decode(&bad).is_err());
     assert!(Report::decode("PTSG 2\n").is_err());
     assert!(Report::decode(&r.encode().replace("ticks 5", "ticks 4")).is_err());
+    let skipped = r.encode().replace("\n2 ", "\n3 ");
+    assert_eq!(
+        Report::decode(&skipped).unwrap_err(),
+        "tick line 3 out of order"
+    );
 }
 
 fn store_with_records() -> InMemoryStore {
@@ -128,8 +133,9 @@ fn a_scratch_store_is_removed_on_an_early_return() {
 }
 
 /// The real session (release only: the real leaf table is minutes in debug):
-/// two "platforms" that agree pass and equal the golden; a perturbed tick root
-/// is named by tick; a perturbed export byte fails; a missing platform fails.
+/// two "platforms" that agree pass and equal the golden, and each thing `verify`
+/// checks, broken on its own, is reported by exactly the diagnostics listed for
+/// it. Removing any one check makes this fail.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "~30 s in release, minutes in debug")]
 fn session_verifies_and_perturbations_are_named() {
@@ -143,31 +149,117 @@ fn session_verifies_and_perturbations_are_named() {
         fs::write(p.join(REPORT_FILE), r.encode()).unwrap();
         fs::write(p.join(EXPORT_FILE), b).unwrap();
     };
+    // Exactly these problems, one per line, in order.
+    let refused = |what: &str, platforms: usize, golden: Option<&str>, want: &[&str]| {
+        let err = verify_with(&fx, &d, Some(platforms), golden, &d).unwrap_err();
+        let got: Vec<&str> = err.lines().collect();
+        assert_eq!(got.len(), want.len(), "{what}: {err}");
+        for (g, w) in got.iter().zip(want) {
+            assert!(g.contains(w), "{what}: expected {w:?} in {g:?}");
+        }
+    };
     put("a", &report, &bytes);
     put("b", &report, &bytes);
     let ok = verify(&d, Some(2), Some(SAVE_GOLDEN), &d).unwrap();
     assert!(ok.contains("equal to golden"), "{ok}");
-    assert!(
-        verify(&d, Some(3), None, &d)
-            .unwrap_err()
-            .contains("expected 3")
+    refused(
+        "missing platform",
+        3,
+        None,
+        &["expected 3 platforms, found 2"],
+    );
+    let mut other = report.clone();
+    other.seed += 1;
+    refused(
+        "golden",
+        2,
+        Some(&other.golden_line()),
+        &["does not match the golden line"],
     );
 
-    // A different tick root on platform b, with the final root kept.
-    let mut bad = report.clone();
-    bad.roots[10][0] ^= 1;
-    put("b", &bad, &bytes);
-    let err = verify(&d, Some(2), None, &d).unwrap_err();
-    assert!(err.contains("first divergent tick 11"), "{err}");
+    // Platform b's report disagrees with its own (good) export.
+    type Edit = fn(&mut Report);
+    let edits: [(&str, Edit, &[&str]); 4] = [
+        // The final root is kept, so only the per-tick comparison sees it.
+        (
+            "tick root",
+            |r| r.roots[10][0] ^= 1,
+            &["first divergent tick 11"],
+        ),
+        (
+            "save digest",
+            |r| r.save[0] ^= 1,
+            &["does not match its report's save digest", "reports differ"],
+        ),
+        (
+            "chunk root",
+            |r| r.chunk_root[0] ^= 1,
+            &["loaded here, chunk root", "reports differ"],
+        ),
+        (
+            "state root",
+            |r| r.state_root[0] ^= 1,
+            &["loaded here, chunk root", "reports differ"],
+        ),
+    ];
+    for (what, edit, want) in edits {
+        let mut bad = report.clone();
+        edit(&mut bad);
+        put("b", &bad, &bytes);
+        refused(what, 2, None, want);
+    }
 
-    // A flipped byte in the last delta record body: caught on load.
-    let mut flipped = bytes.clone();
-    let n = flipped.len();
-    flipped[n - 3] ^= 1;
-    let mut r2 = report.clone();
-    r2.save = section_leaf_hash(&flipped);
-    put("b", &r2, &flipped);
-    assert!(verify(&d, Some(2), None, &d).is_err());
+    // Platform b's export is damaged and its report's digest agrees with it.
+    let put_export = |b: &[u8]| {
+        let mut r = report.clone();
+        r.save = section_leaf_hash(b);
+        put("b", &r, b);
+    };
+    let chunk = u64::from(SAVE_CHUNK);
+    let imported = || {
+        let mut s = InMemoryStore::new();
+        import(&mut s, chunk, &bytes).unwrap();
+        s
+    };
+    // The last delta's recorded root (its body may be a no-op edit, which a
+    // load cannot tell from another no-op).
+    let s = imported();
+    let (tick, record) = s.deltas_from(chunk, 0).unwrap().pop().unwrap();
+    let mut record = DeltaRecord::decode(&record).unwrap();
+    record.root[0] ^= 1;
+    let good = export(&s).unwrap();
+    let mut flipped = good[..good.len() - record.encode().len()].to_vec();
+    flipped.extend_from_slice(&record.encode());
+    put_export(&flipped);
+    refused(
+        "delta",
+        2,
+        None,
+        &[
+            &format!("load: DeltaRoot {{ tick: {tick} }}"),
+            "reports differ",
+            "exports differ",
+        ],
+    );
+    // The current snapshot: it still loads, to the right roots, from the
+    // previous one. The gate does not accept that.
+    let mut s = imported();
+    let head = Head::decode(&s.get_head(chunk).unwrap().unwrap()).unwrap();
+    let mut snap = s.get_snapshot(chunk, head.slot()).unwrap().unwrap();
+    *snap.last_mut().unwrap() ^= 1;
+    s.put_snapshot(chunk, head.slot(), &snap);
+    s.commit().unwrap();
+    put_export(&export(&s).unwrap());
+    refused(
+        "current snapshot",
+        2,
+        None,
+        &["load fell back", "reports differ", "exports differ"],
+    );
+
+    // An unreadable report.
+    fs::write(d.join("b").join(REPORT_FILE), "PTSG 2\n").unwrap();
+    refused("bad report", 2, None, &["bad header"]);
 
     // Every run above, passing or failing, cleaned up its stores.
     assert_eq!(entries(&d), ["a", "b"]);

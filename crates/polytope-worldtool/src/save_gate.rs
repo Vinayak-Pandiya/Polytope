@@ -593,6 +593,17 @@ pub fn verify(
     golden: Option<&str>,
     work: &Path,
 ) -> Result<String, String> {
+    verify_with(&Fixture::new()?, dir, expect_platforms, golden, work)
+}
+
+/// [`verify`] with the fixture (seconds to build) supplied.
+fn verify_with(
+    fx: &Fixture,
+    dir: &Path,
+    expect_platforms: Option<usize>,
+    golden: Option<&str>,
+    work: &Path,
+) -> Result<String, String> {
     let mut reports = Vec::new();
     find(dir, REPORT_FILE, &mut reports)?;
     reports.sort();
@@ -608,7 +619,6 @@ pub fn verify(
     if reports.is_empty() {
         return Err(format!("no {REPORT_FILE} under {}", dir.display()));
     }
-    let fx = Fixture::new()?;
     let mut base: Option<(String, Report, Vec<u8>)> = None;
     for rp in &reports {
         let name = rp
@@ -629,7 +639,7 @@ pub fn verify(
                 "{name}: export does not match its report's save digest"
             ));
         }
-        match load_export(&fx, &bytes, rep.ticks(), work) {
+        match load_export(fx, &bytes, rep.ticks(), work) {
             Ok((chunk, state)) => {
                 if chunk != rep.chunk_root || state != rep.state_root {
                     problems.push(format!(
