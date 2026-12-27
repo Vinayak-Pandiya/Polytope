@@ -7,8 +7,9 @@
 //! world only through `polytope-bridge`: it submits input commands and renders
 //! the snapshots it is handed.
 //!
-//! Targeting raycasts are `f32` and live here. The resolved target becomes an
-//! integer voxel coordinate before it becomes an input command.
+//! Targeting raycasts are `f32` and live here ([`target`], [`edit`]). The
+//! resolved target becomes an integer voxel coordinate before it becomes an
+//! input command.
 //!
 //! # Architecture
 //!
@@ -25,8 +26,10 @@
 
 mod camera;
 mod clock;
+mod edit;
 mod input;
 mod interp;
+mod target;
 mod ui;
 mod world;
 
@@ -41,7 +44,8 @@ use clock::InstantClock;
 use world::{Sim, Streaming, ViewRadius};
 
 const USAGE: &str = "usage: polytope-client [--seed N] [--chunk K] [--radius SECTIONS] \
-     [--cam X,Y,Z,YAW_DEG,PITCH_DEG] [--spawn X,Y,Z] [--demo-step]      [--after SECS] [--screenshot FILE.png]";
+     [--cam X,Y,Z,YAW_DEG,PITCH_DEG] [--spawn X,Y,Z] [--demo-step] [--demo-edit STEPS] \
+     [--after SECS] [--screenshot FILE.png]";
 
 struct Args {
     seed: u64,
@@ -51,6 +55,8 @@ struct Args {
     /// Where the player appears (voxel), dropping to the ground from there.
     spawn: [i32; 3],
     demo_step: bool,
+    /// Run the first N steps of the scripted edit session (`edit::DemoEdit`).
+    demo_edit: Option<usize>,
     /// Earliest screenshot, seconds after start.
     after: f32,
     screenshot: Option<String>,
@@ -65,6 +71,7 @@ fn parse_args() -> Result<Args, String> {
         cam: [512.0, 140.0, 600.0, 0.0, -25.0],
         spawn: [512, 150, 600],
         demo_step: false,
+        demo_edit: None,
         after: 0.0,
         screenshot: None,
     };
@@ -77,6 +84,7 @@ fn parse_args() -> Result<Args, String> {
             "--chunk" => a.chunk = val()?.parse().map_err(|_| bad("chunk"))?,
             "--radius" => a.radius = val()?.parse().map_err(|_| bad("radius"))?,
             "--demo-step" => a.demo_step = true,
+            "--demo-edit" => a.demo_edit = Some(val()?.parse().map_err(|_| bad("steps"))?),
             "--after" => a.after = val()?.parse().map_err(|_| bad("seconds"))?,
             "--spawn" => {
                 let v: Vec<i32> = val()?.split(',').filter_map(|s| s.parse().ok()).collect();
@@ -106,13 +114,15 @@ fn screenshot(
     mut commands: Commands,
     mut shot: ResMut<ScreenshotTo>,
     st: Res<Streaming>,
+    demo: Option<Res<edit::DemoEdit>>,
     time: Res<Time>,
     mut exit: MessageWriter<AppExit>,
 ) {
     shot.frame += 1;
     match shot.saved_at {
         None if time.elapsed_secs() >= shot.after
-            && (st.idle_frames >= 30 || shot.frame >= 3000) =>
+            && (st.idle_frames >= 30 || shot.frame >= 3000)
+            && demo.as_ref().is_none_or(|d| d.done || shot.frame >= 3000) =>
         {
             info!(
                 "screenshot after {} frames: {} sections, {} meshes",
@@ -176,35 +186,42 @@ fn main() {
     })
     .init_resource::<CameraMode>()
     .init_resource::<input::SentIntent>()
+    .init_resource::<edit::Target>()
+    .init_resource::<edit::Held>()
+    .init_resource::<edit::Hud>()
     .insert_resource(ViewRadius(args.radius))
     .init_resource::<Streaming>()
     .add_plugins(ui::ScreensPlugin)
     .add_systems(
         Startup,
-        (world::setup_palette, move |mut commands: Commands| {
-            commands.spawn((
-                Camera3d::default(),
-                Transform::from_xyz(x, y, z),
-                FlyCamera {
-                    yaw: yaw.to_radians(),
-                    pitch: pitch.to_radians(),
-                    speed: 40.0,
-                },
-                AmbientLight {
-                    brightness: 700.0,
-                    ..default()
-                },
-            ));
-            // Flat: no shadows, one fixed direction.
-            commands.spawn((
-                DirectionalLight {
-                    illuminance: 9_000.0,
-                    shadow_maps_enabled: false,
-                    ..default()
-                },
-                Transform::from_xyz(0.4, 1.0, 0.3).looking_at(Vec3::ZERO, Vec3::Y),
-            ));
-        }),
+        (
+            world::setup_palette,
+            edit::setup_hud,
+            move |mut commands: Commands| {
+                commands.spawn((
+                    Camera3d::default(),
+                    Transform::from_xyz(x, y, z),
+                    FlyCamera {
+                        yaw: yaw.to_radians(),
+                        pitch: pitch.to_radians(),
+                        speed: 40.0,
+                    },
+                    AmbientLight {
+                        brightness: 700.0,
+                        ..default()
+                    },
+                ));
+                // Flat: no shadows, one fixed direction.
+                commands.spawn((
+                    DirectionalLight {
+                        illuminance: 9_000.0,
+                        shadow_maps_enabled: false,
+                        ..default()
+                    },
+                    Transform::from_xyz(0.4, 1.0, 0.3).looking_at(Vec3::ZERO, Vec3::Y),
+                ));
+            },
+        ),
     )
     .add_systems(
         Update,
@@ -217,12 +234,19 @@ fn main() {
             world::remesh,
             world::interpolate_entities,
             camera::follow_player,
+            edit::aim,
+            edit::click,
+            edit::hud_text,
         )
             .chain(),
     );
     if args.demo_step {
         app.init_resource::<input::DemoStep>()
             .add_systems(Update, input::demo_step.after(world::pump_bridge));
+    }
+    if let Some(steps) = args.demo_edit {
+        app.insert_resource(edit::DemoEdit::new(steps))
+            .add_systems(Update, edit::demo_edit.after(edit::aim).before(edit::click));
     }
     if let Some(file) = args.screenshot {
         app.insert_resource(ScreenshotTo {

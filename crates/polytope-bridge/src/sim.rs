@@ -269,6 +269,12 @@ impl Bridge {
         }
     }
 
+    /// The tick of the newest output still queued, without reading anything:
+    /// how far the sim has got while the consumer is stalled.
+    pub fn latest_tick(&self) -> Option<u64> {
+        lock(&self.outbox).back().map(|o| o.tick)
+    }
+
     /// The oldest unread output, if any.
     pub fn try_recv_output(&self) -> Option<TickOutput> {
         lock(&self.outbox).pop_front()

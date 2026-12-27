@@ -186,8 +186,10 @@ fn max_lag(
     worst
 }
 
-/// F2 finding F-1: streaming the surface band at the client's 48 sections per
-/// tick must not make the sim fall behind (generation is off the sim thread).
+/// F2 finding F-1: streaming the surface band must not make the sim fall
+/// behind (generation is off the sim thread). The client asks for 48 sections
+/// per tick period (33 ms); this asks for 48 per loop iteration (about 3 ms),
+/// roughly ten times the client's rate, so it is a harder case than the client.
 ///
 /// Behind what it is with nothing to stream: GitHub's macOS runners take up to
 /// 75 ms over a 3 ms sleep, so an idle sim is 3 ticks late there, and an absolute

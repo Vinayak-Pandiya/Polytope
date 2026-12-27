@@ -18,14 +18,16 @@ pub mod present;
 
 mod sim;
 mod source;
+mod view;
 mod world;
 
 pub use polytope_sim_core::{
-    Control, EntityId, InputCommand, MaterialId, POS_FRAC_BITS, TICK_HZ, VoxelCoord, Y_MIN,
-    tick_to_nanos,
+    Control, EYE_HEIGHT, EntityId, InputCommand, MaterialId, POS_FRAC_BITS, REACH, RejectReason,
+    Rejection, SOLID_DENSITY, TICK_HZ, VoxelCoord, Y_MIN, tick_to_nanos,
 };
 pub use polytope_voxel::SectionIndex;
 pub use source::SourceFactory;
+pub use view::VoxelView;
 pub use world::worldgen_source;
 
 pub use sim::{
