@@ -56,6 +56,12 @@
 //! log, so [`load_world`] takes the tick to end at; a [`Persister::checkpoint`]
 //! at shutdown makes the saved tick explicit.
 //!
+//! The store keeps the head twice. When the two differ, one was damaged at rest,
+//! and the load decides which: every field of a head is checked by loading with it
+//! (seed and descriptor against the caller's, the slots by checksum, the last
+//! commit by replaying to it), so both are tried and the one that holds up better
+//! is used. The next head written replaces both.
+//!
 //! A checkpoint whose current slot a load would refuse (the same check, by the
 //! same function) writes into that slot and keeps the good previous slot as
 //! previous, so a bad slot is never kept as the fallback.
@@ -129,12 +135,19 @@ fn load_slot<S: ChunkStore, C: Component + 'static>(
     Ok(world)
 }
 
-fn read_head<S: ChunkStore>(store: &S, chunk: ChunkKey) -> Result<Option<Head>, PersistError> {
-    store
-        .get_head(chunk)
-        .map_err(store_err)?
-        .map(|b| Head::decode(&b).map_err(PersistError::from))
-        .transpose()
+/// The chunk's head record and its copy, as stored.
+fn head_bytes<S: ChunkStore>(
+    store: &S,
+    chunk: ChunkKey,
+) -> Result<[Option<Vec<u8>>; 2], PersistError> {
+    Ok([
+        store.get_head(chunk).map_err(store_err)?,
+        store.get_head_copy(chunk).map_err(store_err)?,
+    ])
+}
+
+fn decode_head(bytes: Option<&Vec<u8>>) -> Result<Option<Head>, PersistError> {
+    Ok(bytes.map(|b| Head::decode(b)).transpose()?)
 }
 
 /// Advances `world` through empty ticks to `to`, a tick read from disk, refusing
@@ -160,6 +173,8 @@ fn advance_empty<C: Component + 'static>(
 pub struct LoadReport {
     /// The head's current snapshot was unusable and the previous one was used.
     pub fell_back: bool,
+    /// The head record was damaged and its copy was used.
+    pub head_copy: bool,
 }
 
 /// Loads the chunk (see the module docs); [`load_world_report`] without the
@@ -187,9 +202,72 @@ pub fn load_world_report<S: ChunkStore, C: Component + 'static>(
     setup: &Setup<C>,
     end_tick: Option<u64>,
 ) -> Result<(World<C>, LoadReport), PersistError> {
+    load_and_head(store, chunk, descriptor, setup, end_tick).map(|(w, r, _)| (w, r))
+}
+
+type Loaded<C> = (World<C>, LoadReport, Option<Head>);
+
+/// [`load_world_report`], and the head it went by: the record, unless that is
+/// damaged and its copy does better.
+fn load_and_head<S: ChunkStore, C: Component + 'static>(
+    store: &S,
+    chunk: ChunkKey,
+    descriptor: &ChunkDescriptor,
+    setup: &Setup<C>,
+    end_tick: Option<u64>,
+) -> Result<Loaded<C>, PersistError> {
+    let load = |bytes: Option<&Vec<u8>>| {
+        let head = decode_head(bytes)?;
+        load_by_head(store, chunk, descriptor, setup, end_tick, head.as_ref())
+            .map(|(w, r)| (w, r, head))
+    };
+    let [record, copy] = head_bytes(store, chunk)?;
+    if copy.is_none() || copy == record {
+        return load(record.as_ref());
+    }
+    // They differ, so one is damaged. How much of a head holds up: it loads, from
+    // its current slot, and its previous slot would load too. That last one shows
+    // in no load, and the next head written would carry it on.
+    let holds = |loaded: &Result<Loaded<C>, PersistError>| match loaded {
+        Err(_) => 0,
+        Ok((_, r, _)) if r.fell_back => 1,
+        Ok((_, _, Some(head))) => match &head.previous {
+            Some(p)
+                if load_slot(store, chunk, head.previous_slot(), p, descriptor, setup).is_err() =>
+            {
+                2
+            }
+            _ => 3,
+        },
+        Ok(_) => 3,
+    };
+    let (by_record, by_copy) = (load(record.as_ref()), load(copy.as_ref()));
+    if holds(&by_copy) > holds(&by_record) {
+        by_copy.map(|(w, r, h)| {
+            (
+                w,
+                LoadReport {
+                    head_copy: true,
+                    ..r
+                },
+                h,
+            )
+        })
+    } else {
+        by_record
+    }
+}
+
+fn load_by_head<S: ChunkStore, C: Component + 'static>(
+    store: &S,
+    chunk: ChunkKey,
+    descriptor: &ChunkDescriptor,
+    setup: &Setup<C>,
+    end_tick: Option<u64>,
+    head: Option<&Head>,
+) -> Result<(World<C>, LoadReport), PersistError> {
     let mut report = LoadReport::default();
-    let head = read_head(store, chunk)?;
-    let mut world = match &head {
+    let mut world = match head {
         None => {
             let any_snapshot = (0..SNAPSHOT_SLOTS).try_fold(false, |acc, s| {
                 store
@@ -250,7 +328,7 @@ pub fn load_world_report<S: ChunkStore, C: Component + 'static>(
             return Err(PersistError::DeltaRoot { tick: record.tick });
         }
     }
-    if let Some(head) = &head {
+    if let Some(head) = head {
         let last = head.last;
         if world.tick() > last.tick {
             return Err(PersistError::HeadBehindLog {
@@ -347,7 +425,14 @@ impl<S: ChunkStore, C: Component + 'static> Persister<S, C> {
 
     /// The committed head, checked against this persister's seed and descriptor.
     fn checked_head(&self, seed: u64) -> Result<Option<Head>, PersistError> {
-        let head = read_head(&self.store, self.chunk)?;
+        let [record, copy] = head_bytes(&self.store, self.chunk)?;
+        let head = if record == copy {
+            decode_head(record.as_ref())?
+        } else {
+            // One is damaged; the next `put_head` replaces both, so it has to
+            // build on the good one.
+            load_and_head(&self.store, self.chunk, &self.descriptor, &self.setup, None)?.2
+        };
         if let Some(h) = &head {
             if h.seed != seed {
                 return Err(PersistError::SeedMismatch {

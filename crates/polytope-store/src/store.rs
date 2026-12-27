@@ -17,6 +17,7 @@
 //! | `meta`      | `b"layout"`                          | layout version, 1 byte |
 //! | `snapshots` | chunk `u64` BE ++ slot `u8` (9)      | Snapshot record bytes  |
 //! | `heads`     | chunk `u64` BE (8 bytes)             | Head record bytes      |
+//! | `head_copies` | as `heads`                         | the same bytes again   |
 //! | `deltas`    | chunk `u64` BE ++ tick `u64` BE (16) | DeltaRecord bytes      |
 //!
 //! A chunk has two snapshot **slots** (0 and 1) and a **head**: a small record,
@@ -24,6 +25,10 @@
 //! the non-current slot (invisible: the head still names the old one), and only
 //! a later commit of the head makes it current. That switch is the single
 //! atomic promotion; see the persister for the protocol.
+//!
+//! Everything else in a chunk hangs off its head, so every `put_head` writes it
+//! twice, in the same commit: the two can only differ if one was damaged at rest.
+//! The store does not compare them; telling which is good takes a load.
 //!
 //! `chunk` is the raw `ChunkId` value (a 1024 m chunk, never a 32 m section).
 //! SPEC 10 gives no key layout; this table is this crate's decision.
@@ -52,8 +57,9 @@ use std::fmt;
 /// Raw `ChunkId`; the store does not interpret it.
 pub type ChunkKey = u64;
 
-/// Version 2: two snapshot slots per chunk and the `heads` table.
-pub const LAYOUT_VERSION: u8 = 2;
+/// Version 2: two snapshot slots per chunk and the `heads` table. Version 3: the
+/// `head_copies` table.
+pub const LAYOUT_VERSION: u8 = 3;
 
 /// Snapshot slots per chunk.
 pub const SNAPSHOT_SLOTS: u8 = 2;
@@ -114,7 +120,7 @@ pub trait ChunkStore {
     /// Queue replacing the chunk's snapshot in `slot` (`< SNAPSHOT_SLOTS`;
     /// commit fails otherwise).
     fn put_snapshot(&mut self, chunk: ChunkKey, slot: u8, bytes: &[u8]);
-    /// Queue replacing the chunk's head record.
+    /// Queue replacing the chunk's head record and its copy.
     fn put_head(&mut self, chunk: ChunkKey, bytes: &[u8]);
     /// Queue a delta record at `tick` (see "Append order").
     fn append_delta(&mut self, chunk: ChunkKey, tick: u64, bytes: &[u8]);
@@ -129,6 +135,8 @@ pub trait ChunkStore {
     fn get_snapshot(&self, chunk: ChunkKey, slot: u8) -> Result<Option<Vec<u8>>, StoreError>;
     /// Committed head record bytes, if any.
     fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError>;
+    /// The copy of the committed head record, if any.
+    fn get_head_copy(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError>;
     /// Committed deltas with tick `>= from_tick`, ascending by tick.
     fn deltas_from(
         &self,

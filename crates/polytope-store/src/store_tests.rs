@@ -59,6 +59,7 @@ fn conformance<S: ChunkStore>(mut s: S) {
         Some(&b"slot1"[..])
     );
     assert_eq!(s.get_head(1).unwrap().as_deref(), Some(&b"h"[..]));
+    assert_eq!(s.get_head_copy(1), s.get_head(1), "written twice");
     assert_eq!(s.get_head(2).unwrap(), None);
     s.put_head(1, b"lost");
     s.put_snapshot(1, 2, b"bad");
@@ -288,6 +289,7 @@ fn observe<S: ChunkStore>(s: &S) -> Vec<String> {
             out.push(format!("{:?}", s.get_snapshot(c, slot)));
         }
         out.push(format!("{:?}", s.get_head(c)));
+        out.push(format!("{:?}", s.get_head_copy(c)));
         out.push(format!("{:?}", s.deltas_from(c, 0)));
         out.push(format!("{:?}", s.deltas_from(c, 17)));
     }

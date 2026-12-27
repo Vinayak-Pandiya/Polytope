@@ -318,3 +318,146 @@ fn load_and_checkpoint_agree_on_a_bad_slot_with_a_good_checksum() {
         );
     }
 }
+
+/// `inner` with one bit of the head record (`copy`: of its copy) flipped, until a
+/// commit writes a head again. `bit` is taken modulo the record's length.
+pub(super) struct DamagedHead<S> {
+    pub inner: S,
+    pub copy: bool,
+    pub bit: Option<usize>,
+    pub put: bool,
+}
+
+impl<S: ChunkStore> DamagedHead<S> {
+    pub(super) fn new(inner: S, copy: bool, bit: usize) -> Self {
+        Self {
+            inner,
+            copy,
+            bit: Some(bit),
+            put: false,
+        }
+    }
+
+    fn damage(&self, copy: bool, bytes: Option<Vec<u8>>) -> Option<Vec<u8>> {
+        let mut bytes = bytes?;
+        if let Some(bit) = self.bit.filter(|_| copy == self.copy) {
+            let n = bytes.len();
+            bytes[bit / 8 % n] ^= 1 << (bit % 8);
+        }
+        Some(bytes)
+    }
+}
+
+impl<S: ChunkStore> ChunkStore for DamagedHead<S> {
+    fn put_snapshot(&mut self, chunk: ChunkKey, slot: u8, bytes: &[u8]) {
+        self.inner.put_snapshot(chunk, slot, bytes);
+    }
+    fn put_head(&mut self, chunk: ChunkKey, bytes: &[u8]) {
+        self.put = true;
+        self.inner.put_head(chunk, bytes);
+    }
+    fn append_delta(&mut self, chunk: ChunkKey, tick: u64, bytes: &[u8]) {
+        self.inner.append_delta(chunk, tick, bytes);
+    }
+    fn delete_deltas_through(&mut self, chunk: ChunkKey, tick: u64) {
+        self.inner.delete_deltas_through(chunk, tick);
+    }
+    fn commit(&mut self) -> Result<(), StoreError> {
+        self.inner.commit()?;
+        if self.put {
+            self.bit = None;
+        }
+        Ok(())
+    }
+    fn discard(&mut self) {
+        self.put = false;
+        self.inner.discard();
+    }
+    fn get_snapshot(&self, chunk: ChunkKey, slot: u8) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_snapshot(chunk, slot)
+    }
+    fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.damage(false, self.inner.get_head(chunk)?))
+    }
+    fn get_head_copy(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.damage(true, self.inner.get_head_copy(chunk)?))
+    }
+    fn deltas_from(&self, chunk: ChunkKey, from: u64) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
+        self.inner.deltas_from(chunk, from)
+    }
+    fn chunks(&self) -> Result<Vec<ChunkKey>, StoreError> {
+        self.inner.chunks()
+    }
+}
+
+/// Any bit of the head record or of its copy: the save loads to the live world,
+/// from the current snapshot, and the report says when the copy was needed.
+#[test]
+fn a_flipped_bit_in_either_head_costs_nothing() {
+    let (p, live) = two_checkpoints(InMemoryStore::new());
+    let bits = 8 * head_of(p.store()).unwrap().encode().len();
+    let descriptor = p.descriptor.clone();
+    let mut store = p.into_store();
+    let setup = || {
+        crate::persister::tests::setup(
+            &descriptor,
+            crate::persist::tests::ore_voxels(&descriptor)[0],
+        )
+    };
+    // Every bit in release; an unoptimized load is too slow for that.
+    let step = if cfg!(debug_assertions) { 41 } else { 1 };
+    for bit in (0..bits).step_by(step) {
+        for copy in [false, true] {
+            let damaged = DamagedHead::new(store, copy, bit);
+            let q = Persister::new(damaged, CHUNK, descriptor.clone(), setup(), 0);
+            let (w, report) = q
+                .load_report(None)
+                .unwrap_or_else(|e| panic!("bit {bit}, copy {copy}: {e:?}"));
+            assert_eq!(roots(&w), roots(&live), "bit {bit}, copy {copy}");
+            assert!(!report.fell_back, "bit {bit}, copy {copy}");
+            assert_eq!(report.head_copy, !copy, "bit {bit}");
+            store = q.into_store().inner;
+        }
+    }
+}
+
+/// Play goes on over a damaged head: the next commit builds on the good one and
+/// repairs both, whether it is a tick or a checkpoint.
+#[test]
+fn the_next_commit_repairs_a_damaged_head() {
+    // In the seed, in the current slot's checksum, in the last root.
+    for bit in [8 * 5, 8 * 60, 8 * 150] {
+        for checkpoint in [false, true] {
+            let (p, mut live) = two_checkpoints(InMemoryStore::new());
+            let descriptor = p.descriptor.clone();
+            let ore = crate::persist::tests::ore_voxels(&descriptor);
+            let before = head_of(p.store()).unwrap();
+            let mut q = Persister::new(
+                DamagedHead::new(p.into_store(), false, bit),
+                CHUNK,
+                descriptor.clone(),
+                crate::persister::tests::setup(&descriptor, ore[0]),
+                0,
+            );
+            if checkpoint {
+                q.checkpoint(&live).unwrap();
+            } else {
+                let input = super::tests::input_at(live.tick(), &ore);
+                q.tick(&mut live, &input).unwrap();
+                q.flush().unwrap();
+            }
+            let store = q.store();
+            assert_eq!(store.bit, None);
+            assert_eq!(store.get_head(CHUNK), store.get_head_copy(CHUNK));
+            let after = head_of(store).unwrap();
+            if checkpoint {
+                assert_eq!(after.previous, before.current, "bit {bit}");
+            } else {
+                assert_eq!(after.current, before.current, "bit {bit}");
+            }
+            let (w, report) = q.load_report(None).unwrap();
+            assert_eq!(report, LoadReport::default());
+            assert_eq!(roots(&w), roots(&live));
+        }
+    }
+}
