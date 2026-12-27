@@ -8,7 +8,7 @@ name: Budgets
 on:
   push:
     branches: [feat/h1-budgets]
-    # A push cancels the run before it, and macOS machines take hours to come.
+    # A push cancels the run before it, and a macOS machine can be long in coming.
     paths-ignore: ['**.md']
   workflow_dispatch:
 

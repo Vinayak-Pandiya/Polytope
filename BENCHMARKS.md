@@ -194,7 +194,7 @@ written, not that it passed.**
 
 ## Analysis
 
-**Rehash, dense section: missed, about 2.5 times over.** A section is dense when it holds
+**Rehash, dense section: missed, at about 2.5 times the limit.** A section is dense when it holds
 more than 4,096 distinct (material, density) pairs. A smaller section patches its
 canonical bytes in place after an edit; a dense one is re-encoded in full. That encoding
 is the cost: 0.46 ms on Linux and 0.44 ms on Windows, against 0.03 ms to hash the
