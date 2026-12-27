@@ -1,7 +1,9 @@
 //! PLAN.md E3 / SPEC.md 9.4, 15: LOD region meshing time per level and the
-//! cost of a full 1 km view on worldgen terrain. Reported, not asserted; release
-//! only. It lives here because the bridge's presentation subtree may not read
-//! a clock (determinism lint).
+//! cost of a full 1 km view on worldgen terrain; release only. SPEC sets no
+//! per-region budget, so each level has a loose ceiling, about four times what
+//! it measured on a loaded machine, to trip on a gross regression. It lives
+//! here because the bridge's presentation subtree may not read a clock
+//! (determinism lint).
 //!
 //! `cargo test -p polytope-benches --release --test lod_timing -- --nocapture`
 
@@ -12,6 +14,9 @@ use polytope_worldgen::{ChunkDescriptor, ChunkId, Generator, ReferenceParams};
 use std::time::Instant;
 
 const PERIOD: i64 = 16;
+
+/// Median time to mesh one unskirted region, by level.
+const CEILING_MS: [f64; 6] = [5.0, 10.0, 40.0, 600.0, 2500.0, 8000.0];
 
 #[test]
 #[cfg_attr(debug_assertions, ignore = "timing is meaningful in release only")]
@@ -59,6 +64,11 @@ fn lod_meshing_time() {
             tris = m.indices.len() / 3;
         }
         ms.sort_by(f64::total_cmp);
+        assert!(
+            ms[2] < CEILING_MS[usize::from(level)],
+            "level {level}: {} ms",
+            ms[2]
+        );
         println!(
             "{level} | {} | {} | {tris} | {:.2}",
             r.voxel_size(),
