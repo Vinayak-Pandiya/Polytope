@@ -15,6 +15,7 @@
 //! it. Setting a token back to `None` does not undo what it resolved to.
 
 use bevy::prelude::*;
+use bevy::text::TextCursorStyle;
 
 /// The tokens a title supplies. Lengths are logical pixels.
 #[derive(Resource, Clone, PartialEq, Debug)]
@@ -170,7 +171,8 @@ impl Theme {
 }
 
 /// Which tokens an entity is drawn with. Background, border, radius, padding and
-/// gap need a [`Node`]; `text` and `font` go on the text (or span) entity.
+/// gap need a [`Node`]; `text` and `font` go on the text (or span) entity. An
+/// editable text's caret and selection are coloured whatever the tokens.
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Style {
     pub background: Option<Paint>,
@@ -201,13 +203,16 @@ impl Plugin for ThemePlugin {
     }
 }
 
-fn apply(
-    mut commands: Commands,
-    theme: Res<Theme>,
-    mut styled: Query<(Entity, Ref<Style>, Option<&mut Node>)>,
-) {
+type Styled = (
+    Entity,
+    Ref<'static, Style>,
+    Option<&'static mut Node>,
+    Option<&'static mut TextCursorStyle>,
+);
+
+fn apply(mut commands: Commands, theme: Res<Theme>, mut styled: Query<Styled>) {
     let all = theme.is_changed();
-    for (entity, style, node) in &mut styled {
+    for (entity, style, node, caret) in &mut styled {
         if !all && !style.is_changed() {
             continue;
         }
@@ -233,6 +238,16 @@ fn apply(
             ));
         } else {
             e.remove::<Outline>();
+        }
+        if let Some(mut caret) = caret {
+            let c = &theme.colours;
+            *caret = TextCursorStyle {
+                color: c.text,
+                selection_color: c.selection,
+                // Invisible: a field without focus shows no selection.
+                unfocused_selection_color: c.selection.with_alpha(0.0),
+                selected_text_color: None,
+            };
         }
         if let Some(mut node) = node {
             if let Some(s) = style.padding {

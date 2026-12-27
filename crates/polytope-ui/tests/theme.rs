@@ -3,6 +3,7 @@
 //! not contain.
 
 use bevy::prelude::*;
+use bevy::text::TextCursorStyle;
 use polytope_ui::theme::*;
 
 const PAINTS: [Paint; 10] = [
@@ -94,7 +95,9 @@ fn spawn_all(app: &mut App) -> Vec<Entity> {
                 radius: Some(corners[i % 3]),
                 focused: true,
             };
-            app.world_mut().spawn((Node::default(), style)).id()
+            app.world_mut()
+                .spawn((Node::default(), TextCursorStyle::default(), style))
+                .id()
         })
         .collect()
 }
@@ -121,6 +124,9 @@ fn assert_drawn_with(app: &App, entities: &[Entity], t: &Theme) {
             node.border_radius,
             BorderRadius::all(t.radius(s.radius.unwrap()))
         );
+        let caret = e.get::<TextCursorStyle>().unwrap();
+        assert_eq!(caret.color, t.colours.text);
+        assert_eq!(caret.selection_color, t.colours.selection);
         let ring = e.get::<Outline>().unwrap();
         assert_eq!(ring.color, t.focus_ring.colour);
         assert_eq!(ring.width, Val::Px(t.focus_ring.width));

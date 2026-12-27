@@ -6,12 +6,13 @@
 
 use bevy::app::Plugins;
 use bevy::input::ButtonState;
+use bevy::input::keyboard::{Key, KeyboardInput, NativeKeyCode};
 use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
 use bevy::input::touch::TouchPhase;
 use bevy::prelude::*;
 use bevy::render::RenderPlugin;
 use bevy::render::settings::{RenderCreation, WgpuSettings};
-use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
+use bevy::window::{CursorMoved, Ime, PrimaryWindow, WindowEvent};
 use bevy::winit::WinitPlugin;
 
 pub struct Ui {
@@ -102,5 +103,50 @@ impl Ui {
         self.button(ButtonState::Pressed);
         self.move_to(to.x, to.y);
         self.button(ButtonState::Released);
+    }
+
+    /// Queues a key press or release without running a frame.
+    pub fn key_event(&mut self, key: Key, text: Option<&str>, state: ButtonState) {
+        let window = self.window;
+        self.app.world_mut().write_message(KeyboardInput {
+            // Only the logical key is read by the widgets.
+            key_code: KeyCode::Unidentified(NativeKeyCode::Unidentified),
+            logical_key: key,
+            state,
+            text: text.map(Into::into),
+            repeat: false,
+            window,
+        });
+    }
+
+    /// Presses and releases `key` while `held` is down.
+    pub fn key(&mut self, held: &[Key], key: Key) {
+        for h in held {
+            self.key_event(h.clone(), None, ButtonState::Pressed);
+        }
+        self.settle();
+        self.key_event(key.clone(), None, ButtonState::Pressed);
+        self.settle();
+        self.key_event(key, None, ButtonState::Released);
+        for h in held {
+            self.key_event(h.clone(), None, ButtonState::Released);
+        }
+        self.settle();
+    }
+
+    pub fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            let c = c.to_string();
+            let key = Key::Character(c.as_str().into());
+            self.key_event(key.clone(), Some(&c), ButtonState::Pressed);
+            self.key_event(key, None, ButtonState::Released);
+        }
+        self.settle();
+    }
+
+    pub fn ime(&mut self, event: impl FnOnce(Entity) -> Ime) {
+        let event = event(self.window);
+        self.app.world_mut().write_message(event);
+        self.settle();
     }
 }
