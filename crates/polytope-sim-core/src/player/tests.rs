@@ -228,7 +228,7 @@ fn place(actor: EntityId, x: i32, y: i32, z: i32) -> InputCommand {
 }
 
 #[test]
-fn a_body_that_starts_buried_moves_to_the_nearest_free_space() {
+fn a_body_that_starts_buried_moves_to_free_space() {
     let mut t = terrain();
     for y in 0..3 {
         put(&mut t, 100, y, 100);
@@ -301,6 +301,82 @@ fn edits_that_would_bury_an_actor_are_rejected() {
     }
 }
 
+/// Whoever edits: the body in the way need not be the acting player's.
+#[test]
+fn an_edit_cannot_bury_another_player() {
+    let (mut w, id) = game();
+    w.spawn(Player::at_voxel(VoxelCoord::new(105, 0, 100)));
+    for y in [0, 1] {
+        assert_eq!(
+            apply_command(&mut w, &place(id, 105, y, 100)),
+            Err(RejectReason::WouldBury),
+            "y {y}"
+        );
+    }
+    assert_eq!(apply_command(&mut w, &place(id, 105, 2, 100)), Ok(()));
+}
+
+/// A box is the same box from any two opposite corners.
+#[test]
+fn a_box_given_by_any_opposite_corners_cannot_bury() {
+    for flip in 0..8 {
+        let (mut w, id) = game();
+        let mut c = [[98, 0, 98], [102, 3, 102]];
+        for axis in 0..3 {
+            if flip >> axis & 1 == 1 {
+                let (a, b) = (c[0][axis], c[1][axis]);
+                (c[0][axis], c[1][axis]) = (b, a);
+            }
+        }
+        let [min, max] = c.map(|[x, y, z]| VoxelCoord::new(x, y, z));
+        let fill = InputCommand::FillBox {
+            actor: id,
+            min,
+            max,
+            material: MaterialId(1),
+            density: 255,
+        };
+        assert_eq!(
+            apply_command(&mut w, &fill),
+            Err(RejectReason::WouldBury),
+            "{min:?} {max:?}"
+        );
+    }
+}
+
+/// Density 128 is the least that collides, for edits and for bodies alike.
+#[test]
+fn density_128_is_solid_and_127_is_not() {
+    for (density, solid_) in [(127, false), (128, true)] {
+        let (mut w, id) = game();
+        let set = |x| InputCommand::SetVoxel {
+            actor: id,
+            at: VoxelCoord::new(x, 0, 100),
+            material: MaterialId(1),
+            density,
+        };
+        let want = if solid_ {
+            Err(RejectReason::WouldBury)
+        } else {
+            Ok(())
+        };
+        assert_eq!(apply_command(&mut w, &set(100)), want, "density {density}");
+        assert_eq!(apply_command(&mut w, &set(101)), Ok(()));
+        assert_eq!(solid(w.terrain().unwrap(), [101, 0, 100]), solid_);
+    }
+}
+
+/// Eyes 1.6 m above the feet: the voxel changes exactly at 0.4 above a plane.
+#[test]
+fn the_eyes_are_1_6_m_up() {
+    let eye = |y: f64| {
+        let mut p = player();
+        p.pos[1] = y;
+        p.reach_origin().y
+    };
+    assert_eq!((eye(0.39), eye(0.4)), (1, 2));
+}
+
 #[test]
 fn a_two_high_tunnel_cannot_be_dug_through_by_placing() {
     // The F3 finding: placing into the body lifted it through any rock. Now the
@@ -363,6 +439,14 @@ fn position_fixed_saturates() {
     assert_eq!(p.position_fixed(), [i32::MAX, i32::MIN, i32::MAX]);
     p.pos = [-0.5, 1.0, 100.5];
     assert_eq!(p.position_fixed(), [-32768, 65536, 100 * 65536 + 32768]);
+}
+
+/// -128 has no positive twin; it counts as -127, so a diagonal stays a diagonal.
+#[test]
+fn an_intent_of_minus_128_is_minus_127() {
+    let wish = |dir| Player { dir, ..player() }.wish();
+    assert_eq!(wish([-128, 0, 127]), wish([-127, 0, 127]));
+    assert_eq!(wish([127, 0, -128]), wish([127, 0, -127]));
 }
 
 #[test]
