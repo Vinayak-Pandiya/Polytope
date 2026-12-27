@@ -176,12 +176,12 @@ const POLICY_OVERRIDES: &[(&str, Policy)] = &[
 /// only that a fixed seed makes a test deterministic, never that results are
 /// identical across platforms, and it uses `rand::rngs::SmallRng`, which rand
 /// explicitly documents as non-portable. A static scan of its dependency tree
-/// cannot settle that question either way. PLAN.md G2 can -- its acceptance
-/// already requires the same seed to reproduce the same fault pattern on all
-/// three platforms, which is strictly stronger evidence than the scan.
+/// cannot settle that question either way. claude.m0/PLAN.md G2 can -- its
+/// acceptance already requires the same seed to reproduce the same fault pattern
+/// on all three platforms, which is strictly stronger evidence than the scan.
 const AUDIT_DEFERRED: &[(&str, &str)] = &[(
     "polytope-netsim",
-    "VERIFICATION.md 2.1 -- owner: engine lead, closes when PLAN.md G2 passes on all three platforms",
+    "VERIFICATION.md 2.1 -- owner: engine lead, closes when claude.m0/PLAN.md G2 passes on all three platforms",
 )];
 
 /// Every open deferral in `VERIFICATION.md` section 2.1, printed on every run.
@@ -202,7 +202,7 @@ const DEFERRALS: &[(&str, &str, &str, &str)] = &[
         "D1",
         "polytope-netsim is excluded from the transitive dependency audit",
         "engine lead",
-        "PLAN.md G2 passes on all three platforms",
+        "claude.m0/PLAN.md G2 passes on all three platforms",
     ),
     (
         "D2",
