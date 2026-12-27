@@ -12,6 +12,7 @@ use crate::store::{
 const META: TableDefinition<&[u8], &[u8]> = TableDefinition::new("meta");
 const SNAPSHOTS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("snapshots");
 const HEADS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("heads");
+const HEAD_COPIES: TableDefinition<&[u8], &[u8]> = TableDefinition::new("head_copies");
 const DELTAS: TableDefinition<&[u8], &[u8]> = TableDefinition::new("deltas");
 const LAYOUT_KEY: &[u8] = b"layout";
 
@@ -46,6 +47,7 @@ impl RedbStore {
             }
             txn.open_table(SNAPSHOTS).map_err(be)?;
             txn.open_table(HEADS).map_err(be)?;
+            txn.open_table(HEAD_COPIES).map_err(be)?;
             txn.open_table(DELTAS).map_err(be)?;
         }
         txn.commit().map_err(be)?;
@@ -53,6 +55,17 @@ impl RedbStore {
             db,
             pending: Vec::new(),
         })
+    }
+
+    fn head_in(
+        &self,
+        table: TableDefinition<&[u8], &[u8]>,
+        chunk: ChunkKey,
+    ) -> Result<Option<Vec<u8>>, StoreError> {
+        let t = self.db.begin_read().map_err(be)?;
+        let heads = t.open_table(table).map_err(be)?;
+        let v = heads.get(head_key(chunk).as_slice()).map_err(be)?;
+        Ok(v.map(|v| v.value().to_vec()))
     }
 }
 
@@ -84,6 +97,7 @@ impl ChunkStore for RedbStore {
         {
             let mut snaps = txn.open_table(SNAPSHOTS).map_err(be)?;
             let mut heads = txn.open_table(HEADS).map_err(be)?;
+            let mut copies = txn.open_table(HEAD_COPIES).map_err(be)?;
             let mut deltas = txn.open_table(DELTAS).map_err(be)?;
             for op in ops {
                 match op {
@@ -96,9 +110,11 @@ impl ChunkStore for RedbStore {
                             .map_err(be)?;
                     }
                     Op::Head(c, b) => {
-                        heads
-                            .insert(head_key(c).as_slice(), b.as_slice())
-                            .map_err(be)?;
+                        for table in [&mut heads, &mut copies] {
+                            table
+                                .insert(head_key(c).as_slice(), b.as_slice())
+                                .map_err(be)?;
+                        }
                     }
                     Op::Delta(c, t, b) => {
                         let last = deltas
@@ -154,10 +170,11 @@ impl ChunkStore for RedbStore {
     }
 
     fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
-        let t = self.db.begin_read().map_err(be)?;
-        let heads = t.open_table(HEADS).map_err(be)?;
-        let v = heads.get(head_key(chunk).as_slice()).map_err(be)?;
-        Ok(v.map(|v| v.value().to_vec()))
+        self.head_in(HEADS, chunk)
+    }
+
+    fn get_head_copy(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+        self.head_in(HEAD_COPIES, chunk)
     }
 
     fn deltas_from(

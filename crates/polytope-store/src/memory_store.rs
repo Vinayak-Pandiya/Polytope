@@ -10,6 +10,7 @@ use crate::store::{
 struct State {
     snapshots: BTreeMap<[u8; 9], Vec<u8>>,
     heads: BTreeMap<[u8; 8], Vec<u8>>,
+    head_copies: BTreeMap<[u8; 8], Vec<u8>>,
     deltas: BTreeMap<[u8; 16], Vec<u8>>,
 }
 
@@ -55,7 +56,8 @@ impl ChunkStore for InMemoryStore {
                     next.snapshots.insert(snapshot_key(c, s), b);
                 }
                 Op::Head(c, b) => {
-                    next.heads.insert(head_key(c), b);
+                    next.heads.insert(head_key(c), b.clone());
+                    next.head_copies.insert(head_key(c), b);
                 }
                 Op::Delta(c, t, b) => {
                     if let Some((k, _)) = next.deltas.range(chunk_range(c, 0, u64::MAX)).next_back()
@@ -101,6 +103,10 @@ impl ChunkStore for InMemoryStore {
 
     fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
         Ok(self.state.heads.get(&head_key(chunk)).cloned())
+    }
+
+    fn get_head_copy(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+        Ok(self.state.head_copies.get(&head_key(chunk)).cloned())
     }
 
     fn deltas_from(

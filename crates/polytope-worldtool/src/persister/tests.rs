@@ -265,6 +265,9 @@ impl<S: ChunkStore> ChunkStore for Faulty<S> {
     fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.get_head(chunk)
     }
+    fn get_head_copy(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_head_copy(chunk)
+    }
     fn deltas_from(&self, chunk: ChunkKey, from: u64) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
         self.inner.deltas_from(chunk, from)
     }
@@ -379,6 +382,9 @@ impl<S: ChunkStore> ChunkStore for Corrupting<S> {
     }
     fn get_head(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
         self.inner.get_head(chunk)
+    }
+    fn get_head_copy(&self, chunk: ChunkKey) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get_head_copy(chunk)
     }
     fn deltas_from(&self, chunk: ChunkKey, from: u64) -> Result<Vec<(u64, Vec<u8>)>, StoreError> {
         self.inner.deltas_from(chunk, from)
