@@ -424,6 +424,21 @@ is the verifier's. All are W1 unless marked.
 - **Fix**: pass the expected chunk id and reject mismatches.
 - **Accept**: a test that splices another chunk's record into an export gets an error.
 
+### H-MACOS-LAG — A real-time test fails on macOS release, and hides every gate (high, W7 + W3)
+- **Where**: `crates/polytope-benches/tests/bridge_realtime.rs`,
+  `streaming_does_not_slow_the_sim`.
+- **Problem**: on `macos-15 / release` the sim falls 5 ticks behind while sections stream;
+  the test allows 2. It is the only failing test there (run
+  [52107299417](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52107299417)),
+  and because the gate jobs need every leg, none of them has ever run.
+- **Known**: not reproduced on Linux with 3, 2 or 1.5 CPUs, with the file's four tests
+  together or one at a time (lag 1 every time). The bridge already leaves half the cores
+  free of generation workers.
+- **Fix**: find where the lag comes from before touching the limit. Whatever the cause,
+  consider not letting a wall-clock test on a shared runner hold back the determinism
+  gates: they need the leg's artifacts, not its timing.
+- **Accept**: `macos-15 / release` green, and the three gate jobs run and pass.
+
 ### H-SAVEGATE-YAML — Save-gate workflow fragility (low, W7)
 - **State**: in review, `fix/h-savegate-yaml`.
 - **Where**: `.github/workflows/ci.yml` `save-gate` job (~lines 285–335).

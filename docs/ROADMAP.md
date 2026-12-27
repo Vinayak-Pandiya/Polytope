@@ -244,7 +244,8 @@ it is a spec question (§7).
 "Done" = merged to `master` after verification. CI does run on GitHub now, and
 **`master` is red there**: `macos-15 / release` fails its `Test` step (run
 [52053552351](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52053552351)).
-The gate jobs need every leg, so they are skipped and **have never compared the three
+The one failing test is a real-time one, `streaming_does_not_slow_the_sim`, not a
+determinism check (ticket H-MACOS-LAG). The gate jobs need every leg, so they are skipped and **have never compared the three
 platforms**; the gates below stay locally verified only until that leg is fixed (WP
 M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 
@@ -283,17 +284,17 @@ M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 | F4 | Targeting and edits | **In review** | Branch `feat/f4-targeting`: `ad864ac` (F3 follow-ups), `638c1a2` (F4). Placed blocks and mined pits are hard to see, probably a mesher material issue. |
 | F5 | Client save/load | Not started | Client has no `--save` flag yet |
 | F6 | Edit-replay gate | Not started | |
-| G1 | Scroll container | **In review** | `feat/g1-scroll-container` |
-| G2 | Virtualized list and grid | **In review** | `feat/g2-virtual-list`. Entity count checked at 10,000 items; 60 fps on the medium tier is not measured (H1) |
-| G3 | Text input | **In review** | `feat/g3-text-input`. IME tested with the messages of a Japanese composition; PLAN.md asks for a real one on one platform, by a person |
-| G4 | Rich text | **In review** | `feat/g4-rich-text` |
-| G5 | Focus and navigation | **In review** | `feat/g5-focus-navigation`. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
-| G6 | Theming | **In review** | `feat/g6-theme`, with `cargo xtask lint-ui-colours` in CI |
-| G7 | M1 screens | **Partly in review** | `feat/g7-debug-overlay`: the debug overlay (F3). The material picker needs F4 and the save menu F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
+| G1 | Scroll container | **In review** | `5e4b9fe` on `feat/g7-debug-overlay` |
+| G2 | Virtualized list and grid | **In review** | `521b025`, same branch. Entity count checked at 10,000 items; a headless frame costs the same as with 10 (4.8 ms and 4.7 ms). 60 fps with rendering on the medium tier is not measured (H1) |
+| G3 | Text input | **In review** | `23a5de5`, same branch. IME tested with the messages of a Japanese composition; PLAN.md asks for a real one on one platform, by a person |
+| G4 | Rich text | **In review** | `409b49b`, same branch |
+| G5 | Focus and navigation | **In review** | `accb853`, same branch. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
+| G6 | Theming | **In review** | `1302222`, same branch, with `cargo xtask lint-ui-colours` in CI |
+| G7 | M1 screens | **Partly in review** | `1187f35`: the debug overlay (F3). The material picker needs F4 and the save menu F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
 | H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
 | H2 | Long-run soak (world) | Not started | M0 nightly covers testsim only (`.github/workflows/nightly.yml`) |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
-| — | Push + CI green on all platforms | **Red** | `macos-15 / release` fails `Test` on `master` (above). `fix/ci-name-failed-tests` puts the failing test's name on the run page |
+| — | Push + CI green on all platforms | **Red** | H-MACOS-LAG. `fix/ci-name-failed-tests` puts a failing test's name on the run page |
 | — | VERIFICATION.md sign-off | Not started | WP M1-SIGNOFF |
 
 ### 3.3 Branches and worktrees in flight
@@ -305,7 +306,7 @@ M1-CI). Linux and Windows pass in both profiles, macOS in debug.
 | `integrate/2026-12-27` | — | Awaiting verification | Everything in the next rows, merged and through the definition of done on Linux. Verify and merge this one branch, or its parts in the order given |
 | `fix/h-d5-hang-bounded-load` → `fix/h-d5-slot-one-predicate` → `fix/h-d4-head-copy` | — | Awaiting verification | H-D5-HANG, H-D5-SLOT, H-D4-HEAD, each on top of the one before |
 | `fix/h-d5-import-expected-chunk` → `fix/h-tmp-session-store-guard` → `fix/h-d5-untested-gate-checks` → `feat/t-sections` → `feat/h3-world-fuzz` | — | Awaiting verification | H-D5-IMPORT, H-TMP, H-D5-UNTESTED, T-SECTIONS, H3, each on top of the one before |
-| `feat/g6-theme` → `feat/g1-…` → `feat/g2-…` → `feat/g3-…` → `feat/g4-…` → `feat/g5-focus-navigation` → `feat/g7-debug-overlay` | — | Awaiting verification | G6, G1–G5 and the first G7 screen, each on top of the one before |
+| `feat/g7-debug-overlay` | — | Awaiting verification | G6, G1–G5 and the first G7 screen, one commit each |
 | `fix/h-savegate-yaml`, `fix/ci-name-failed-tests` | — | Awaiting verification | H-SAVEGATE-YAML, the D1 deferral text; CI diagnostics |
 
 ---
@@ -617,7 +618,7 @@ From spec §19, with the current position on each. Severity is the spec's.
 
 | ID | Risk | Sev. | Current position | Owner workstream |
 |---|---|---|---|---|
-| R7 | Nondeterminism found late | Critical | Lint, M0 gates, worldgen and save gates exist and run on GitHub, but the cross-platform comparison **has never happened**: macOS release fails its tests first (§3.2). Linux reproduces the goldens recorded on Windows. Biggest near-term risk. | W7 (M1-CI) |
+| R7 | Nondeterminism found late | Critical | Lint, M0 gates, worldgen and save gates exist and run on GitHub, but the cross-platform comparison **has never happened**: macOS release fails a timing test first (§3.2). Linux reproduces the goldens recorded on Windows. Biggest near-term risk. | W7 (M1-CI) |
 | R8 | Genome→animation quality below acceptable | Critical | Vivarium Phase 7 in progress; no decision yet | W6 |
 | R23 | Combat feel fails at M6 | Critical | No prototype yet. Spec §22 says start now. **Proposal:** a throwaway combat-feel prototype outside the repo. | Title team |
 | R15 | Rapier determinism audit overruns | High | Not sized. **Proposal:** a two-week sizing spike at M1 sign-off. | W5 |
