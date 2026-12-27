@@ -82,10 +82,16 @@ pub enum PersistError {
         last: u64,
         at: u64,
     },
-    /// Replay ended at the head's last tick with a different state root (a
-    /// missing trailing record or a damaged one).
+    /// Replay did not reach the head's last tick with its state root (a missing
+    /// trailing record, a damaged one, or a damaged head).
     HeadRoot {
         tick: u64,
+    },
+    /// The next tick on disk (`to`) is implausibly far past the replayed world
+    /// (`at`): a damaged or hostile record.
+    TickGap {
+        at: u64,
+        to: u64,
     },
     /// `end_tick` is before the last replayed record.
     EndBeforeLog {
