@@ -321,14 +321,19 @@ fn an_edit_cannot_bury_another_player() {
 fn a_box_given_by_any_opposite_corners_cannot_bury() {
     for flip in 0..8 {
         let (mut w, id) = game();
-        let mut c = [[98, 0, 98], [102, 3, 102]];
-        for axis in 0..3 {
-            if flip >> axis & 1 == 1 {
-                let (a, b) = (c[0][axis], c[1][axis]);
-                (c[0][axis], c[1][axis]) = (b, a);
+        // Bit `a` of `flip` swaps the corners on axis `a`.
+        let pick = |a: u32, lo: i32, hi: i32| {
+            if flip >> a & 1 == 1 {
+                (hi, lo)
+            } else {
+                (lo, hi)
             }
-        }
-        let [min, max] = c.map(|[x, y, z]| VoxelCoord::new(x, y, z));
+        };
+        let (x, y, z) = (pick(0, 98, 102), pick(1, 0, 3), pick(2, 98, 102));
+        let (min, max) = (
+            VoxelCoord::new(x.0, y.0, z.0),
+            VoxelCoord::new(x.1, y.1, z.1),
+        );
         let fill = InputCommand::FillBox {
             actor: id,
             min,
