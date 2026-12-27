@@ -222,7 +222,9 @@ jobs:
       - name: Save gate files (PLAN.md D5)
         if: matrix.profile == 'release'
         run: |
-          cargo run --locked --release --quiet -p polytope-worldtool --             save-gate --out-dir save-${{ matrix.triple }}
+          set -euo pipefail
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            save-gate --out-dir save-${{ matrix.triple }}
 
       - name: Upload the save gate files (PLAN.md D5)
         if: matrix.profile == 'release'
@@ -308,16 +310,25 @@ jobs:
 
       - name: Guard -- every platform uploaded its save
         run: |
-          count=$(find save-artifacts -name 'save.ptsave' | wc -l)
-          echo "found $count save(s)"
-          if [ "$count" -ne 3 ]; then
-            echo "expected 3 saves (one per platform), found $count." >&2
-            exit 1
-          fi
+          set -euo pipefail
+          # By name, not by count: a duplicated or renamed upload keeps the
+          # count at 3 while a platform goes unchecked.
+          failed=0
+          for triple in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            for file in save.ptsave save-report.txt; do
+              if [ ! -s "save-artifacts/save-$triple/$file" ]; then
+                echo "missing or empty: save-$triple/$file. A missing artifact is a failed upload, not a pass." >&2
+                failed=1
+              fi
+            done
+          done
+          exit "$failed"
 
       - name: Load every save here and compare (PLAN.md D5)
         run: |
-          cargo run --locked --release --quiet -p polytope-worldtool --             save-verify --dir save-artifacts --expect-platforms 3 --golden
+          set -euo pipefail
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            save-verify --dir save-artifacts --expect-platforms 3 --golden
 
   # ---------------------------------------------------------------------------
   # PLAN.md F2 and F3 -- the cross-platform replay gate.
