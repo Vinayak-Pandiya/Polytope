@@ -16,7 +16,7 @@ use polytope_sim_core::{
     Actor, EntityId, InputCommand, MaterialId, Player, Schedule, System, VoxelCoord, World, advance_tick,
     apply_edits, encode_commands, step_players,
 };
-use polytope_voxel::{LocalPos, Representation, Section, SectionIndex, Voxel, VoxelBranch};
+use polytope_voxel::{LocalPos, Representation, Section, SectionIndex, Voxel, VoxelBranch, section_leaf_hash};
 use polytope_worldgen::Generator;
 use polytope_worldgen::layout::initial_chunk;
 use std::collections::{BTreeMap, BTreeSet};
@@ -207,16 +207,19 @@ impl Headless {
     }
 }
 
-/// Start to standing on the ground with the 3 x 3 columns around decoded and meshed.
-fn cold_start() -> (Headless, f64) {
+/// Seconds from the start to the 3 x 3 columns around the spawn decoded and
+/// meshed, and to standing on the ground there. The second is at least the fall
+/// from the spawn point, a fixed number of ticks: only the first shows the work.
+fn cold_start() -> (Headless, [f64; 2]) {
     let start = Instant::now();
     let mut h = Headless::start();
     let mut last = h.load(1);
+    let loaded = start.elapsed().as_secs_f64();
     while !last.entities.iter().any(|e| e.on_ground) {
         last = h.next_output();
     }
-    let took = start.elapsed().as_secs_f64();
-    (h, took)
+    let walkable = start.elapsed().as_secs_f64();
+    (h, [loaded, walkable])
 }
 
 /// The `i`-th edit position around `at`: within reach, spread over sections and
@@ -267,11 +270,11 @@ fn edits(h: &mut Headless, mut last: TickOutput) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// Non-uniform sections of a column sample, each from a cold generator, so its
-/// column's cost is included; and one of them for the rehash row.
-fn worldgen() -> (Vec<f64>, Section) {
+/// column's cost is included; the sections themselves for the rehash rows.
+fn worldgen() -> (Vec<f64>, Vec<Section>) {
     let d = initial_chunk(SEED, 0).unwrap();
     let warm = Generator::new(&d);
-    let (mut times, mut sample) = (Vec::new(), None);
+    let (mut times, mut sections) = (Vec::new(), Vec::new());
     for c in 0..64u8 {
         for y in 0..32 {
             let i = SectionIndex::new(c * 7 % 32, y, (c * 13 + 5) % 32).unwrap();
@@ -282,10 +285,10 @@ fn worldgen() -> (Vec<f64>, Section) {
             let start = Instant::now();
             let s = black_box(g.generate(i));
             times.push(ms(start.elapsed()));
-            sample = Some(s);
+            sections.push(s);
         }
     }
-    (times, sample.unwrap())
+    (times, sections)
 }
 
 /// One voxel write and the branch root after it, on `section`.
@@ -304,6 +307,28 @@ fn rehash(section: Section) -> Vec<f64> {
             ms(start.elapsed())
         })
         .collect()
+}
+
+/// Median milliseconds to re-encode `section` canonically after one write, and to
+/// hash those bytes; and their length. The two parts of [`rehash`] that grow with
+/// the section.
+fn rehash_parts(mut section: Section) -> (f64, f64, usize) {
+    let (mut encode, mut hash) = (Vec::new(), Vec::new());
+    section.canonical();
+    for i in 0..200usize {
+        let v = Voxel::new(MaterialId(1 + (i % 5) as u16), 201).unwrap();
+        section.set(LocalPos::from_index(i * 7919 % 32768).unwrap(), v);
+        let start = Instant::now();
+        black_box(section.canonical());
+        encode.push(ms(start.elapsed()));
+        let start = Instant::now();
+        black_box(section_leaf_hash(section.canonical()));
+        hash.push(ms(start.elapsed()));
+    }
+    encode.sort_by(f64::total_cmp);
+    hash.sort_by(f64::total_cmp);
+    let bytes = section.canonical().len();
+    (quantile(&encode, 50), quantile(&hash, 50), bytes)
 }
 
 /// The bridge's schedule on the player's real world, off the clock: every tick
@@ -376,7 +401,11 @@ fn main() {
     drop(h);
     let mut cold = vec![first];
     cold.extend((1..COLD_STARTS).map(|_| cold_start().1));
-    let (generate, section) = worldgen();
+    let (generate, sections_made) = worldgen();
+    let dense_made = sections_made
+        .iter()
+        .filter(|s| s.representation() == Representation::Dense)
+        .count();
     let mut dense = Section::uniform(Voxel::EMPTY);
     for i in 0..5000usize {
         let v = Voxel::new(MaterialId(1 + i as u16), 200).unwrap();
@@ -387,19 +416,28 @@ fn main() {
     row("Mesh one section, LOD 0, with borders", 1.0, "ms", All, mesh);
     row("Edit to visible: decode and remesh, CPU (limit: one 60 fps frame)", 16.667, "ms", Part, remesh);
     row("Sim tick, player walking + 1 edit", 5.0, "ms", All, sim_ticks());
-    row("Rehash after a one-voxel edit, surface section", 0.2, "ms", All, rehash(section));
+    row("Rehash after a one-voxel edit, surface section", 0.2, "ms", All, rehash(sections_made.last().unwrap().clone()));
+    let (encode, hash, bytes) = rehash_parts(dense.clone());
     row("Rehash after a one-voxel edit, dense section (worst case)", 0.2, "ms", All, rehash(dense));
     row("Memory, default view (radius 8), CPU, no renderer", 1536.0, "MiB", Part, vec![near]);
     row("Memory, whole chunk at LOD 0 (radius 32), CPU, no renderer", 1536.0, "MiB", Part, vec![whole]);
-    row("Cold start to walkable, no window", 10.0, "s", Part, cold);
+    let [loaded, walkable] = [0, 1].map(|k| cold.iter().map(|c| c[k]).collect());
+    row("Cold start to terrain around the spawn meshed, no window", 10.0, "s", Part, loaded);
+    row("Cold start to walkable (includes the fall from the spawn), no window", 10.0, "s", Part, walkable);
 
     let mut arrive = arrive;
     arrive.sort_by(f64::total_cmp);
     println!(
-        "\nEdit sent to its tick's output: median {:.1} ms, p90 {:.1} ms (one tick is 33.3 ms). \
+        "\nEdit sent right after a tick to the next tick's output: median {:.1} ms, p90 {:.1} ms \
+         (one tick is 33.3 ms). \
          Whole chunk: {sections} sections, {triangles} triangles.",
         quantile(&arrive, 50),
         quantile(&arrive, 90)
+    );
+    println!(
+        "Dense rehash: encode {encode:.3} ms, leaf hash {hash:.3} ms, {bytes} bytes. \
+         {dense_made} of {} generated sections are dense.",
+        sections_made.len()
     );
     println!(
         "\n### Not measured here\n

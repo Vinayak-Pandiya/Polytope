@@ -66,7 +66,7 @@ jobs:
           table=$(sed '/^### /,$d' budgets.md | tr -d '\r' | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
           echo "::notice title=Budgets ${{ matrix.os }}::$table"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: budgets-${{ matrix.os }}
           path: budgets.md
