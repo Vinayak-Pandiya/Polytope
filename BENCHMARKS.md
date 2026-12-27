@@ -142,3 +142,99 @@ regression over 20% failing the build. That is **not implemented** — it needs
 committed baselines and a nightly job, and a threshold on a machine whose clock
 speed varies is worse than nothing if it flakes. Tracked as deferral D2 in
 `VERIFICATION.md` §2.1.
+
+---
+
+# M1 budgets
+
+`SPEC.md` §15 lists eight. One command measures every part that needs no GPU:
+
+```bash
+cargo run --locked --release -p polytope-benches --bin budgets
+```
+
+It prints a table and never fails on a miss. `.github/workflows/budgets.yml` runs it on
+the three CI platforms; the table is in each job's summary, in its annotation, and in the
+`budgets-<os>` artifact. "Met" is judged on the median and says so when the p90 is over.
+"Part only" means the number is a lower bound: over the limit it is a miss, under it it
+proves nothing.
+
+The timing asserts in `crates/polytope-benches/tests` are regression tripwires, not this
+table.
+
+## Machines
+
+_To be filled from the first three-platform run._
+
+## Results
+
+_To be filled from the first three-platform run._
+
+## Analysis
+
+_To be filled from the first three-platform run._
+
+## What each row covers
+
+- **Generate**: every non-uniform section of a 64-column sample, each from a new
+  generator, so the section pays for its column's heightfield. With a warm column it is
+  cheaper.
+- **Mesh**: `RenderWorld::mesh`, the call the client makes, on every loaded section that
+  has a surface, neighbours included.
+- **Edit to visible, CPU part**: 150 single-voxel edits sent through the bridge; the time
+  to decode the changed section and rebuild every mesh the tick names. §15 gives no
+  milliseconds, so the limit shown is one 60 fps frame.
+- **Sim tick**: 600 ticks of the bridge's schedule on the real world. The player walks
+  and jumps, and every tick applies one edit near them. An edit that is the first in its
+  section also generates that section, which is the slow tail.
+- **Rehash**: one voxel write, canonical encoding, leaf hash and path to the branch root,
+  on a generated section and on a synthetic one with 5,000 distinct voxels.
+- **Memory**: resident memory of a process holding the sim, the decoded copies and the
+  LOD 0 meshes. No Bevy, no GPU buffers, no LOD regions.
+- **Cold start**: from `Bridge::start` to the player on the ground with the 3 × 3 columns
+  around them decoded and meshed. It includes the 150 m drop from the default spawn. It
+  has no window, renderer or shader compilation, and the runs share one process, so only
+  the first can meet a cold disk cache.
+
+## Not measured, and how to measure it
+
+These need a person at a real machine. Hosted runners have no GPU, and nothing here is
+estimated from the rows above. No medium-tier machine has been named yet: record its
+CPU, GPU, RAM and disk with the numbers.
+
+| Budget | What blocks it |
+|---|---|
+| Edit to visible remesh, first frame after the tick | **Not landed yet: E4.** |
+| Cold start from a save | **Not landed yet: F5.** |
+| Memory with the LOD view | The client does not draw LOD regions (H-LOD) |
+| 60 fps at 1 km view distance | GPU; and one chunk is 1,024 m, so a 1 km view exists only from its edge, at LOD 0 |
+| Cold start with a window | GPU |
+
+**Frame rate.** Start at the chunk's edge, looking across it:
+
+```bash
+cargo run --locked --release -p polytope-client -- --radius 32 --spawn 512,150,1000 --cam 512,140,1000,0,-10
+```
+
+Wait until the section count in the overlay (F3) stops rising, then read its fps.
+The client presents with vsync, so the reading cannot pass the display's refresh rate:
+60 on a 60 Hz display means "at least 60".
+
+**Memory.** With that client loaded, in PowerShell:
+
+```powershell
+(Get-Process polytope-client).PeakWorkingSet64 / 1GB
+nvidia-smi --query-compute-apps=name,used_memory --format=csv
+```
+
+On Linux, `grep VmHWM /proc/$(pidof polytope-client)/status`.
+
+**Cold start.** After a reboot, with the client already built:
+
+```powershell
+Measure-Command { .\target\release\polytope-client.exe --screenshot cold.png }
+```
+
+It exits about 60 frames after everything in view is loaded, so the time is an upper
+bound on walkable. A pass under 10 s is a pass; over it, time by hand until the player
+can move.
