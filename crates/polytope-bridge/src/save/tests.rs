@@ -454,12 +454,12 @@ fn killed_mid_checkpoint() {
     drop(s);
     let mut reference = Session::unsaved();
     let mut want: Vec<(u64, Hash)> = Vec::new();
-    let mut random = 0x9E37_79B9_7F4A_7C15u64;
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next = move || {
-        random ^= random << 13;
-        random ^= random >> 7;
-        random ^= random << 17;
-        random
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
     };
     for kill in 0..kills {
         let (mut process, mut marks) = child(&temp.file());
