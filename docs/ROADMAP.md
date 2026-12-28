@@ -281,10 +281,10 @@ save session today; what is missing is the gate that keeps it so.
 | E1 | Resolution-agnostic Surface Nets | Done | `fcf2b3d`, `50f304a`, merge `34eeabc` |
 | E2 | Section meshing with borders | Done | `c752c6e`, merge `a1052b9` |
 | E3 | LOD 0–5 with skirts | Done | `a77cbd6`, `d08a91f`, merge `c528385` |
-| E4 | Remesh-on-edit | **Not started** | No light-dirty path exists in code; client remesh is capped at `REMESH_BUDGET = 16` per frame, nearest first (`crates/polytope-client/src/world.rs`) |
+| E4 | Remesh-on-edit | **In review** | Branch `feat/e4-remesh-on-edit`. Edited meshes are rebuilt in the frame that hears of the tick, outside the streaming budget; `TickOutput::light_dirty` and the client's `relight` are the separate light path. `frames_after_tick` is recorded per mesh and is 1 for every edit in the headless client tests (stalled frames and bursts included). Not seen on a screen by a person |
 | E5 | Meshing budget | **In review** | Branch `feat/e5-mesh-budget`: `48d6437`, `38659bd`. LOD0 median 0.55 ms (budget < 1 ms); remesh corner 4.2 ms; LOD cost only 10–25% recovered; one visible hole on the course. |
 | F1 | Bridge | Done | `3895096`, merge `685b483`; hardening `58716ee` |
-| F2 | Bevy client | Done | `2b9d89e`, merge `e23f8c6`. Known gaps: no section unloading, flat shading (ticket H-F2). |
+| F2 | Bevy client | Done | `2b9d89e`, merge `e23f8c6`. Section unloading and the 1 km LOD view are on `feat/e4-remesh-on-edit` (tickets H-F2, H-LOD); placed blocks and pits still look too small (H-F4-VIS). |
 | F3 | Kinematic scaffold | Done | `617c323`, merge `fdac843`; worker-thread streaming, parallel cold start |
 | F4 | Targeting and edits | **In review** | Branch `feat/f4-targeting`: `ad864ac` (F3 follow-ups), `638c1a2` (F4). Placed blocks and mined pits are hard to see, probably a mesher material issue. |
 | F5 | Client save/load | **In review** | Branch `feat/f5-client-save`: `--save DIR` on the client, the save on the sim thread (`crates/polytope-bridge/src/save.rs`), commands for the G7 menu (`crates/polytope-client/src/save.rs`). Kill test through the bridge |
