@@ -302,18 +302,78 @@ save session today; what is missing is the gate that keeps it so.
 | — | Push + CI green on all platforms | **`master` green**; `m1/complete` not yet | `master` run 52148372932: all 12 jobs. `m1/complete` run 52186906504: every test leg passed except macOS release, cancelled for lack of a runner, so its gates, the new edit-replay gate included, were skipped |
 | — | VERIFICATION.md sign-off | Not started | WP M1-SIGNOFF |
 
-### 3.3 Branches and worktrees in flight
+### 3.3 Handoff to Vinayak, 2026-12-28
 
-| Branch | Worktree | State | Next action |
-|---|---|---|---|
-| `feat/e5-mesh-budget` | main checkout | Awaiting verification | Verifier runs E5 acceptance plus the flap/LOD follow-up |
-| `feat/f4-targeting` | `.claude/worktrees/agent-…` | Awaiting verification | Verifier runs F4 acceptance (reach bypass test, no `f32` in input) |
-| `integrate/2026-12-27` | — | Awaiting verification | Everything in the next rows, merged and through the definition of done on Linux. Verify and merge this one branch, or its parts in the order given |
-| `fix/h-d5-hang-bounded-load` → `fix/h-d5-slot-one-predicate` → `fix/h-d4-head-copy` | — | Awaiting verification | H-D5-HANG, H-D5-SLOT, H-D4-HEAD, each on top of the one before |
-| `fix/h-d5-import-expected-chunk` → `fix/h-tmp-session-store-guard` → `fix/h-d5-untested-gate-checks` → `feat/t-sections` → `feat/h3-world-fuzz` | — | Awaiting verification | H-D5-IMPORT, H-TMP, H-D5-UNTESTED, T-SECTIONS, H3, each on top of the one before |
-| `feat/g7-debug-overlay` | — | Awaiting verification | G6, G1–G5 and the first G7 screen, one commit each |
-| `fix/h-macos-lag-idle-control` | — | Awaiting verification | H-MACOS-LAG: should turn the macOS release leg green. The first to merge |
-| `fix/h-savegate-yaml`, `fix/ci-name-failed-tests` | — | Awaiting verification | H-SAVEGATE-YAML, the D1 deferral text; CI diagnostics |
+**The M1 code is mostly written, but M1 is not complete.** Everything below except E4 is
+on `m1/complete`, in one pull request to `master`. **Please review it, but don't merge
+it before the three checks under "Before merging".** F5 writes players' saves, and nobody
+but its author has tested it.
+
+#### What is on `m1/complete`
+
+| Item | What it adds | Independent test |
+|---|---|---|
+| E5 | Your meshing budget branch, rebased. The timing test now asserts a loose limit, not the budget itself | Pass with findings |
+| F4 | Your targeting branch, rebased. HUD moved clear of the debug overlay; tests added for six edit rules; `--spawn` outside the chunk is refused | Pass with findings, before these fixes |
+| F5 | `--save DIR`, a commit every second, a checkpoint every 5 minutes, clear refusals of bad saves | **None** |
+| F6 | `worldtool replay`, client `--record`, the `edit-replay-gate` CI job | **None** |
+| H2 | `worldtool soak` and the nightly `world-soak` job | **None** |
+| G7 | Material picker (M) and save menu (F2), by keyboard or gamepad | **None** |
+| H1 | A report of the SPEC.md §15 budgets on three platforms, in `BENCHMARKS.md` | **None** |
+
+Your original `feat/e5-mesh-budget` and `feat/f4-targeting` are unchanged. The rebase
+conflicts were in one test comment, client `main.rs` and `world.rs`; both sides were kept,
+and the tester confirmed that no line of yours was lost.
+
+**E4 is separate**, on `feat/e4-remesh-on-edit`, with section unloading (H-F2), the 1 km
+distant view (H-LOD) and a fix for most of the terrain gaps that E5's flap snapping opened
+(H-E3-HOLE). It merges cleanly, but it is untested, and its developer was cut off before
+reporting.
+
+#### Before merging
+
+1. **Every CI job green on the pull request.** The last finished run
+   ([52186906504](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52186906504))
+   passed every test job except macOS release, which never got a machine, so all the gates
+   were skipped. Check `edit-replay gate` above all: its golden was made on Linux, and
+   **Windows has not yet been shown to match it**.
+2. **An independent test of F5, F6, H2, G7 and H1** (§4.4), F5 first.
+3. **A run in a real window.** The menus, the picker, saving from the menu and `--record`
+   have only been tested without one.
+
+#### What we need from you
+
+| # | Question or action |
+|---|---|
+| Q8 | How should an edit address more than one chunk? F6 uses today's one-chunk coordinates, so a different answer means a new log version and a new golden |
+| Q17, Q18 | Confirm how saves work: a commit every second, and a save is a directory (§7) |
+| H2 | SPEC asks for 25 chunks. The soak uses 25 separate worlds, because an edit addresses one chunk. Is that acceptable? |
+| F6 golden | Accept the one made on Linux, or regenerate it on Windows (§4.6) |
+| GitHub | Add `edit-replay gate` to the required checks on `master`. Until then it does not block a merge |
+
+Q10 is answered: the sim measures reach from the voxel holding the eyes (feet + 1.6 m), and
+the client does not filter. Q1–Q7, Q9, Q12, Q13 and Q16 still need your sign-off for M1.
+
+#### Known problems
+
+- **Missed budget:** rehashing a dense section takes about 0.5 ms against 0.2 ms. None of the
+  398 generated sections sampled was dense.
+- **Memory:** by calculation, whole-chunk meshes need about 762 MiB of RAM and as much again
+  on the GPU. Measure this first on a real machine; the limit is 1.5 GB.
+- **The replay gate has blind spots:** it catches a missed `FillBox` plane and a one-ulp change
+  in gravity, but not a reversed `FillBox` scan order or a one-ulp change in step height.
+- **Placed blocks and pits still look too small** (H-F4-VIS), and `player/mod.rs` is 441 lines
+  against about 400.
+- **Never merge `ci/f6-broken-build`.** It is broken on purpose, as proof that the gate rejects a
+  bad build
+  ([run 52178088770](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52178088770):
+  tick 573, section (16, 15, 18)).
+
+#### Then, to finish M1
+
+Test and merge E4, write `M1-COMPLETION.md`, and get the sign-offs in VERIFICATION.md §3. The
+rest takes time or people: two weeks of green nightly runs, 10 green merges in a row,
+60 fps on a real graphics card, and typing with a real non-Latin input method.
 
 ---
 
