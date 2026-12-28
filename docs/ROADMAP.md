@@ -281,12 +281,12 @@ save session today; what is missing is the gate that keeps it so.
 | E1 | Resolution-agnostic Surface Nets | Done | `fcf2b3d`, `50f304a`, merge `34eeabc` |
 | E2 | Section meshing with borders | Done | `c752c6e`, merge `a1052b9` |
 | E3 | LOD 0–5 with skirts | Done | `a77cbd6`, `d08a91f`, merge `c528385` |
-| E4 | Remesh-on-edit | **Not started** | No light-dirty path exists in code; client remesh is capped at `REMESH_BUDGET = 16` per frame, nearest first (`crates/polytope-client/src/world.rs`) |
-| E5 | Meshing budget | **In review** | Branch `feat/e5-mesh-budget`: `48d6437`, `38659bd`. LOD0 median 0.55 ms (budget < 1 ms); remesh corner 4.2 ms; LOD cost only 10–25% recovered; one visible hole on the course. |
+| E4 | Remesh-on-edit | **Written, not merged, not verified** | Branch `feat/e4-remesh-on-edit` (also H-F2, H-LOD, H-E3-HOLE). Its developer was cut off before reporting; needs a tester and CI |
+| E5 | Meshing budget | **PASS WITH FINDINGS**, on `m1/complete` | LOD 0 median 0.24-0.36 ms on GitHub's three platforms (budget < 1 ms). Its flap snapping opened LOD holes; the fix is on `feat/e4-remesh-on-edit`, not merged |
 | F1 | Bridge | Done | `3895096`, merge `685b483`; hardening `58716ee` |
 | F2 | Bevy client | Done | `2b9d89e`, merge `e23f8c6`. Known gaps: no section unloading, flat shading (ticket H-F2). |
 | F3 | Kinematic scaffold | Done | `617c323`, merge `fdac843`; worker-thread streaming, parallel cold start |
-| F4 | Targeting and edits | **In review** | Branch `feat/f4-targeting`: `ad864ac` (F3 follow-ups), `638c1a2` (F4). Placed blocks and mined pits are hard to see, probably a mesher material issue. |
+| F4 | Targeting and edits | **PASS WITH FINDINGS**, on `m1/complete` | Findings fixed there, except the scaffold's size: `player/mod.rs` is 441 lines against ~400 (H-SCAFFOLD). Placed blocks and pits are still hard to see (H-F4-VIS) |
 | F5 | Client save/load | **In review** | Branch `feat/f5-client-save`: `--save DIR` on the client, the save on the sim thread (`crates/polytope-bridge/src/save.rs`), commands for the G7 menu (`crates/polytope-client/src/save.rs`). Kill test through the bridge |
 | F6 | Edit-replay gate | **In review** | Branch `feat/f6-edit-replay`: `worldtool replay`, client `--record`, the CI job `edit-replay-gate`. The reference session is **scripted**, not recorded from play; its golden was made on Linux, not on the Windows reference platform. Seen rejecting a broken build: throwaway branch `ci/f6-broken-build`, whose `FillBox` misses a plane on Windows only (run [52178088770](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52178088770)); the gate named tick 573, section (16, 15, 18) and Windows against macOS and Linux, which both equalled the golden. Open: `--record` has not been tried in a running client, and no person has recorded a session |
 | G1 | Scroll container | **In review** | `5e4b9fe` on `feat/g7-debug-overlay` |
@@ -296,10 +296,10 @@ save session today; what is missing is the gate that keeps it so.
 | G5 | Focus and navigation | **In review** | `accb853`, same branch. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
 | G6 | Theming | **In review** | `1302222`, same branch, with `cargo xtask lint-ui-colours` in CI |
 | G7 | M1 screens | **In review** | Debug overlay (F3) `1187f35`. `feat/g7-screens`: the material picker (M, or the gamepad's north button; it sets the same selection as the keys 1–9) and the save menu (F2, or start). Tests work both by keyboard alone and by gamepad alone, and check that the game gets no input meanwhile. The save menu lists the worlds in `saves/` and sends F5's commands, so the branch contains `feat/f5-client-save` at `b2d87b3` |
-| H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
+| H1 | Budgets | **In review**, on `m1/complete` | `polytope-benches --bin budgets`, three-platform numbers in `BENCHMARKS.md`. One miss: rehash of a dense section, about 0.5 ms against 0.2 ms. 60 fps, full memory and windowed cold start need a GPU machine |
 | H2 | Long-run soak (world) | **In review** | Branch `feat/f6-edit-replay`: `worldtool soak` and the nightly `world-soak` job. **Deviation, needs the owner's approval:** an edit addresses one chunk (Q8), so the 25 chunks are 25 separate worlds and nobody walks from one into the next. The two weeks of green nights start when it is on `master` |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
-| — | Push + CI green on all platforms | **Red** | H-MACOS-LAG. `fix/ci-name-failed-tests` puts a failing test's name on the run page |
+| — | Push + CI green on all platforms | **`master` green**; `m1/complete` not yet | `master` run 52148372932: all 12 jobs. `m1/complete` run 52186906504: every test leg passed except macOS release, cancelled for lack of a runner, so its gates, the new edit-replay gate included, were skipped |
 | — | VERIFICATION.md sign-off | Not started | WP M1-SIGNOFF |
 
 ### 3.3 Branches and worktrees in flight
