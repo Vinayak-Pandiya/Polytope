@@ -418,7 +418,13 @@ fn main() {
         .filter(|(_, m)| !m.3.is_empty())
         .map(|(&i, _)| {
             let start = Instant::now();
-            black_box(h.copies.mesh(i));
+            black_box(h.copies.mesh(
+                &LodRegion {
+                    level: 0,
+                    min: [i.x(), i.y(), i.z()].map(i64::from),
+                },
+                [[0.0; 3]; 2],
+            ));
             ms(start.elapsed())
         })
         .collect();

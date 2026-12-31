@@ -319,10 +319,25 @@ fn a_kilometre_of_terrain_loads_and_edits_show_at_once() {
         }
     }
 
-    // Walk 60 m and place and mine at the player's feet all the way.
+    // Land: `app_on` leaves the player flying, high above anything to mine.
     let sim = app.world().resource::<Sim>();
     let actor = sim.player.unwrap();
-    let mut placed = 0;
+    sim.bridge
+        .send_input(vec![InputCommand::ToggleFly { actor }]);
+    let landing = std::time::Instant::now();
+    loop {
+        timed(&mut app, &mut frames);
+        let st = app.world().resource::<Streaming>();
+        if st.player_on_ground && !st.player_flying {
+            break;
+        }
+        assert!(landing.elapsed() < Duration::from_secs(60), "never landed");
+    }
+    frames.clear();
+
+    // Walk and mine the ground around the player all the way.
+    let sim = app.world().resource::<Sim>();
+    let mut mined = 0;
     let walk = |dir| InputCommand::Move {
         actor,
         dir,
@@ -335,11 +350,20 @@ fn a_kilometre_of_terrain_loads_and_edits_show_at_once() {
         let (_, mut tf) = cam.single_mut(app.world_mut()).unwrap();
         tf.translation = Vec3::new(x as f32, y as f32 + 4.0, z as f32 + 6.0);
         if f % 9 == 0 {
-            let at = VoxelCoord::new(x + placed % 5 - 2, y - 2, z + 2 + placed % 3);
-            let sim = app.world().resource::<Sim>();
-            sim.bridge
-                .send_input(vec![InputCommand::Mine { actor, at }]);
-            placed += 1;
+            // The topmost solid voxel of a column beside the player, within
+            // reach: mining air is rejected and meshes nothing.
+            let (x, z) = (x + mined % 5 - 2, z + 2 + mined % 3);
+            let world = &app.world().resource::<Streaming>().world;
+            let at = (y - 8..=y + 4)
+                .rev()
+                .map(|y| VoxelCoord::new(x, y, z))
+                .find(|&at| world.is_solid(at) == Some(true));
+            if let Some(at) = at {
+                let sim = app.world().resource::<Sim>();
+                sim.bridge
+                    .send_input(vec![InputCommand::Mine { actor, at }]);
+                mined += 1;
+            }
         }
         timed(&mut app, &mut frames);
     }

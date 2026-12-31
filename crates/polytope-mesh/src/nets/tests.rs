@@ -359,6 +359,9 @@ fn a_placed_blocks_faces_are_its_own_material() {
     assert_eq!(m.face_materials.len(), m.indices.len() / 3);
     let own = m.face_materials.iter().filter(|&&f| f == 5).count();
     assert_eq!(own, 2 * 5, "four sides and a top");
-    let first_vertex = m.indices.chunks_exact(3).map(|t| m.materials[t[0] as usize]);
+    let first_vertex = m
+        .indices
+        .chunks_exact(3)
+        .map(|t| m.materials[t[0] as usize]);
     assert!(first_vertex.filter(|&f| f == 5).count() < own);
 }

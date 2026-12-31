@@ -127,8 +127,9 @@ stays dumb; the bridge already hands over `remesh`). Don't merge the light path 
 mesh path "for now".
 
 **Tests**: unit test of the split queue ordering; an integration test using a stalled
-render and a burst of edits; a test that `light_dirty` is emitted for an edit even when
-`remesh` is empty (e.g. a density change that doesn't move the surface).
+render and a burst of edits; a test that light dirt is taken with no mesh dirt
+(`light_dirt_needs_no_mesh_dirt`). There is no test for `light_dirty` emitted with an
+empty `remesh`: by construction every accepted edit dirties its own section's mesh.
 
 **Acceptance**: PLAN.md E4 verbatim; VERIFICATION.md §1.7 "Remesh latency", "Schedule
 split".
@@ -526,6 +527,10 @@ is the verifier's. All are W1 unless marked.
   voxel that the coarse side lost altogether leaves its cut end open. On the course,
   camera [233.25973832581204, 303.0, 464.8583364026232] to [384.0, 328.0, 470.0]
   looks into the 6 m shelf that way. Fix: cap such ends, or Transvoxel stitching.
+  `SWEEP=240` finds 6 more: 5 on terrain seed 7 (one: camera
+  [147.93736251303994, 528.0, 957.3680479617201] to [0.0, 565.0, 1073.0]) and 1 on
+  seed 42 (camera [359.40982672637097, 520.0, 878.4711618247328] to
+  [320.0, 526.0, 864.0]).
 - Filed by E5's verifier if not fixed there. Accept: the camera sweep from VERIFICATION.md
   §1.7 shows no holes.
 

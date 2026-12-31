@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::diagnostic::FrameCount;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::tasks::futures::check_ready;
@@ -85,8 +86,6 @@ pub struct Streaming {
     selecting: Option<Task<Vec<(LodRegion, Depth)>>>,
     /// Where the camera was when the regions were last picked.
     selected_at: Option<Vec3>,
-    /// Frames pumped so far.
-    frame: u64,
     pub edit_latency: EditLatency,
     /// The camera's section, `[x, y, z]`.
     column: Option<[i32; 3]>,
@@ -201,9 +200,9 @@ pub fn pump_bridge(
     mut light: ResMut<Relight>,
     time: Res<Time>,
     mut recording: Option<ResMut<crate::Recording>>,
+    frames: Res<FrameCount>,
 ) {
     let st = &mut *st;
-    st.frame += 1;
     for out in sim.bridge.drain_outputs() {
         if let Some(log) = recording.as_deref_mut()
             && let Err(e) = log
@@ -247,7 +246,9 @@ pub fn pump_bridge(
             }
         }
         st.lod.dirty(&arrived, None);
-        st.lod.dirty(&edited, Some((&out.remesh, st.frame)));
+        // Counted by Bevy, not by this system: a remesh that runs before
+        // this one shows the edit a frame late, and has to be measured so.
+        st.lod.dirty(&edited, Some((&out.remesh, frames.0.into())));
         st.sections_loaded = st.world.len();
         light.dirty.extend(&out.light_dirty);
         for e in &out.entities {
@@ -412,6 +413,7 @@ pub fn remesh(
     palette: Res<Palette>,
     radius: Res<ViewRadius>,
     cam: Query<&Transform, With<FlyCamera>>,
+    frames: Res<FrameCount>,
 ) {
     let Ok(cam) = cam.single() else { return };
     let eye = cam.translation;
@@ -468,7 +470,9 @@ pub fn remesh(
             .expect("queued regions are shown");
         gone.extend(std::mem::replace(&mut shown.entities, entities));
         if let Work::Edited(frame) = why {
-            st.edit_latency.record(st.frame - frame + 1);
+            // Wrapping: `FrameCount` is a `u32`.
+            let after = frames.0.wrapping_sub(frame as u32);
+            st.edit_latency.record(u64::from(after) + 1);
         }
     }
     // Change the picture once nothing more can be built for it, all at once.
