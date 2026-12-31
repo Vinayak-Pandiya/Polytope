@@ -207,6 +207,7 @@ pub struct Bridge {
     stop: Arc<AtomicBool>,
     actors: Vec<EntityId>,
     first_tick: u64,
+    saved_world: Option<(u64, u32)>,
     status: Status,
     thread: Option<JoinHandle<()>>,
     failure: Arc<Mutex<Option<String>>>,
@@ -239,7 +240,9 @@ impl Bridge {
             actors: vec![request.spawn],
             clock,
         };
-        let bridge = Bridge::spawn(config, Some(opened));
+        let saved_world = Some((opened.seed, opened.chunk));
+        let mut bridge = Bridge::spawn(config, Some(opened));
+        bridge.saved_world = saved_world;
         bridge.health()?;
         Ok(bridge)
     }
@@ -283,6 +286,7 @@ impl Bridge {
             stop,
             actors,
             first_tick,
+            saved_world: None,
             status,
             thread,
             failure,
@@ -292,6 +296,11 @@ impl Bridge {
     /// The tick a loaded world goes on from; 0 for a new one.
     pub fn first_tick(&self) -> u64 {
         self.first_tick
+    }
+
+    /// Seed and initial-world chunk of the saved world; `None` without a save.
+    pub fn saved_world(&self) -> Option<(u64, u32)> {
+        self.saved_world
     }
 
     /// Asks for a checkpoint now. The answer is in [`Bridge::save_status`].

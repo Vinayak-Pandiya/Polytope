@@ -313,10 +313,11 @@ jobs:
     name: world soak (25 chunks, 100,000 edits)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    # PLAN.md H2, VERIFICATION.md 1.10: a scripted player crosses 25 chunks and
-    # makes 4,000 accepted edits in each; every session is saved, loaded halfway
-    # and at the end, and replayed from its input log, comparing roots. An edit
-    # addresses one chunk (ROADMAP Q8), so the chunks are 25 separate worlds.
+    # PLAN.md H2, VERIFICATION.md 1.10: 25 separate one-chunk worlds, because an
+    # edit addresses one chunk (ROADMAP Q8). In each a scripted player walks
+    # about 490 m and makes 4,000 accepted edits; every session is saved, loaded
+    # halfway and at the end, and replayed from its input log, comparing roots.
+    # Nothing crosses from one chunk to the next.
     steps:
       - uses: actions/checkout@v5
       - run: cargo --version
@@ -325,7 +326,8 @@ jobs:
         run: cargo run --locked --release --quiet --package xtask -- preflight
 
       # Same rule as the fuzz jobs above: the seed comes from the date and is in
-      # the log. A night uses two seeds, 16 chunks each.
+      # the log. A night uses two seeds: 16 worlds (one per chunk of the initial
+      # world) of the first and 9 of the second.
       - name: Choose tonight's seed
         id: seed
         run: |

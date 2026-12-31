@@ -527,7 +527,7 @@ fn main() {
 | Memory with the LOD view, medium tier | the client does not draw LOD regions yet, and GPU memory needs a real machine |
 | 60 fps at 1 km view distance, medium tier | needs a GPU |
 | Cold start to walkable with a window, medium tier | needs a GPU; the row above has no window, renderer or shader compilation |
-| Cold start from a save | not landed yet: F5 (the client cannot load a save yet) |
+| Cold start from a save | not measured yet |
 
 Commands for a real machine: BENCHMARKS.md, \"M1 budgets\"."
     );

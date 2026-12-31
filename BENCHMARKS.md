@@ -265,7 +265,7 @@ CPU, GPU, RAM and disk with the numbers.
 | Budget | What blocks it |
 |---|---|
 | Edit to visible remesh, first frame after the tick | **Not landed yet: E4.** |
-| Cold start from a save | **Not landed yet: F5.** |
+| Cold start from a save | Not measured yet: the `budgets` binary starts new worlds only |
 | Memory with the LOD view | The client does not draw LOD regions (H-LOD) |
 | 60 fps at 1 km view distance | GPU; and one chunk is 1,024 m, so a 1 km view exists only from its edge, at LOD 0 |
 | Cold start with a window | GPU |

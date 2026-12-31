@@ -57,10 +57,10 @@ fn flags(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<(String,
         if bare.contains(&a.as_str()) {
             out.push((a.clone(), String::new()));
         } else if valued.contains(&a.as_str()) {
-            let v = it.next().ok_or(format!("{a} needs a value"))?;
+            let v = it.next().ok_or(format!("{a} needs a value\n{USAGE}"))?;
             out.push((a.clone(), v.clone()));
         } else {
-            return Err(format!("unknown argument {a}"));
+            return Err(format!("unknown argument {a}\n{USAGE}"));
         }
     }
     Ok(out)
@@ -71,7 +71,7 @@ fn get<'a>(f: &'a [(String, String)], k: &str) -> Option<&'a str> {
 }
 
 fn need<'a>(f: &'a [(String, String)], k: &str) -> Result<&'a str, String> {
-    get(f, k).ok_or(format!("missing {k}"))
+    get(f, k).ok_or(format!("missing {k}\n{USAGE}"))
 }
 
 fn num<T: std::str::FromStr>(s: &str, what: &str) -> Result<T, String> {
@@ -83,7 +83,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let (cmd, rest) = args.split_first().ok_or("no command")?;
+    let (cmd, rest) = args.split_first().ok_or(format!("no command\n{USAGE}"))?;
     match cmd.as_str() {
         "gen" => {
             let f = flags(rest, &["--seed", "--chunk", "--out"], &[])?;
@@ -283,7 +283,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err(format!("{failed} of {worlds} worlds failed"));
             }
         }
-        other => return Err(format!("unknown command {other}")),
+        other => return Err(format!("unknown command {other}\n{USAGE}")),
     }
     Ok(())
 }
@@ -293,7 +293,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}\n{USAGE}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }

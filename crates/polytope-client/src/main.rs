@@ -132,9 +132,14 @@ fn start_recording(args: &Args, sim: &Sim, spawn: VoxelCoord) -> Result<Option<R
     if sim.bridge.first_tick() != 0 {
         return Err("--record needs a new world, and this save was loaded".into());
     }
+    // A loaded save has its own; the arguments may name none.
+    let (seed, chunk) = sim.bridge.saved_world().unwrap_or((
+        args.seed.unwrap_or(DEFAULT_WORLD.0),
+        args.chunk.unwrap_or(DEFAULT_WORLD.1),
+    ));
     let header = Header {
-        seed: args.seed.unwrap_or(DEFAULT_WORLD.0),
-        chunk: args.chunk.unwrap_or(DEFAULT_WORLD.1),
+        seed,
+        chunk,
         players: vec![spawn],
     };
     // `create_new`: an earlier recording is not overwritten.

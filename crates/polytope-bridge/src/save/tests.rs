@@ -501,3 +501,68 @@ fn killed_mid_checkpoint() {
         // Dropped: saves four ticks further on.
     }
 }
+
+/// A verifier's find: this file (the save of 20 scripted ticks with three bits
+/// flipped) loaded, and aborted the process at its first write.
+#[test]
+fn a_damaged_save_that_loads_can_be_written() {
+    let temp = Temp::new();
+    std::fs::create_dir_all(&temp.0).unwrap();
+    let damaged: &[u8] = include_bytes!("fixtures/damaged-at-first-write.redb");
+    std::fs::write(temp.file(), damaged).unwrap();
+    let mut s = Session::load(temp.file());
+    let at = s.bridge.first_tick();
+    // Past a once-a-second flush, then a checkpoint.
+    s.script_to(at + 45);
+    assert_eq!(s.save().error, None);
+    s.bridge.quit().unwrap();
+    drop(s);
+    let kept = temp.file().with_extension("redb.bak");
+    assert!(
+        std::fs::read(kept).unwrap() == damaged,
+        "the file as it was"
+    );
+    assert_eq!(Session::load(temp.file()).bridge.first_tick(), at + 45);
+}
+
+/// Random flipped bits: the save is refused in one line, or loads a state of the
+/// real run and can be written. Never a crash, never a third state.
+#[test]
+fn random_damage_never_crashes_or_lies() {
+    let temp = Temp::new();
+    let mut s = Session::open(&request(temp.file(), SaveMode::New, Some(SEED))).unwrap();
+    s.script_to(20);
+    s.bridge.quit().unwrap();
+    drop(s);
+    let good = std::fs::read(temp.file()).unwrap();
+    let want = Session::unsaved().script_to(55);
+    let mut rng = 0xDEAD_BEEF_1234_5678u64;
+    let trials = if cfg!(debug_assertions) { 70 } else { 150 };
+    for trial in 0..trials {
+        let mut bad = good.clone();
+        for _ in 0..(1 + trial % 4) {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let at = (rng % bad.len() as u64) as usize;
+            bad[at] ^= 1 << ((rng >> 60) & 7);
+        }
+        std::fs::write(temp.file(), &bad).unwrap();
+        match Session::open(&request(temp.file(), SaveMode::Load, None)) {
+            Ok(mut s) => {
+                let at = s.bridge.first_tick();
+                assert!(at <= 20, "trial {trial}: tick {at}");
+                let end = at as usize + 35;
+                let got = s.script_to(end as u64);
+                assert_eq!(got[..], want[at as usize..end], "trial {trial}");
+                assert_eq!(s.save().error, None, "trial {trial}");
+            }
+            Err(why) => {
+                assert!(
+                    why.contains("world.redb") && !why.contains('\n'),
+                    "trial {trial}: {why}"
+                );
+            }
+        }
+    }
+}

@@ -20,6 +20,13 @@
 //!   whenever the player asks. The sim goes on; the error stays in [`SaveStatus`]
 //!   until a checkpoint succeeds.
 //!
+//! # A loaded file is never written to (SPEC silent; this decision)
+//!
+//! A file can load and still hold damage that redb only meets when it writes,
+//! and there it panics, twice, which aborts the process. So what a load gives is
+//! written to a new file (`<save>.redb.new`), which then replaces the save; the
+//! file as it was is kept as `<save>.redb.bak`.
+//!
 //! # Refusing
 //!
 //! A save of another seed, chunk, format or world generation, a damaged one and one
@@ -217,6 +224,7 @@ impl Save {
         if world.is_empty() {
             return Err(save.say(&"this save is damaged (it holds no player)"));
         }
+        guarded(&save.path, || save.rewrite(&world))?;
         let store = RedbStore::open(&save.path).map_err(|e| save.say(&e))?;
         save.persister = Some(save.persister_over(store));
         save.next = world.tick() + CHECKPOINT_EVERY;
@@ -224,6 +232,25 @@ impl Save {
             save.checkpoint(&world)?;
         }
         Ok((save, world))
+    }
+
+    /// Replaces the save with a new file holding `world` (see the module docs).
+    fn rewrite(&self, world: &World<Player>) -> Result<(), String> {
+        let fresh = self.path.with_extension("redb.new");
+        match std::fs::remove_file(&fresh) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(self.say(&e)),
+            _ => {}
+        }
+        let store = RedbStore::open(&fresh).map_err(|e| self.say(&e))?;
+        let mut p = self.persister_over(store);
+        // Twice: both snapshot slots, so there is one to fall back on.
+        for _ in 0..2 {
+            p.checkpoint(world).map_err(|e| self.say(&e))?;
+        }
+        drop(p);
+        std::fs::copy(&self.path, self.path.with_extension("redb.bak"))
+            .and_then(|_| std::fs::rename(&fresh, &self.path))
+            .map_err(|e| self.say(&e))
     }
 
     fn say(&self, why: &dyn std::fmt::Display) -> String {

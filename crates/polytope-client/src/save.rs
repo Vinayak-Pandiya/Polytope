@@ -125,6 +125,32 @@ fn leave(sim: &mut Sim, state: &mut SaveState) -> Result<(), String> {
     }
 }
 
+/// Opens the world in `dir`, then leaves the running one: in that order, so a
+/// refused one costs nothing. If leaving fails, a world just made is removed
+/// again, so the same request works next time.
+fn switch(
+    dir: &std::path::Path,
+    mode: SaveMode,
+    seed: Option<u64>,
+    spawn: VoxelCoord,
+    leave: impl FnOnce() -> Result<(), String>,
+) -> Result<Sim, String> {
+    let new = open_world(dir, mode, (seed, None), spawn)?;
+    if let Err(why) = leave() {
+        // Closed first: dropping it saves once more.
+        drop(new);
+        if mode == SaveMode::New {
+            // `New` was refused if a file was there, so these are its own.
+            for file in ["world.redb", "world.redb.bak"] {
+                let _ = std::fs::remove_file(dir.join(file));
+            }
+            let _ = std::fs::remove_dir(dir);
+        }
+        return Err(why);
+    }
+    Ok(new)
+}
+
 // shortcut: blocks the frame for a world's cold start, a second or two; move
 // `open_world` to a thread if a loading screen should animate.
 #[allow(clippy::too_many_arguments)] // a Bevy system: one parameter per resource.
@@ -159,9 +185,7 @@ fn obey(
             SaveCommand::New { dir, seed } => (dir, SaveMode::New, Some(*seed)),
             SaveCommand::Load { dir } => (dir, SaveMode::Load, None),
         };
-        // The new world first, so a refused one costs nothing.
-        let opened = open_world(dir, mode, (seed, None), spawn.0)
-            .and_then(|new| leave(&mut sim, &mut state).map(|()| new));
+        let opened = switch(dir, mode, seed, spawn.0, || leave(&mut sim, &mut state));
         match opened {
             Ok(new) => {
                 *sim = new;
@@ -269,6 +293,26 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("no outcome");
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, ignore = "generates worlds; run with --release")]
+    fn a_new_world_is_removed_if_the_old_one_cannot_be_left() {
+        let dir = std::env::temp_dir().join(format!("pt-f5-switch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spawn = VoxelCoord::new(512, 150, 600);
+        let new = |leave: Result<(), String>| switch(&dir, SaveMode::New, Some(6), spawn, || leave);
+        assert_eq!(new(Err("Not saved".into())).err().unwrap(), "Not saved");
+        assert!(!dir.exists());
+        // Asked again, it is not refused as already there.
+        let sim = new(Ok(())).unwrap();
+        assert_eq!(sim.bridge.saved_world(), Some((6, 0)));
+        drop(sim);
+        // Loaded without naming a seed, the save says which world it is.
+        let sim = open_world(&dir, SaveMode::Load, (None, None), spawn).unwrap();
+        assert_eq!(sim.bridge.saved_world(), Some((6, 0)));
+        drop(sim);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The menu's round trip, on the real generated world and the real clock.
