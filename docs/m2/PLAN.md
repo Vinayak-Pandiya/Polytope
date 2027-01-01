@@ -1,6 +1,6 @@
 # Polytope M2 — Plan
 
-**DRAFT, awaiting owner approval.** Ordered tasks. Each has one acceptance line; do not
+**Approved by the owner 2027-01-01** (decisions in `DECISIONS.md`). Ordered tasks. Each has one acceptance line; do not
 start a task whose dependencies are not merged, and do not merge a task whose acceptance
 is unmet or whose independent verification (ROADMAP §4.4) is missing. Spec §18 estimate:
 **8–12 months**.
@@ -141,7 +141,7 @@ commit explains its diff; the soak's path crosses ≥ 24 chunk borders.
 **C5. Material table and water (Q11)** · S · `polytope-voxel`, `polytope-sim-core`
 SPEC §9: phase table, water material, the three edit rule changes, invalid liquid density.
 → *Accept:* `roots.txt` unchanged; water place / mine / replace-by-solid each replay to
-identical roots; a liquid voxel with density < 128 is `InvalidVoxel`.
+identical roots; a liquid voxel with density < 128 is `InvalidVoxel`; the density byte of a liquid is documented as its fill level (D-2 owner decision), and M2 writes only 255.
 
 ## Phase D — Terrain collision
 

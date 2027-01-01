@@ -1,6 +1,6 @@
 # Polytope M2 — Physics
 
-**Specification. DRAFT, awaiting owner approval (`DECISIONS.md`).** Derived from engine
+**Specification. Approved by the owner 2027-01-01 (`DECISIONS.md`).** Derived from engine
 spec v1.0 §2, §4, §16, §18, §19 R15; `.claude/PROJECT.md` §3.2, §3.6, §3.11, §4, §5; the
 owner direction "proven game techniques first" (`docs/roadmap/later-milestones.md`); and
 the M1 kit and code as merged (`master` = `be2ef87`).

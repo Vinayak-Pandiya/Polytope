@@ -378,6 +378,7 @@ Spec: §11, §9, §12 (livestock yields 1/2–1/3 of mining). PROJECT §3.8.
 | M9-MATING | Crossover + bounded mutation, gating on hunger/health/proximity/season; attractor-damped drift | M3-GENOME | `polytope-genome` | 1 |
 | M9-PLANS | Remaining body plans (spec target: 12–18 across 50–200 species, from Vivarium's SPEC §1) including aquatic and flying (PROJECT §3.11) | M3-MORPH | genome/morphogen/anim | 2 |
 | M9-ROUTE | Capability-aware routing (max step, gap, slope, swim depth, flight ceiling as racial traits, PROJECT §3.11) on the voxel world | M2-COLLIDE, Vivarium 4b/7.5 | `polytope-ecology` (sim) | 1–2 |
+| FLUID-FLOW | **Flowing water (owner requirement 2027-01-01, must ship before launch).** Water spreads, drains and fills by a deterministic integer update of each liquid voxel's fill level (the density byte, M2 D-2): fixed order, fixed per-tick budget per chunk, hashed like any edit; a mined dam drains. No float fluid solver in sim; surface animation is presentation | M2 C5 (water material), M7 (per-chunk authority sequencing of flow) | `polytope-voxel`, `polytope-sim-core` or a new `polytope-fluid` (sim) | 1–2, Opus 5.6 design |
 
 **Key rule.** §11 "Derive, never choose": a client must never pick a random value. Use
 counter-derived RNG only.

@@ -1,4 +1,4 @@
-# CLAUDE.md additions for M2 — DRAFT
+# CLAUDE.md additions for M2 — approved 2027-01-01
 
 To be merged into `.claude/CLAUDE.md` when the owner approves the M2 kit. Everything in
 the M0 and M1 `CLAUDE.md` still applies. Read `docs/m2/SPEC.md`, `PLAN.md`,

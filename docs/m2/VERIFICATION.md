@@ -1,6 +1,6 @@
 # Polytope M2 — Verification & Exit
 
-**DRAFT, awaiting owner approval.** Test plan, adversarial checks, then the sign-off
+**Approved by the owner 2027-01-01.** Test plan, adversarial checks, then the sign-off
 checklist that gates M3's physics dependency and M5/M6. Numbers marked **proposal** come
 from `SPEC.md` and need D-17.
 

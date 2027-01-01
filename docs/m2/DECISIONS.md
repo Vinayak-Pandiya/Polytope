@@ -1,13 +1,13 @@
 # M2 — Decisions needed from the owner
 
-**DRAFT.** Each item must be answered before the code it governs merges. Each has a
-**recommendation** and its consequences. "Regenerates" names goldens rebuilt by ROADMAP
-§4.6. Answer in this file (`Decision: accepted / changed to …`, date).
+**Answered by the owner 2027-01-01.** Every recommendation below is **accepted** as
+written, except D-2, which is accepted for M2 with an added end-game requirement (see
+D-2, "Owner decision"). "Regenerates" names goldens rebuilt by ROADMAP §4.6.
 
-| # | Question | Recommendation | Blocks |
+| # | Question | Decision (2027-01-01) | Blocks |
 |---|---|---|---|
 | D-1 | Q8: world-level addressing across chunks | Chunk id + chunk-local coordinate, input log v2 | C1 |
-| D-2 | Q11: fluids | Material phase table, one static water material, per-voxel presence | C5, D1, E2 |
+| D-2 | Q11: fluids | Accepted for M2: static water. **Flowing water is required before launch** (FLUID-FLOW) | C5, D1, E2 |
 | D-3 | Where the fork lives | Vendored workspace crates under `vendor/` | A2 |
 | D-4 | Rapier version | `rapier3d-f64 0.36.1`, `parry3d-f64 0.31.1`, pinned to tag SHA | A2 |
 | D-5 | Fork parry too? | Yes. Not nalgebra/glam/simba unless the audit forces a patch | A2, B6 |
@@ -83,6 +83,17 @@ A later flow model must keep "phase per material, presence per voxel" or migrate
 
 **Alternative.** A per-region water level field: oceans for free, but new hashed state
 and a second source of truth for presence. Not needed for M2.
+
+**Owner decision (2027-01-01).** Accepted for M2: water is static, with no flow. **Flowing
+water is a requirement of the finished game.** It is tracked as work package FLUID-FLOW in
+`docs/roadmap/later-milestones.md`. Constraints on M2 so flow can be added without a
+migration:
+- For a `Liquid` material, the voxel's density byte is its **fill level** (0–255). M2 only
+  writes full water (255) and treats any liquid voxel ≥ 128 as water for presence; a later
+  flow model changes the level, not the encoding.
+- Presence stays "phase per material, level per voxel"; no second source of truth.
+- Flow, when it comes, is sim: a deterministic integer update (fixed order, fixed budget
+  per tick, hashed like any edit), never a float fluid solver.
 
 ## D-3 — Fork location
 
