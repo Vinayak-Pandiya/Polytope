@@ -2,7 +2,7 @@
 //! (`PLAN.md` F4, `SPEC.md` 8.2).
 //!
 //! Presentation code: floats are fine here and nothing here is authoritative.
-//! The ray walks the client's copy of the voxel field ([`polytope_bridge::VoxelView`])
+//! The ray walks the client's copy of the voxel field ([`polytope_bridge::present::RenderWorld`])
 //! with the Amanatides-Woo grid traversal, so it finds exactly the voxel the
 //! player collides with, not a triangle of the render mesh. Its result is a
 //! [`Hit`] of *integers* (`VoxelCoord` and a face normal), and only that

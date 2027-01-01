@@ -10,24 +10,40 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use bevy::asset::RenderAssetUsages;
+use bevy::diagnostic::FrameCount;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
+use bevy::tasks::futures::check_ready;
+use bevy::tasks::{AsyncComputeTaskPool, ComputeTaskPool, Task, TaskPool};
 use bevy::window::PrimaryWindow;
-use polytope_bridge::present::RenderWorld;
-use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, VoxelView, Y_MIN};
-use polytope_mesh::MeshData;
+use polytope_bridge::present::{RenderSection, RenderWorld};
+use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, Y_MIN};
+use polytope_mesh::{LodRegion, MeshData, SectionBox, distance, select_regions, skirt_depths};
 
 use crate::camera::FlyCamera;
 use crate::clock::InstantClock;
+use crate::dirty::{EditLatency, Relight, Work};
 use crate::edit::{Hud, announce};
 use crate::interp::Interpolator;
+use crate::lod::{Depth, LodView, Parts, Shown, margin};
 
 /// Sections along each axis of a chunk.
 const EDGE: i32 = 32;
 /// Section rows requested around the surface: the reference world's surface is
 /// within about +-100 m of y = 0, which is section row 16.
 const Y_BAND: std::ops::RangeInclusive<i32> = 11..=21;
-/// Most sections meshed per frame.
+/// Around the camera's own section, rows outside the band are loaded too, this
+/// many sections each way: a shaft goes deeper than the band.
+const NEAR: i32 = 2;
+/// Sections past the view kept loaded, so walking to and fro over a section
+/// border does not load the same ones again and again.
+const HYSTERESIS: i32 = 2;
+/// Metres from the camera at which voxels start to double in size; again at
+/// each doubling of the distance.
+const LOD_BASE: f64 = 64.0;
+/// Metres the camera moves before the LOD regions are picked again.
+const LOD_STEP: f32 = 8.0;
+/// Most new or streamed-in regions meshed per frame. Edited ones are not limited.
 pub const REMESH_BUDGET: usize = 16;
 /// Most sections requested from the sim per tick period.
 const REQUESTS_PER_TICK: usize = 48;
@@ -59,14 +75,20 @@ pub struct ViewRadius(pub i32);
 /// Render copies and bookkeeping. Nothing here is authoritative.
 #[derive(Resource, Default)]
 pub struct Streaming {
-    world: RenderWorld,
-    /// The same sections, queried by voxel for targeting (`target.rs`).
-    pub voxels: VoxelView,
-    requested: BTreeSet<SectionIndex>,
+    /// The loaded sections; targeting queries them by voxel (`target.rs`).
+    pub world: RenderWorld,
+    /// The sections to have loaded, the ones not here yet, and of those the
+    /// ones not asked for, farthest first.
+    wanted: BTreeSet<SectionIndex>,
+    missing: BTreeSet<SectionIndex>,
     to_request: Vec<SectionIndex>,
-    dirty: BTreeSet<SectionIndex>,
-    meshes: BTreeMap<SectionIndex, Vec<Entity>>,
-    column: Option<(i32, i32)>,
+    lod: LodView,
+    selecting: Option<Task<Vec<(LodRegion, Depth)>>>,
+    /// Where the camera was when the regions were last picked.
+    selected_at: Option<Vec3>,
+    pub edit_latency: EditLatency,
+    /// The camera's section, `[x, y, z]`.
+    column: Option<[i32; 3]>,
     last_request_tick: f64,
     markers: HashMap<u64, Entity>,
     /// The local player's last snapshot flag (the demo script waits on it).
@@ -112,13 +134,19 @@ pub struct EntityView {
     interp: Interpolator,
 }
 
-/// Flat colours per `MaterialId`: 1 stone, 2 dirt, 3 deep stone, 4 iron, 5 copper.
-pub const COLOURS: [(u16, [f32; 3]); 5] = [
+/// Flat colours per `MaterialId`. 1 stone, 2 dirt, 3 deep stone, 4 iron and 5
+/// copper are generated; 6 to 9 only a player places (keys 1-9), so each needs
+/// a colour of its own (magenta is for unknown ids).
+pub const COLOURS: [(u16, [f32; 3]); 9] = [
     (1, [0.52, 0.52, 0.55]),
     (2, [0.42, 0.30, 0.18]),
     (3, [0.20, 0.22, 0.30]),
     (4, [0.78, 0.42, 0.22]),
     (5, [0.20, 0.62, 0.55]),
+    (6, [0.85, 0.75, 0.25]),
+    (7, [0.70, 0.18, 0.18]),
+    (8, [0.25, 0.40, 0.80]),
+    (9, [0.90, 0.90, 0.88]),
 ];
 
 pub fn setup_palette(
@@ -147,12 +175,16 @@ pub fn setup_palette(
     });
 }
 
-fn section_origin(i: SectionIndex) -> Vec3 {
-    Vec3::new(
-        f32::from(i.x()) * 32.0,
-        f32::from(i.y()) * 32.0 + Y_MIN as f32,
-        f32::from(i.z()) * 32.0,
-    )
+/// The low corner of a region in world metres.
+fn region_origin(r: &LodRegion) -> Vec3 {
+    let [x, y, z] = r.min.map(|v| v as f32 * 32.0);
+    Vec3::new(x, y + Y_MIN as f32, z)
+}
+
+/// A world position in the metres regions are measured in, whose y starts at
+/// the bottom of the chunk.
+fn region_space(p: Vec3) -> [f64; 3] {
+    [p.x, p.y - Y_MIN as f32, p.z].map(f64::from)
 }
 
 /// Drains the bridge: decodes arrivals, queues remeshes, feeds interpolators.
@@ -165,9 +197,12 @@ pub fn pump_bridge(
     mut views: Query<&mut EntityView>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
     mut hud: ResMut<Hud>,
+    mut light: ResMut<Relight>,
     time: Res<Time>,
     mut recording: Option<ResMut<crate::Recording>>,
+    frames: Res<FrameCount>,
 ) {
+    let st = &mut *st;
     for out in sim.bridge.drain_outputs() {
         if let Some(log) = recording.as_deref_mut()
             && let Err(e) = log
@@ -185,31 +220,37 @@ pub fn pump_bridge(
         for r in &out.rejections {
             announce(&mut hud, time.elapsed_secs(), r);
         }
-        for (index, bytes) in &out.dirty_sections {
-            if let Err(e) = st.voxels.insert(*index, bytes) {
-                error!("undecodable section {index:?}: {e}");
+        let decoded = ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
+            for (_, bytes) in &out.dirty_sections {
+                scope.spawn(async move { RenderSection::decode(bytes) });
             }
-            match st.world.insert(*index, bytes) {
-                Ok(()) => {
-                    st.sections_loaded = st.world.len();
-                    // Neighbours of an arrival were meshed without it.
-                    for d in 0..27i8 {
-                        let o = [d % 3 - 1, d / 3 % 3 - 1, d / 9 - 1];
-                        if let Some(n) =
-                            RenderWorld::offset(*index, o).filter(|n| st.world.contains(*n))
-                        {
-                            st.dirty.insert(n);
-                        }
-                    }
+        });
+        let (mut arrived, mut edited) = (Vec::new(), Vec::new());
+        for (&(index, _), section) in out.dirty_sections.iter().zip(decoded) {
+            // Out of view by now: it is asked for again when it is back.
+            if !st.wanted.contains(&index) {
+                continue;
+            }
+            match section {
+                // Not missing: here already, so an edit changed it.
+                Ok(section) => {
+                    let list = if st.missing.remove(&index) {
+                        &mut arrived
+                    } else {
+                        &mut edited
+                    };
+                    list.push(index);
+                    st.world.insert(index, section);
                 }
                 Err(e) => error!("undecodable section {index:?}: {e}"),
             }
         }
-        for index in &out.remesh {
-            if st.world.contains(*index) {
-                st.dirty.insert(*index);
-            }
-        }
+        st.lod.dirty(&arrived, None);
+        // Counted by Bevy, not by this system: a remesh that runs before
+        // this one shows the edit a frame late, and has to be measured so.
+        st.lod.dirty(&edited, Some((&out.remesh, frames.0.into())));
+        st.sections_loaded = st.world.len();
+        light.dirty.extend(&out.light_dirty);
         for e in &out.entities {
             // Exact sub-voxel position from the sim's integers; the marker's
             // origin is the box centre, 0.9 m above the feet.
@@ -262,7 +303,55 @@ pub fn interpolate_entities(sim: Res<Sim>, mut q: Query<(&EntityView, &mut Trans
     }
 }
 
-/// Asks for the surface band around the camera, nearest first, paced by tick.
+/// Whether section `[x, y, z]` belongs to the view from section `at`, with
+/// `slack` more sections on every side.
+fn in_view(at: [i32; 3], [x, y, z]: [i32; 3], radius: i32, slack: i32) -> bool {
+    let d = (x - at[0]).abs().max((z - at[2]).abs());
+    (d <= radius + slack && Y_BAND.contains(&y))
+        || (d <= NEAR + slack && (y - at[1]).abs() <= NEAR + slack)
+}
+
+/// The camera entered section `at`: which sections to load and which to drop.
+fn restream(st: &mut Streaming, at: [i32; 3], radius: i32) {
+    let coords = |i: &SectionIndex| [i.x(), i.y(), i.z()].map(i32::from);
+    let (wanted, missing, world) = (&mut st.wanted, &mut st.missing, &mut st.world);
+    wanted.retain(|i| {
+        let keep = in_view(at, coords(i), radius, HYSTERESIS);
+        if !keep {
+            missing.remove(i);
+            world.remove(*i);
+        }
+        keep
+    });
+    st.sections_loaded = st.world.len();
+    // What was wanted before and is still unasked for stays in the list.
+    let mut ask: BTreeSet<SectionIndex> = st.to_request.drain(..).collect();
+    ask.retain(|i| st.wanted.contains(i));
+    let span = |c: i32| (c - radius).max(0)..=(c + radius).min(EDGE - 1);
+    for z in span(at[2]) {
+        for x in span(at[0]) {
+            for y in (0..EDGE).filter(|&y| in_view(at, [x, y, z], radius, 0)) {
+                let i = SectionIndex::new(x as u8, y as u8, z as u8).expect("in the chunk");
+                if st.wanted.insert(i) {
+                    st.missing.insert(i);
+                    ask.insert(i);
+                }
+            }
+        }
+    }
+    st.to_request = ask.into_iter().collect();
+    // Farthest first, so taking from the end yields the nearest.
+    st.to_request
+        .sort_by_key(|i| std::cmp::Reverse(column_distance(at, coords(i))));
+}
+
+/// Squared distance between the columns of two sections, in sections.
+fn column_distance(a: [i32; 3], b: [i32; 3]) -> i32 {
+    (a[0] - b[0]).pow(2) + (a[2] - b[2]).pow(2)
+}
+
+/// Keeps the sections around the camera loaded: asks for the missing ones,
+/// nearest first, paced by tick, and drops those that left the view.
 pub fn request_sections(
     sim: Res<Sim>,
     radius: Res<ViewRadius>,
@@ -270,29 +359,11 @@ pub fn request_sections(
     cam: Query<&Transform, With<FlyCamera>>,
 ) {
     let Ok(cam) = cam.single() else { return };
-    let col = [cam.translation.x, cam.translation.z].map(|v| (v / 32.0).floor() as i32);
-    if st.column != Some((col[0], col[1])) {
-        st.column = Some((col[0], col[1]));
-        let r = radius.0;
-        let mut wanted: Vec<(i32, SectionIndex)> = Vec::new();
-        for dz in -r..=r {
-            for dx in -r..=r {
-                let (x, z) = (col[0] + dx, col[1] + dz);
-                if !(0..EDGE).contains(&x) || !(0..EDGE).contains(&z) {
-                    continue;
-                }
-                for y in Y_BAND {
-                    if let Ok(i) = SectionIndex::new(x as u8, y as u8, z as u8)
-                        && !st.requested.contains(&i)
-                    {
-                        wanted.push((dx * dx + dz * dz, i));
-                    }
-                }
-            }
-        }
-        wanted.sort_by_key(|w| w.0);
-        // Reverse so `pop` yields the nearest.
-        st.to_request = wanted.into_iter().rev().map(|w| w.1).collect();
+    let at = region_space(cam.translation).map(|v| (v / 32.0).floor() as i32);
+    let st = &mut *st;
+    if st.column != Some(at) {
+        st.column = Some(at);
+        restream(st, at, radius.0);
     }
     let now = sim.now_ticks();
     if st.to_request.is_empty() || now - st.last_request_tick < 1.0 {
@@ -300,74 +371,165 @@ pub fn request_sections(
     }
     st.last_request_tick = now;
     let keep = st.to_request.len().saturating_sub(REQUESTS_PER_TICK);
-    let batch: Vec<SectionIndex> = st.to_request.split_off(keep);
-    st.requested.extend(batch.iter().copied());
-    sim.bridge.request_sections(batch);
+    sim.bridge.request_sections(st.to_request.split_off(keep));
 }
 
-/// Meshes up to [`REMESH_BUDGET`] dirty sections, nearest the camera first.
+/// Whether every section `r` reads that will be loaded is: sections arrive
+/// nearest first, so it is a matter of how far out the nearest missing one is
+/// (`front`, a [`column_distance`]).
+fn ready(r: &LodRegion, at: [i32; 3], radius: i32, front: i32) -> bool {
+    let m = margin(r);
+    let farthest = [0, 2].map(|a| {
+        let c = i64::from(at[a]);
+        let lo = (r.min[a] - m).max(c - i64::from(radius)).max(0);
+        let hi = (r.min[a] + r.sections() - 1 + m)
+            .min(c + i64::from(radius))
+            .min(i64::from(EDGE) - 1);
+        (lo <= hi).then(|| (c - lo).abs().max((hi - c).abs()) as i32)
+    });
+    match farthest {
+        [Some(x), Some(z)] => x * x + z * z < front,
+        _ => true,
+    }
+}
+
+/// The regions to show from `eye` with their skirts.
+fn select(eye: Vec3, view: f64, world: SectionBox) -> Vec<(LodRegion, Depth)> {
+    let leaves = select_regions(region_space(eye), view, LOD_BASE, &world);
+    leaves
+        .iter()
+        .map(|r| (*r, skirt_depths(r, &leaves)))
+        .collect()
+}
+
+/// Meshes every region an edit changed, then up to [`REMESH_BUDGET`] others,
+/// nearest the camera first. In parallel: one edit can touch 7 full-detail
+/// meshes and a `FillBox` more, and all of them belong in this frame (`SPEC.md`
+/// 9.5). Picks the regions again, off this thread, when the camera has moved.
 pub fn remesh(
     mut commands: Commands,
     mut st: ResMut<Streaming>,
     mut meshes: ResMut<Assets<Mesh>>,
     palette: Res<Palette>,
+    radius: Res<ViewRadius>,
     cam: Query<&Transform, With<FlyCamera>>,
+    frames: Res<FrameCount>,
 ) {
-    let eye = cam.single().map(|t| t.translation).unwrap_or(Vec3::ZERO);
-    let busy = !st.dirty.is_empty() || !st.to_request.is_empty();
-    for _ in 0..REMESH_BUDGET {
-        let Some(&next) = st.dirty.iter().min_by(|a, b| {
-            let d =
-                |i: &SectionIndex| (section_origin(*i) + Vec3::splat(16.0)).distance_squared(eye);
-            d(a).total_cmp(&d(b))
-        }) else {
-            break;
-        };
-        st.dirty.remove(&next);
-        for old in st.meshes.remove(&next).unwrap_or_default() {
-            commands.entity(old).despawn();
+    let Ok(cam) = cam.single() else { return };
+    let eye = cam.translation;
+    let st = &mut *st;
+    let Some(at) = st.column else { return };
+    if let Some(leaves) = st.selecting.as_mut().and_then(check_ready) {
+        st.selecting = None;
+        st.lod.retarget(leaves);
+    }
+    let front = st.missing.iter();
+    let front = front
+        .map(|i| column_distance(at, [i.x(), i.y(), i.z()].map(i32::from)))
+        .min()
+        .unwrap_or(i32::MAX);
+    let is_ready = |r: &LodRegion| ready(r, at, radius.0, front);
+
+    let here = region_space(eye);
+    let work = st
+        .lod
+        .queue
+        .take(REMESH_BUDGET, |r| distance(here, r), is_ready);
+    let (world, lod) = (&st.world, &mut st.lod);
+    let built = ComputeTaskPool::get_or_init(TaskPool::default).scope(|scope| {
+        for (region, why) in &work {
+            let depth = match why {
+                Work::New => lod.target[region],
+                _ => lod.shown[region].depth,
+            };
+            scope.spawn(async move { split_by_material(&world.mesh(region, depth)) });
         }
-        let Some(data) = st.world.mesh(next) else {
-            continue;
-        };
-        let mut entities = Vec::new();
-        for (material, mesh) in split_by_material(&data) {
+    });
+    let mut put = |region: &LodRegion, parts: Parts| -> Vec<Entity> {
+        let at = Transform::from_translation(region_origin(region));
+        let spawn = |(material, mesh): (u16, Mesh)| {
             let handle = palette.materials.get(&material).unwrap_or(&palette.unknown);
-            entities.push(
-                commands
-                    .spawn((
-                        Mesh3d(meshes.add(mesh)),
-                        MeshMaterial3d(handle.clone()),
-                        Transform::from_translation(section_origin(next)),
-                    ))
-                    .id(),
+            let mesh = Mesh3d(meshes.add(mesh));
+            commands
+                .spawn((mesh, MeshMaterial3d(handle.clone()), at))
+                .id()
+        };
+        parts.into_iter().map(spawn).collect()
+    };
+    let mut gone: Vec<Entity> = Vec::new();
+    st.meshes_built += work.len();
+    for ((region, why), parts) in work.into_iter().zip(built) {
+        if why == Work::New {
+            lod.staged.insert(region, parts);
+            continue;
+        }
+        let entities = put(&region, parts);
+        let shown = lod
+            .shown
+            .get_mut(&region)
+            .expect("queued regions are shown");
+        gone.extend(std::mem::replace(&mut shown.entities, entities));
+        if let Work::Edited(frame) = why {
+            // Wrapping: `FrameCount` is a `u32`.
+            let after = frames.0.wrapping_sub(frame as u32);
+            st.edit_latency.record(u64::from(after) + 1);
+        }
+    }
+    // Change the picture once nothing more can be built for it, all at once.
+    if !lod.queue.new.iter().any(is_ready) {
+        let (off, on) = lod.change();
+        for region in &off {
+            gone.extend(
+                lod.shown
+                    .remove(region)
+                    .into_iter()
+                    .flat_map(|s| s.entities),
             );
+            lod.queue.forget(region);
         }
-        st.meshes_built += 1;
-        if !entities.is_empty() {
-            st.meshes.insert(next, entities);
+        for region in on {
+            let entities = put(&region, lod.staged.remove(&region).expect("staged"));
+            let depth = lod.target[&region];
+            lod.shown.insert(region, Shown { depth, entities });
+        }
+        let moved = st
+            .selected_at
+            .is_none_or(|p| p.distance_squared(eye) > LOD_STEP * LOD_STEP);
+        if moved && st.selecting.is_none() {
+            st.selected_at = Some(eye);
+            let view = f64::from(radius.0) * 32.0;
+            let rows = [*Y_BAND.start(), at[1] - NEAR, *Y_BAND.end(), at[1] + NEAR];
+            let world = SectionBox {
+                min: [0, i64::from(rows[0].min(rows[1]).max(0)), 0],
+                max: [EDGE, rows[2].max(rows[3]).min(EDGE - 1) + 1, EDGE].map(i64::from),
+            };
+            let pool = AsyncComputeTaskPool::get_or_init(TaskPool::default);
+            st.selecting = Some(pool.spawn(async move { select(eye, view, world) }));
         }
     }
-    let waiting = st.requested.len() > st.sections_loaded;
-    if busy || waiting {
-        st.idle_frames = 0;
+    for entity in gone {
+        commands.entity(entity).despawn();
+    }
+    let settled = st.missing.is_empty() && st.selecting.is_none() && lod.queue.is_empty();
+    st.idle_frames = if settled {
+        st.idle_frames.saturating_add(1)
     } else {
-        st.idle_frames = st.idle_frames.saturating_add(1);
-    }
+        0
+    };
 }
 
-/// One triangle list per material. A triangle takes the material of its first
-/// vertex (surface-nets vertices carry one material each, so a triangle across
-/// a boundary is coloured by one side); vertices are not shared across groups.
-fn split_by_material(m: &MeshData) -> BTreeMap<u16, Mesh> {
+/// One triangle list per material. A triangle takes the material of the voxel
+/// whose face it is, so a placed block has its own colour down to its foot;
+/// vertices are not shared across groups.
+fn split_by_material(m: &MeshData) -> Parts {
     #[derive(Default)]
     struct Group {
         positions: Vec<[f32; 3]>,
         normals: Vec<[f32; 3]>,
     }
     let mut groups: BTreeMap<u16, Group> = BTreeMap::new();
-    for tri in m.indices.chunks_exact(3) {
-        let g = groups.entry(m.materials[tri[0] as usize]).or_default();
+    for (tri, material) in m.indices.chunks_exact(3).zip(&m.face_materials) {
+        let g = groups.entry(*material).or_default();
         for &i in tri {
             g.positions.push(m.positions[i as usize]);
             g.normals.push(m.normals[i as usize]);
@@ -388,3 +550,6 @@ fn split_by_material(m: &MeshData) -> BTreeMap<u16, Mesh> {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests;

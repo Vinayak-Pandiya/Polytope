@@ -281,28 +281,31 @@ save session today; what is missing is the gate that keeps it so.
 | E1 | Resolution-agnostic Surface Nets | Done | `fcf2b3d`, `50f304a`, merge `34eeabc` |
 | E2 | Section meshing with borders | Done | `c752c6e`, merge `a1052b9` |
 | E3 | LOD 0–5 with skirts | Done | `a77cbd6`, `d08a91f`, merge `c528385` |
-| E4 | Remesh-on-edit | **Written, not merged, not verified** | Branch `feat/e4-remesh-on-edit` (also H-F2, H-LOD, H-E3-HOLE). Its developer was cut off before reporting; needs a tester and CI |
-| E5 | Meshing budget | **PASS WITH FINDINGS**, on `m1/complete` | LOD 0 median 0.24-0.36 ms on GitHub's three platforms (budget < 1 ms). Its flap snapping opened LOD holes; the fix is on `feat/e4-remesh-on-edit`, not merged |
+| E4 | Remesh-on-edit | **Done**, PASS after fixes | Branch `feat/e4-remesh-on-edit` + `fix/e4-done` (`78d601d`), merged into `master` with H-F2, H-LOD and H-E3-HOLE. Edited meshes are rebuilt in the frame that hears of the tick, outside the streaming budget; `frames_after_tick` (from Bevy's `FrameCount`) is 1 for every edit in the headless tests, and a one-frame-late remesh fails `a_late_remesh_is_measured`. Not yet seen on a screen by a person |
+| E5 | Meshing budget | **Done**, PASS WITH FINDINGS | merge `be2ef87` (PR #2). LOD 0 median 0.24-0.36 ms on GitHub's three platforms, 0.55 ms locally (budget < 1 ms); remesh corner 4.2 ms |
+| H-E3-HOLE | LOD seam holes | **Open** | E4's verifier's `lod_camera_sweep` with `SWEEP=240`: 6 holes (5 on terrain seed 7, 1 on seed 42, none on the course) |
 | F1 | Bridge | Done | `3895096`, merge `685b483`; hardening `58716ee` |
 | F2 | Bevy client | Done | `2b9d89e`, merge `e23f8c6`. Known gaps: no section unloading, flat shading (ticket H-F2). |
 | F3 | Kinematic scaffold | Done | `617c323`, merge `fdac843`; worker-thread streaming, parallel cold start |
-| F4 | Targeting and edits | **PASS WITH FINDINGS**, on `m1/complete` | Findings fixed there, except the scaffold's size: `player/mod.rs` is 441 lines against ~400 (H-SCAFFOLD). Placed blocks and pits are still hard to see (H-F4-VIS) |
-| F5 | Client save/load | **In review** | Branch `feat/f5-client-save`: `--save DIR` on the client, the save on the sim thread (`crates/polytope-bridge/src/save.rs`), commands for the G7 menu (`crates/polytope-client/src/save.rs`). Kill test through the bridge |
-| F6 | Edit-replay gate | **In review** | Branch `feat/f6-edit-replay`: `worldtool replay`, client `--record`, the CI job `edit-replay-gate`. The reference session is **scripted**, not recorded from play; its golden was made on Linux, not on the Windows reference platform. Seen rejecting a broken build: throwaway branch `ci/f6-broken-build`, whose `FillBox` misses a plane on Windows only (run [52178088770](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52178088770)); the gate named tick 573, section (16, 15, 18) and Windows against macOS and Linux, which both equalled the golden. Open: `--record` has not been tried in a running client, and no person has recorded a session |
+| F4 | Targeting and edits | **Done**, PASS WITH FINDINGS | merge `be2ef87` (PR #2). Open: `player/mod.rs` is 443 lines against ~400 (H-SCAFFOLD); placed blocks and pits hard to see (H-F4-VIS) |
+| F5 | Client save/load | **Done**, PASS WITH FINDINGS | merge `be2ef87` (PR #2). A load rewrites the save into a new file and keeps the bytes as they were in `.bak` (Q19); verified with 400 random-damage trials and kills at every step of the rewrite. Needs a real-window run of the save menu |
+| F6 | Edit-replay gate | **Done**, PASS | merge `be2ef87` (PR #2). Golden made on Linux, matched on Windows and macOS in CI; gravity ±1 ulp and `PLACE_DENSITY` perturbations are caught |
 | G1 | Scroll container | **In review** | `5e4b9fe` on `feat/g7-debug-overlay` |
 | G2 | Virtualized list and grid | **In review** | `521b025`, same branch. Entity count checked at 10,000 items; a headless frame costs the same as with 10 (4.8 ms and 4.7 ms). 60 fps with rendering on the medium tier is not measured (H1) |
 | G3 | Text input | **In review** | `23a5de5`, same branch. IME tested with the messages of a Japanese composition; PLAN.md asks for a real one on one platform, by a person |
 | G4 | Rich text | **In review** | `409b49b`, same branch |
 | G5 | Focus and navigation | **In review** | `accb853`, same branch. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
 | G6 | Theming | **In review** | `1302222`, same branch, with `cargo xtask lint-ui-colours` in CI |
-| G7 | M1 screens | **In review** | Debug overlay (F3) `1187f35`. `feat/g7-screens`: the material picker (M, or the gamepad's north button; it sets the same selection as the keys 1–9) and the save menu (F2, or start). Tests work both by keyboard alone and by gamepad alone, and check that the game gets no input meanwhile. The save menu lists the worlds in `saves/` and sends F5's commands, so the branch contains `feat/f5-client-save` at `b2d87b3` |
-| H1 | Budgets | **In review**, on `m1/complete` | `polytope-benches --bin budgets`, three-platform numbers in `BENCHMARKS.md`. One miss: rehash of a dense section, about 0.5 ms against 0.2 ms. 60 fps, full memory and windowed cold start need a GPU machine |
-| H2 | Long-run soak (world) | **In review** | Branch `feat/f6-edit-replay`: `worldtool soak` and the nightly `world-soak` job. **Deviation, needs the owner's approval:** an edit addresses one chunk (Q8), so the 25 chunks are 25 separate worlds and nobody walks from one into the next. The two weeks of green nights start when it is on `master` |
+| G7 | M1 screens | **Done (headless)**, PASS | merge `be2ef87` (PR #2). Material picker and save menu by keyboard alone and gamepad alone. Needs a real-window run |
+| H1 | Budgets | **Done**, PASS WITH FINDINGS | merge `be2ef87` (PR #2). One miss: rehash of a dense section ~0.5–0.75 ms against 0.2 ms. 60 fps, full memory and windowed cold start need a GPU machine; resident memory of the 1 km view is not measured on Windows (the client test reads `/proc`) |
+| H2 | Long-run soak (world) | **Done**, PASS WITH FINDINGS | merge `be2ef87` (PR #2). 25 separate one-chunk worlds pending the owner's Q8 answer. The two weeks of green nights start now |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
-| — | Push + CI green on all platforms | **`master` green**; `m1/complete` not yet | `master` run 52148372932: all 12 jobs. `m1/complete` run 52186906504: every test leg passed except macOS release, cancelled for lack of a runner, so its gates, the new edit-replay gate included, were skipped |
+| — | Push + CI green on all platforms | **`master` green** | PR #2 run 53068287394: every job and every gate on all three platforms |
 | — | VERIFICATION.md sign-off | Not started | WP M1-SIGNOFF |
 
 ### 3.3 Handoff to Vinayak, 2026-12-28
+
+> **Update 2027-01-01:** PR #2 is merged (`be2ef87`) after independent tests of every item and green CI on all platforms, and E4 is merged after its fixes. What remains for M1 is under "Then, to finish M1" below, plus the owner's answers.
 
 **The M1 code is mostly written, but M1 is not complete.** Everything below except E4 is
 on `m1/complete`, in one pull request to `master`. **Please review it, but don't merge

@@ -346,3 +346,22 @@ fn non_finite_samples_are_outside() {
         at(0.0 - 1.0e6 + 128.0, (2, 2, 2)).positions
     );
 }
+
+/// Every face of a block placed on the ground has the block's material, also at
+/// its foot, where the cells are mostly ground (H-F4-VIS).
+#[test]
+fn a_placed_blocks_faces_are_its_own_material() {
+    let m = mesh([7; 3], 1.0, [0.0; 3], |x, y, z| match [x, y, z] {
+        [3, 3, 3] => (255.0, 5),
+        _ if y < 3 => (140.0, 1),
+        _ => (0.0, 0),
+    });
+    assert_eq!(m.face_materials.len(), m.indices.len() / 3);
+    let own = m.face_materials.iter().filter(|&&f| f == 5).count();
+    assert_eq!(own, 2 * 5, "four sides and a top");
+    let first_vertex = m
+        .indices
+        .chunks_exact(3)
+        .map(|t| m.materials[t[0] as usize]);
+    assert!(first_vertex.filter(|&f| f == 5).count() < own);
+}
