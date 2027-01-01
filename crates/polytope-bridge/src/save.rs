@@ -25,7 +25,9 @@
 //! A file can load and still hold damage that redb only meets when it writes,
 //! and there it panics, twice, which aborts the process. So what a load gives is
 //! written to a new file (`<save>.redb.new`), which then replaces the save; the
-//! file as it was is kept as `<save>.redb.bak`.
+//! file as it was is kept as `<save>.redb.bak`, one generation only. It is copied
+//! (to `<save>.redb.loading`) before redb opens it, because redb repairs a save
+//! left by a killed process in place.
 //!
 //! # Refusing
 //!
@@ -144,11 +146,19 @@ fn open_unguarded(request: &SaveRequest) -> Result<Opened, String> {
             std::fs::create_dir_all(dir).map_err(|e| say(&e))?;
         }
     }
+    // The bytes as they are, before redb may repair the file in place (a save left
+    // by a killed process): this copy, not the repaired file, becomes the `.bak`.
+    let copied = match size {
+        Some(_) => std::fs::copy(path, path.with_extension("redb.loading")).map(|_| ()),
+        None => Ok(()),
+    };
     let store = match size {
         None => RedbStore::open(path),
         Some(_) => RedbStore::open_to_read(path),
     }
+    // A file open elsewhere cannot be copied on Windows; the open says why better.
     .map_err(|e| say(&e))?;
+    copied.map_err(|e| say(&e))?;
     let (seed, chunk) = match saved_world(&store).map_err(|e| say(&e))? {
         Some((seed, chunk)) => {
             if let Some(given) = given.0.filter(|g| *g != seed) {
@@ -248,8 +258,13 @@ impl Save {
             p.checkpoint(world).map_err(|e| self.say(&e))?;
         }
         drop(p);
-        std::fs::copy(&self.path, self.path.with_extension("redb.bak"))
-            .and_then(|_| std::fs::rename(&fresh, &self.path))
+        let before = self.path.with_extension("redb.loading");
+        // A new world has no `.loading`; then there is nothing to keep.
+        let kept = match std::fs::rename(&before, self.path.with_extension("redb.bak")) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            r => r,
+        };
+        kept.and_then(|()| std::fs::rename(&fresh, &self.path))
             .map_err(|e| self.say(&e))
     }
 

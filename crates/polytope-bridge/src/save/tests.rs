@@ -491,7 +491,14 @@ fn killed_mid_checkpoint() {
             }
         }
 
+        // redb repairs a killed save in place; the `.bak` must be it as it was.
+        let as_killed = std::fs::read(temp.file()).unwrap();
         let mut s = Session::load(temp.file());
+        let kept = std::fs::read(temp.file().with_extension("redb.bak")).unwrap();
+        assert!(
+            kept == as_killed,
+            "kill {kill}: the .bak is the file as it was"
+        );
         let at = s.bridge.first_tick();
         assert!(at >= confirmed, "kill {kill}: at {at}, saved {confirmed}");
         assert!(at + 4 < SCRIPT_END);
