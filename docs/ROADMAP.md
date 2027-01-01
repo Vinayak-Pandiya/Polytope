@@ -227,7 +227,7 @@ it is a spec question (§7).
 |---|---|---|---|
 | M0 | Determinism CI, deterministic net-sim harness, toolchain pinning | 3–4 mo | **Engineering complete; not signed off.** `M0-COMPLETION.md`: 0 of 18 exit lines tickable, mainly because CI had never run on GitHub. A remote now exists, but `origin/master` is at `e60b619` (M0 phase D) and 92 local commits are unpushed. Sign-off waits for the first CI run (WP M1-CI). |
 | **M1** | Voxel world, Surface Nets, chunk model, edit/persist, single-player, Bevy UI widget-layer foundation, client architecture, worldgen framework | 7 mo | **In progress.** Phases A–D done; E/F mostly done; G and H not started. See §3.2. |
-| M2 | Rapier fork + determinism audit + chunk entities | 8–12 mo | Not started |
+| M2 | Rapier fork + determinism audit + chunk entities | 8–12 mo | Not started. **M2-KIT drafted on `docs/m2-kit`, awaiting owner approval** ([`m2/`](m2/): SPEC, PLAN, VERIFICATION, CLAUDE additions, DECISIONS D-1…D-19, incl. Q8 and Q11). |
 | M3 | Genome → mesh → gait, 3 body plans; schema DSL workstream; generic schema-driven editors | 8 mo | Not started. Gated by the Vivarium decision (Vivarium is in progress, see `roadmap/vivarium-contract.md`). |
 | M4 | Authority + crystal substrate + conversion matrix + item/inventory model | 5 mo | Not started |
 | M5 | Spell IR/VM + two interfaces; prefab authoring, bake, socket integrity | 6 mo | Not started |
