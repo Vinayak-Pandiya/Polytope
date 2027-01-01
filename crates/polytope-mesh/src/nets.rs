@@ -25,7 +25,7 @@ pub struct MeshData {
     pub indices: Vec<u32>,
 }
 
-fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+pub(crate) fn sub(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
@@ -62,10 +62,33 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
     // below works on these, so its answer does not depend on the field's
     // position or origin.
     let mut rel: Vec<[f32; 3]> = Vec::new();
+    // Most cells of a field are all-solid or all-empty. Find the mixed ones a
+    // row at a time with byte ops over the solid flags (which the compiler
+    // vectorizes) instead of reading eight corners per cell.
+    let solid: Vec<u8> = f
+        .density
+        .iter()
+        .map(|&d| u8::from(d >= f.iso && d.is_finite()))
+        .collect();
+    let (mut any, mut all) = (vec![0u8; nx], vec![0u8; nx]);
 
     for y in 0..cy {
         for z in 0..cz {
+            let rows = [
+                at(0, y, z),
+                at(0, y + 1, z),
+                at(0, y, z + 1),
+                at(0, y + 1, z + 1),
+            ]
+            .map(|i| &solid[i..i + nx]);
+            for x in 0..nx {
+                any[x] = rows[0][x] | rows[1][x] | rows[2][x] | rows[3][x];
+                all[x] = rows[0][x] & rows[1][x] & rows[2][x] & rows[3][x];
+            }
             for x in 0..cx {
+                if any[x] | any[x + 1] == 0 || all[x] & all[x + 1] == 1 {
+                    continue;
+                }
                 let corner = |k: usize| (x + (k & 1), y + (k >> 1 & 1), z + (k >> 2 & 1));
                 let mut mask = 0u8;
                 let mut cd = [0.0f32; 8];

@@ -1122,6 +1122,27 @@ fn a_recorded_edit_session_replays_to_identical_roots_and_rejections() {
     );
 }
 
+/// The codes go into replay traces and, later, authority messages: they never move.
+#[test]
+fn reason_codes_are_fixed() {
+    use RejectReason::*;
+    let all = [
+        Malformed,
+        UnsupportedVersion,
+        NoTerrain,
+        UnknownActor,
+        InvalidVoxel,
+        OutOfBounds,
+        VolumeTooLarge,
+        OutOfReach,
+        NothingToMine,
+        Occupied,
+        WouldBury,
+    ];
+    let codes: Vec<u8> = all.iter().map(|r| r.code()).collect();
+    assert_eq!(codes, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+}
+
 // --- golden ----------------------------------------------------------------------------
 
 /// A tiny log with its final root pinned.

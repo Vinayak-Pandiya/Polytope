@@ -22,7 +22,9 @@
 //! 5. `FillBox` volume `<=` [`MAX_FILL_VOLUME`] ([`RejectReason::VolumeTooLarge`]);
 //! 6. every position is within reach ([`RejectReason::OutOfReach`]);
 //! 7. the operation's precondition on the current voxel
-//!    ([`RejectReason::NothingToMine`], [`RejectReason::Occupied`]).
+//!    ([`RejectReason::NothingToMine`], [`RejectReason::Occupied`]);
+//! 8. a write of solid matter (density at least 128, the collision threshold)
+//!    must not overlap any actor's body ([`RejectReason::WouldBury`]).
 //!
 //! A rejected command changes nothing, materializes nothing, and leaves a
 //! [`Rejection`] in [`World::rejections`]. Rejections are tick *output*
@@ -34,8 +36,8 @@
 //! # Reach
 //!
 //! `SPEC.md` 8.2: within the 25 m interaction cap. Measured in integer voxel
-//! coordinates from the actor's voxel ([`Actor::voxel_position`]) to the
-//! target voxel, squared Euclidean: `dx^2 + dy^2 + dz^2 <= 25^2`, in `i128`
+//! coordinates from the actor's reach origin ([`Actor::reach_origin`]: the voxel
+//! holding its eyes) to the target voxel, squared Euclidean: `dx^2 + dy^2 + dz^2 <= 25^2`, in `i128`
 //! so no input can overflow. A `FillBox` must lie wholly within reach; the
 //! reach ball is convex, so checking its eight corners is exact.
 //!
@@ -70,6 +72,8 @@ pub const REACH: i64 = 25;
 pub const MAX_FILL_VOLUME: u64 = 4096;
 /// Density of a voxel created by `Place`: fully solid (`SPEC.md` 6.1).
 pub const PLACE_DENSITY: u8 = 255;
+/// Least density that collides (`SPEC.md` 6.1): the player scaffold's `solid`.
+pub const SOLID_DENSITY: u8 = 128;
 
 /// A voxel of the world's one chunk. See the module docs for the frame.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -104,6 +108,19 @@ impl VoxelCoord {
 /// the voxel is the one whose `[v, v + 1)` span holds the point.
 pub trait Actor {
     fn voxel_position(&self) -> VoxelCoord;
+
+    /// The voxel reach is measured from: where the actor's eyes are. Defaults
+    /// to [`Actor::voxel_position`].
+    fn reach_origin(&self) -> VoxelCoord {
+        self.voxel_position()
+    }
+
+    /// Whether the actor's body overlaps the inclusive voxel box `min..=max`.
+    /// Solid placed there would bury it, so the edit is rejected. Defaults to
+    /// `false` (a body-less component).
+    fn overlaps(&self, _min: VoxelCoord, _max: VoxelCoord) -> bool {
+        false
+    }
 
     /// Receives a movement [`Control`]. Components that do not move ignore it.
     fn control(&mut self, _control: Control) {}
@@ -200,6 +217,8 @@ pub enum RejectReason {
     NothingToMine = 9,
     /// `Place` into a non-empty voxel.
     Occupied = 10,
+    /// A write of solid matter would overlap an actor's body.
+    WouldBury = 11,
 }
 
 impl RejectReason {
@@ -475,7 +494,23 @@ pub fn apply_command<C: Actor>(
     let from = world
         .get(command.actor())
         .ok_or(RejectReason::UnknownActor)?
-        .voxel_position();
+        .reach_origin();
+    // The box of solid this command writes, if any (collision is density >= 128),
+    // and whether any actor stands in it. Checked before the terrain borrow;
+    // reported after the command's own validation, so earlier reasons win.
+    let solid_box = match *command {
+        InputCommand::Place { at, .. } => Some((at, at)),
+        InputCommand::SetVoxel { at, density, .. } if density >= SOLID_DENSITY => Some((at, at)),
+        InputCommand::FillBox {
+            min, max, density, ..
+        } if density >= SOLID_DENSITY => Some((
+            VoxelCoord::new(min.x.min(max.x), min.y.min(max.y), min.z.min(max.z)),
+            VoxelCoord::new(min.x.max(max.x), min.y.max(max.y), min.z.max(max.z)),
+        )),
+        _ => None,
+    };
+    let in_the_way =
+        solid_box.is_some_and(|(lo, hi)| world.iter().any(|(_, a)| a.overlaps(lo, hi)));
     let terrain = world.terrain_mut().ok_or(RejectReason::NoTerrain)?;
 
     match *command {
@@ -488,6 +523,9 @@ pub fn apply_command<C: Actor>(
         } => {
             let voxel = Voxel::new(material, density).map_err(|_| RejectReason::InvalidVoxel)?;
             let (section, local) = target(from, at)?;
+            if in_the_way {
+                return Err(RejectReason::WouldBury);
+            }
             // Writing the value already there is accepted and changes no root
             // (SPEC silent; simplest).
             terrain.section_mut(section).set(local, voxel);
@@ -521,6 +559,9 @@ pub fn apply_command<C: Actor>(
             if terrain.voxel(section, local).material() != MaterialId::EMPTY {
                 return Err(RejectReason::Occupied);
             }
+            if in_the_way {
+                return Err(RejectReason::WouldBury);
+            }
             terrain.section_mut(section).set(local, voxel);
         }
         InputCommand::FillBox {
@@ -550,6 +591,9 @@ pub fn apply_command<C: Actor>(
                         }
                     }
                 }
+            }
+            if in_the_way {
+                return Err(RejectReason::WouldBury);
             }
             // The fixed scan order of SPEC 6.3 over world voxel coordinates:
             // x fastest, then z, then y. Within a section this is the local

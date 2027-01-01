@@ -104,7 +104,7 @@ pub fn mesh_section_with_borders<'a>(
     )
 }
 
-pub use lod::mesh_region;
+pub use lod::{add_region_skirts, mesh_region};
 /// Selection and skirt depths are presentation algorithms in `polytope-mesh`;
 /// re-exported so tooling reaches them through the boundary crate.
 pub use polytope_mesh::{LodRegion, SectionBox, select_regions, skirt_depths};

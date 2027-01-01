@@ -14,11 +14,12 @@ use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::PrimaryWindow;
 use polytope_bridge::present::RenderWorld;
-use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, Y_MIN};
+use polytope_bridge::{Bridge, POS_FRAC_BITS, SectionIndex, TICK_HZ, VoxelView, Y_MIN};
 use polytope_mesh::MeshData;
 
 use crate::camera::FlyCamera;
 use crate::clock::InstantClock;
+use crate::edit::{Hud, announce};
 use crate::interp::Interpolator;
 
 /// Sections along each axis of a chunk.
@@ -43,10 +44,12 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// Tick periods since the bridge origin.
+    /// Tick periods since the bridge origin, counted from the world's first tick
+    /// (a loaded world's is not 0).
     pub fn now_ticks(&self) -> f64 {
         use polytope_bridge::Clock;
         self.clock.now_nanos().saturating_sub(self.origin) as f64 * TICK_HZ as f64 / 1e9
+            + self.bridge.first_tick() as f64
     }
 }
 
@@ -57,6 +60,8 @@ pub struct ViewRadius(pub i32);
 #[derive(Resource, Default)]
 pub struct Streaming {
     world: RenderWorld,
+    /// The same sections, queried by voxel for targeting (`target.rs`).
+    pub voxels: VoxelView,
     requested: BTreeSet<SectionIndex>,
     to_request: Vec<SectionIndex>,
     dirty: BTreeSet<SectionIndex>,
@@ -66,6 +71,8 @@ pub struct Streaming {
     markers: HashMap<u64, Entity>,
     /// The local player's last snapshot flag (the demo script waits on it).
     pub player_on_ground: bool,
+    /// Whether the local player is flying.
+    pub player_flying: bool,
     /// The voxel containing the local player.
     pub player_at: [i32; 3],
     reported_failure: bool,
@@ -106,7 +113,7 @@ pub struct EntityView {
 }
 
 /// Flat colours per `MaterialId`: 1 stone, 2 dirt, 3 deep stone, 4 iron, 5 copper.
-const COLOURS: [(u16, [f32; 3]); 5] = [
+pub const COLOURS: [(u16, [f32; 3]); 5] = [
     (1, [0.52, 0.52, 0.55]),
     (2, [0.42, 0.30, 0.18]),
     (3, [0.20, 0.22, 0.30]),
@@ -149,6 +156,7 @@ fn section_origin(i: SectionIndex) -> Vec3 {
 }
 
 /// Drains the bridge: decodes arrivals, queues remeshes, feeds interpolators.
+#[allow(clippy::too_many_arguments)] // a Bevy system: one parameter per resource.
 pub fn pump_bridge(
     mut commands: Commands,
     sim: Res<Sim>,
@@ -156,15 +164,31 @@ pub fn pump_bridge(
     palette: Res<Palette>,
     mut views: Query<&mut EntityView>,
     mut windows: Query<&mut Window, With<PrimaryWindow>>,
+    mut hud: ResMut<Hud>,
+    time: Res<Time>,
+    mut recording: Option<ResMut<crate::Recording>>,
 ) {
     for out in sim.bridge.drain_outputs() {
+        if let Some(log) = recording.as_deref_mut()
+            && let Err(e) = log
+                .0
+                .record(out.tick - out.coalesced, out.tick, &out.inputs)
+        {
+            error!("{e}");
+        }
         st.status.tick = out.tick;
         st.status.root = out.world_root;
         st.status.rejected += out.rejections.len() as u64 + out.rejections_dropped;
         if let Some(r) = out.rejections.last() {
             st.status.last_rejection = Some((r.tick, format!("{:?}", r.reason)));
         }
+        for r in &out.rejections {
+            announce(&mut hud, time.elapsed_secs(), r);
+        }
         for (index, bytes) in &out.dirty_sections {
+            if let Err(e) = st.voxels.insert(*index, bytes) {
+                error!("undecodable section {index:?}: {e}");
+            }
             match st.world.insert(*index, bytes) {
                 Ok(()) => {
                     st.sections_loaded = st.world.len();
@@ -214,6 +238,7 @@ pub fn pump_bridge(
             }
             if sim.player == Some(e.id) {
                 st.player_on_ground = e.on_ground;
+                st.player_flying = e.flying;
                 st.player_at = [e.at.x, e.at.y, e.at.z];
             }
         }

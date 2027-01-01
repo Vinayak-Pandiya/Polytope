@@ -65,7 +65,7 @@ which files each team owns so they don't collide.
 | **Generated default** | An unedited section is not stored. Its leaf is the hash of `worldgen(descriptor, index)`, computed on demand and cached (SPEC.md §6.5). |
 | **Delta log** | Append-only per-chunk log of applied edits. Snapshots plus compaction (SPEC.md §10). |
 | **Gate** | A cross-platform CI job that compares hashes produced on x86-64 Linux, x86-64 Windows and aarch64 macOS. M1 has five: M0 fixed-point replay, M0 strict-`f64` replay, worldgen, save/load, edit-replay. **A red gate stops all other work.** |
-| **Golden** | Checked-in reference hashes (`crates/polytope-worldtool/golden/roots.txt`, `save.txt`). Regenerated only by the documented procedure (§4.6). |
+| **Golden** | Checked-in reference hashes (`crates/polytope-worldtool/golden/roots.txt`, `save.txt`, `edit_replay.txt`). Regenerated only by the documented procedure (§4.6). |
 | **Crate class** | Every crate is one of sim / determinism-relevant / boundary / presentation / tooling. Declared in `xtask/src/lint.rs` `CRATE_CLASSES` and enforced by the lint. |
 | **Bridge** | `polytope-bridge`, the only crate allowed to depend on both sim and presentation crates. Owns the 30 Hz sim thread and the channels. |
 | **Scaffold** | The F3 kinematic player controller in `crates/polytope-sim-core/src/player/`. Thrown away and replaced at M2. |
@@ -281,39 +281,99 @@ save session today; what is missing is the gate that keeps it so.
 | E1 | Resolution-agnostic Surface Nets | Done | `fcf2b3d`, `50f304a`, merge `34eeabc` |
 | E2 | Section meshing with borders | Done | `c752c6e`, merge `a1052b9` |
 | E3 | LOD 0–5 with skirts | Done | `a77cbd6`, `d08a91f`, merge `c528385` |
-| E4 | Remesh-on-edit | **Not started** | No light-dirty path exists in code; client remesh is capped at `REMESH_BUDGET = 16` per frame, nearest first (`crates/polytope-client/src/world.rs`) |
-| E5 | Meshing budget | **In review** | Branch `feat/e5-mesh-budget`: `48d6437`, `38659bd`. LOD0 median 0.55 ms (budget < 1 ms); remesh corner 4.2 ms; LOD cost only 10–25% recovered; one visible hole on the course. |
+| E4 | Remesh-on-edit | **Written, not merged, not verified** | Branch `feat/e4-remesh-on-edit` (also H-F2, H-LOD, H-E3-HOLE). Its developer was cut off before reporting; needs a tester and CI |
+| E5 | Meshing budget | **PASS WITH FINDINGS**, on `m1/complete` | LOD 0 median 0.24-0.36 ms on GitHub's three platforms (budget < 1 ms). Its flap snapping opened LOD holes; the fix is on `feat/e4-remesh-on-edit`, not merged |
 | F1 | Bridge | Done | `3895096`, merge `685b483`; hardening `58716ee` |
 | F2 | Bevy client | Done | `2b9d89e`, merge `e23f8c6`. Known gaps: no section unloading, flat shading (ticket H-F2). |
 | F3 | Kinematic scaffold | Done | `617c323`, merge `fdac843`; worker-thread streaming, parallel cold start |
-| F4 | Targeting and edits | **In review** | Branch `feat/f4-targeting`: `ad864ac` (F3 follow-ups), `638c1a2` (F4). Placed blocks and mined pits are hard to see, probably a mesher material issue. |
-| F5 | Client save/load | Not started | Client has no `--save` flag yet |
-| F6 | Edit-replay gate | Not started | |
+| F4 | Targeting and edits | **PASS WITH FINDINGS**, on `m1/complete` | Findings fixed there, except the scaffold's size: `player/mod.rs` is 441 lines against ~400 (H-SCAFFOLD). Placed blocks and pits are still hard to see (H-F4-VIS) |
+| F5 | Client save/load | **In review** | Branch `feat/f5-client-save`: `--save DIR` on the client, the save on the sim thread (`crates/polytope-bridge/src/save.rs`), commands for the G7 menu (`crates/polytope-client/src/save.rs`). Kill test through the bridge |
+| F6 | Edit-replay gate | **In review** | Branch `feat/f6-edit-replay`: `worldtool replay`, client `--record`, the CI job `edit-replay-gate`. The reference session is **scripted**, not recorded from play; its golden was made on Linux, not on the Windows reference platform. Seen rejecting a broken build: throwaway branch `ci/f6-broken-build`, whose `FillBox` misses a plane on Windows only (run [52178088770](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52178088770)); the gate named tick 573, section (16, 15, 18) and Windows against macOS and Linux, which both equalled the golden. Open: `--record` has not been tried in a running client, and no person has recorded a session |
 | G1 | Scroll container | **In review** | `5e4b9fe` on `feat/g7-debug-overlay` |
 | G2 | Virtualized list and grid | **In review** | `521b025`, same branch. Entity count checked at 10,000 items; a headless frame costs the same as with 10 (4.8 ms and 4.7 ms). 60 fps with rendering on the medium tier is not measured (H1) |
 | G3 | Text input | **In review** | `23a5de5`, same branch. IME tested with the messages of a Japanese composition; PLAN.md asks for a real one on one platform, by a person |
 | G4 | Rich text | **In review** | `409b49b`, same branch |
 | G5 | Focus and navigation | **In review** | `accb853`, same branch. A test screen works by keyboard alone and by gamepad alone; the M1 screens themselves are G7 |
 | G6 | Theming | **In review** | `1302222`, same branch, with `cargo xtask lint-ui-colours` in CI |
-| G7 | M1 screens | **Partly in review** | `1187f35`: the debug overlay (F3). The material picker needs F4 and the save menu F5. `cargo run -p polytope-ui --example gallery` shows the widgets |
-| H1 | Budgets | Not started | Partial measurements exist (`polytope-benches`, E5) |
-| H2 | Long-run soak (world) | Not started | M0 nightly covers testsim only (`.github/workflows/nightly.yml`) |
+| G7 | M1 screens | **In review** | Debug overlay (F3) `1187f35`. `feat/g7-screens`: the material picker (M, or the gamepad's north button; it sets the same selection as the keys 1–9) and the save menu (F2, or start). Tests work both by keyboard alone and by gamepad alone, and check that the game gets no input meanwhile. The save menu lists the worlds in `saves/` and sends F5's commands, so the branch contains `feat/f5-client-save` at `b2d87b3` |
+| H1 | Budgets | **In review**, on `m1/complete` | `polytope-benches --bin budgets`, three-platform numbers in `BENCHMARKS.md`. One miss: rehash of a dense section, about 0.5 ms against 0.2 ms. 60 fps, full memory and windowed cold start need a GPU machine |
+| H2 | Long-run soak (world) | **In review** | Branch `feat/f6-edit-replay`: `worldtool soak` and the nightly `world-soak` job. **Deviation, needs the owner's approval:** an edit addresses one chunk (Q8), so the 25 chunks are 25 separate worlds and nobody walks from one into the next. The two weeks of green nights start when it is on `master` |
 | H3 | Fuzz (edits, canonical form) | **In review** | `feat/h3-world-fuzz`: `worldtool fuzz` and the nightly `world-fuzz` job. "Running" starts when it is on `master` |
-| — | Push + CI green on all platforms | **Red** | H-MACOS-LAG. `fix/ci-name-failed-tests` puts a failing test's name on the run page |
+| — | Push + CI green on all platforms | **`master` green**; `m1/complete` not yet | `master` run 52148372932: all 12 jobs. `m1/complete` run 52186906504: every test leg passed except macOS release, cancelled for lack of a runner, so its gates, the new edit-replay gate included, were skipped |
 | — | VERIFICATION.md sign-off | Not started | WP M1-SIGNOFF |
 
-### 3.3 Branches and worktrees in flight
+### 3.3 Handoff to Vinayak, 2026-12-28
 
-| Branch | Worktree | State | Next action |
-|---|---|---|---|
-| `feat/e5-mesh-budget` | main checkout | Awaiting verification | Verifier runs E5 acceptance plus the flap/LOD follow-up |
-| `feat/f4-targeting` | `.claude/worktrees/agent-…` | Awaiting verification | Verifier runs F4 acceptance (reach bypass test, no `f32` in input) |
-| `integrate/2026-12-27` | — | Awaiting verification | Everything in the next rows, merged and through the definition of done on Linux. Verify and merge this one branch, or its parts in the order given |
-| `fix/h-d5-hang-bounded-load` → `fix/h-d5-slot-one-predicate` → `fix/h-d4-head-copy` | — | Awaiting verification | H-D5-HANG, H-D5-SLOT, H-D4-HEAD, each on top of the one before |
-| `fix/h-d5-import-expected-chunk` → `fix/h-tmp-session-store-guard` → `fix/h-d5-untested-gate-checks` → `feat/t-sections` → `feat/h3-world-fuzz` | — | Awaiting verification | H-D5-IMPORT, H-TMP, H-D5-UNTESTED, T-SECTIONS, H3, each on top of the one before |
-| `feat/g7-debug-overlay` | — | Awaiting verification | G6, G1–G5 and the first G7 screen, one commit each |
-| `fix/h-macos-lag-idle-control` | — | Awaiting verification | H-MACOS-LAG: should turn the macOS release leg green. The first to merge |
-| `fix/h-savegate-yaml`, `fix/ci-name-failed-tests` | — | Awaiting verification | H-SAVEGATE-YAML, the D1 deferral text; CI diagnostics |
+**The M1 code is mostly written, but M1 is not complete.** Everything below except E4 is
+on `m1/complete`, in one pull request to `master`. **Please review it, but don't merge
+it before the three checks under "Before merging".** F5 writes players' saves, and nobody
+but its author has tested it.
+
+#### What is on `m1/complete`
+
+| Item | What it adds | Independent test |
+|---|---|---|
+| E5 | Your meshing budget branch, rebased. The timing test now asserts a loose limit, not the budget itself | Pass with findings |
+| F4 | Your targeting branch, rebased. HUD moved clear of the debug overlay; tests added for six edit rules; `--spawn` outside the chunk is refused | Pass with findings, before these fixes |
+| F5 | `--save DIR`, a commit every second, a checkpoint every 5 minutes, clear refusals of bad saves | **None** |
+| F6 | `worldtool replay`, client `--record`, the `edit-replay-gate` CI job | **None** |
+| H2 | `worldtool soak` and the nightly `world-soak` job | **None** |
+| G7 | Material picker (M) and save menu (F2), by keyboard or gamepad | **None** |
+| H1 | A report of the SPEC.md §15 budgets on three platforms, in `BENCHMARKS.md` | **None** |
+
+Your original `feat/e5-mesh-budget` and `feat/f4-targeting` are unchanged. The rebase
+conflicts were in one test comment, client `main.rs` and `world.rs`; both sides were kept,
+and the tester confirmed that no line of yours was lost.
+
+**E4 is separate**, on `feat/e4-remesh-on-edit`, with section unloading (H-F2), the 1 km
+distant view (H-LOD) and a fix for most of the terrain gaps that E5's flap snapping opened
+(H-E3-HOLE). It merges cleanly, but it is untested, and its developer was cut off before
+reporting.
+
+#### Before merging
+
+1. **Every CI job green on the pull request.** The last finished run
+   ([52186906504](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52186906504))
+   passed every test job except macOS release, which never got a machine, so all the gates
+   were skipped. Check `edit-replay gate` above all: its golden was made on Linux, and
+   **Windows has not yet been shown to match it**.
+2. **An independent test of F5, F6, H2, G7 and H1** (§4.4), F5 first.
+3. **A run in a real window.** The menus, the picker, saving from the menu and `--record`
+   have only been tested without one.
+
+#### What we need from you
+
+| # | Question or action |
+|---|---|
+| Q8 | How should an edit address more than one chunk? F6 uses today's one-chunk coordinates, so a different answer means a new log version and a new golden |
+| Q17, Q18 | Confirm how saves work: a commit every second, and a save is a directory (§7) |
+| H2 | SPEC asks for 25 chunks. The soak uses 25 separate worlds, because an edit addresses one chunk. Is that acceptable? |
+| F6 golden | Accept the one made on Linux, or regenerate it on Windows (§4.6) |
+| GitHub | Add `edit-replay gate` to the required checks on `master`. Until then it does not block a merge |
+
+Q10 is answered: the sim measures reach from the voxel holding the eyes (feet + 1.6 m), and
+the client does not filter. Q1–Q7, Q9, Q12, Q13 and Q16 still need your sign-off for M1.
+
+#### Known problems
+
+- **Missed budget:** rehashing a dense section takes about 0.5 ms against 0.2 ms. None of the
+  398 generated sections sampled was dense.
+- **Memory:** by calculation, whole-chunk meshes need about 762 MiB of RAM and as much again
+  on the GPU. Measure this first on a real machine; the limit is 1.5 GB.
+- **The replay gate has blind spots:** it catches a missed `FillBox` plane and a one-ulp change
+  in gravity, but not a reversed `FillBox` scan order or a one-ulp change in step height.
+- **Placed blocks and pits still look too small** (H-F4-VIS), and `player/mod.rs` is 441 lines
+  against about 400.
+- **Never merge `ci/f6-broken-build`.** It is broken on purpose, as proof that the gate rejects a
+  bad build
+  ([run 52178088770](https://github.com/Vinayak-Pandiya/Polytope/actions/runs/52178088770):
+  tick 573, section (16, 15, 18)).
+
+#### Then, to finish M1
+
+Test and merge E4, write `M1-COMPLETION.md`, and get the sign-offs in VERIFICATION.md §3. The
+rest takes time or people: two weeks of green nightly runs, 10 green merges in a row,
+60 fps on a real graphics card, and typing with a real non-Latin input method.
 
 ---
 
@@ -352,12 +412,13 @@ cargo run --release --locked -p polytope-worldtool -- gate --out-dir <dir>
 cargo run --release --locked -p polytope-worldtool -- verify --dir <parent> --expect-platforms 2
 cargo run --release --locked -p polytope-worldtool -- save-gate --out-dir <dir>
 cargo run --release --locked -p polytope-worldtool -- save-verify --dir <parent> --expect-platforms 2
+cargo run --release --locked -p polytope-worldtool -- replay --log crates/polytope-worldtool/golden/edit_replay.log --out <dir>/edit-replay.trace
+cargo run --release --locked -p polytope-worldtool -- replay --verify --dir <parent> --expect-platforms 2 --golden
 ```
 
-Several commands listed in `.claude/CLAUDE.md` don't exist yet: `worldtool replay`,
-client `--save`, and `xtask crossplat-verify` for worldgen and edit-replay (today
-`crossplat-verify` compares the M0 testsim traces, and worldgen uses `worldtool
-verify`). WPs F5 and F6 add them. `worldtool sections` takes the save to read as well:
+One command listed in `.claude/CLAUDE.md` is not there: `xtask crossplat-verify` for
+worldgen and edit-replay. It compares the M0 testsim traces; worldgen uses `worldtool
+verify`, edit-replay `worldtool replay --verify`. `worldtool sections` takes the save to read as well:
 `sections --save save.ptsave --chunk 0 --dump`.
 
 ### 4.3 Definition of done (every WP)
@@ -416,8 +477,8 @@ and has a ticket. High findings get fixed on the branch first.
 - `test` matrix: ubuntu-24.04 / windows-2025 / macos-15 × debug / release. Each leg runs
   the rustflags guard, preflight, host-triple guard, build, test, fingerprint, lint and
   vocabulary lint, records and traces the M0 gate runs, writes the worldgen and save gate
-  files, and uploads all of them.
-- `worldgen-gate`, `save-gate` (per OS), `crossplat` (M0 replay): download every
+  files, replays the edit-replay session, and uploads all of them.
+- `worldgen-gate`, `save-gate` (per OS), `edit-replay-gate`, `crossplat` (M0 replay): download every
   platform's artifacts and compare. `fmt-clippy` runs separately.
 - `nightly.yml`: replay fuzz and a 1,000,000-tick long run (M0 testsim), filing an issue
   on failure.
@@ -442,7 +503,10 @@ green.
    deliberately perturbed build still fails the gate with a diagnostic naming the first
    divergent section.
 
-F6 adds an edit-replay golden; it follows the same procedure.
+The edit-replay golden (`edit_replay.log`, the scripted session, and `edit_replay.txt`)
+follows the same procedure; its commands are in the README. Its first version was made on
+x86-64 Linux, a deviation from step 1: no Windows build was possible on that machine. CI
+compares all three platforms with it.
 
 ### 4.7 Picking up a ticket
 
@@ -595,15 +659,18 @@ roots or breaks saved worlds.
 | Q5 | A non-empty material at density 0 is accepted | `crates/polytope-voxel/src/voxel.rs:46` | Canonical form and collision semantics |
 | Q6 | A deposit is exhausted when every member voxel is mined | `crates/polytope-worldgen/src/density/deposit.rs:58` | M4 yields attach here |
 | Q7 | Bit-packing layout, voxel-branch tree layout, tree-hash layout, store key layout, descriptor widths (`gen_seed u64`, `StackId u32`) | `voxel/src/section.rs:584`, `voxel/src/branch.rs:54`, `sim-core/src/hash.rs:60`, `store/src/store.rs:29`, `worldgen/src/descriptor.rs:74,78` | All are hash- or persistence-relevant formats |
-| Q8 | M1 edits address **one chunk** (`VoxelCoord` is chunk-local) | `edit.rs` module docs | Multi-chunk play and M7 need world-level addressing. Decide the encoding before F6 freezes the edit-replay golden. |
+| Q8 | M1 edits address **one chunk** (`VoxelCoord` is chunk-local) | `edit.rs` module docs | Multi-chunk play and M7 need world-level addressing. **Still open.** F6 went ahead with chunk-local coordinates: a log names its seed, chunk and descriptor and carries a log and an input version, so a later answer is a version bump and a regenerated edit-replay golden (`crates/polytope-worldtool/src/replay.rs`). |
 | Q9 | F4 raycasts against the **voxel field** via `bridge::VoxelView`, not "against the render mesh" as PLAN.md F4 says | `feat/f4-targeting` | Arguably better (no LOD mismatch) and still presentation. PLAN.md F4 should be amended to match. |
 | Q10 | The sim measures reach from the actor's voxel (`edit.rs`, "Reach"); F4 reports "reach from eye 1.6 m" | `edit.rs`, `feat/f4-targeting` | The verifier must confirm the sim, not only the client, defines the reach origin, and that both agree |
 | Q11 | Fluids: PROJECT §3.11 (owner direction 2026-12-05) asks for a water material and a queryable water presence. Spec v1.0 has no fluid model. | `.claude/PROJECT.md` §3.11 | Needs a spec amendment before M2 (swimmer collision) and M3 (aquatic creatures) |
 | Q12 | Initial `params` = `ReferenceParams::reference_v3`; blend-profile field reserved | `worldgen/src/descriptor.rs`, `density/mod.rs` | Version bumps move goldens |
 | Q13 | Spec §17 says "Bevy UI only. No external dependency", but `README.md` "Bevy pin" step 6 talks about bumping `bevy_egui` "from phase G" | `README.md` | Pick one. Per the spec, the README step should go. |
-| Q14 | A load refuses to replay more than **30 days** of empty ticks towards a tick read from disk (`MAX_EMPTY_GAP`) | `crates/polytope-worldtool/src/persister.rs` | A chunk left idle longer than that without a checkpoint would not load. Any checkpoint interval avoids it; F5 has to set one |
+| Q14 | A load refuses to replay more than **30 days** of empty ticks towards a tick read from disk (`MAX_EMPTY_GAP`) | `crates/polytope-worldtool/src/persister.rs`, `crates/polytope-bridge/src/save.rs` | **Decided by F5:** the client checkpoints every 5 minutes, idle or not, and on save, quit and world creation, so the gap never gets near 30 days |
 | Q15 | The head record is stored twice, in the same commit; store **layout version 3** | `crates/polytope-store/src/store.rs` | **Decided 2026-12-27: breaking old saves is fine, M1 has not shipped.** Existing redb files (layouts 1 and 2) are refused with an error that says so. The canonical export and its golden are unchanged |
 | Q16 | `polytope-ui` uses the text editing of `bevy_text`; the keys reach it through `bevy_ui_widgets`, which Bevy marks **experimental** but its default features include | `crates/polytope-ui/src/text_input.rs` | Spec §17 says "no experimental crate". Nothing of ours names it. The alternative is about 350 lines of input glue of our own |
+| Q17 | The client commits the input log **once a second**, not once a tick, so a killed process loses at most the last second; after a failed save it retries every 30 s with a whole checkpoint | `crates/polytope-bridge/src/save.rs` | SPEC §10 sets no interval. A commit waits for the disk, on the sim thread |
+| Q18 | A save is a directory holding `world.redb`; `--save` without `--seed` or `--chunk` takes the save's, and with a different one is refused. A world is one chunk (Q8), so a save is too | `crates/polytope-client/src/save.rs`, `crates/polytope-bridge/src/save.rs` | SPEC §10 names no file layout |
+| Q19 | A load never writes to the file it loaded: the world goes into a new file that replaces the save, and the old one, copied byte for byte before redb opens it (redb repairs a killed save in place), is kept as `world.redb.bak` (one generation, replaced at every load) | `crates/polytope-bridge/src/save.rs` | A damaged file can load and then abort the process at its first write. Costs one rewrite per load (about 0.2 s for a 7 MB save) and needs room for two more copies |
 
 Inconsistencies between documents, for a docs pass (owner: engine lead):
 

@@ -16,16 +16,22 @@
 
 pub mod present;
 
+mod save;
 mod sim;
 mod source;
+mod view;
 mod world;
 
 pub use polytope_sim_core::{
-    Control, EntityId, InputCommand, MaterialId, POS_FRAC_BITS, TICK_HZ, VoxelCoord, Y_MIN,
-    tick_to_nanos,
+    Control, EYE_HEIGHT, EntityId, InputCommand, MaterialId, POS_FRAC_BITS, REACH, RejectReason,
+    Rejection, SOLID_DENSITY, TICK_HZ, VoxelCoord, Y_MIN, tick_to_nanos,
 };
 pub use polytope_voxel::SectionIndex;
+// `--record`: the log is written by the crate that reads it (PLAN.md F6).
+pub use polytope_worldtool::replay::{Header, Recorder};
+pub use save::{DEFAULT_WORLD, SaveMode, SaveRequest, SaveStatus};
 pub use source::SourceFactory;
+pub use view::VoxelView;
 pub use world::worldgen_source;
 
 pub use sim::{

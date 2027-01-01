@@ -253,6 +253,27 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      # PLAN.md F6: this platform's replay of the committed scripted session
+      # (under a minute in release): per tick, the world root, the rejections and the
+      # sections that changed. Compared by the `edit-replay-gate` job.
+      - name: Edit-replay gate trace (PLAN.md F6)
+        if: matrix.profile == 'release'
+        run: |
+          set -euo pipefail
+          mkdir -p edit-replay-${{ matrix.triple }}
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            replay --log crates/polytope-worldtool/golden/edit_replay.log \
+                   --out edit-replay-${{ matrix.triple }}/edit-replay.trace
+
+      - name: Upload the edit-replay trace (PLAN.md F6)
+        if: matrix.profile == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: edit-replay-${{ matrix.triple }}
+          path: edit-replay-${{ matrix.triple }}/edit-replay.trace
+          if-no-files-found: error
+          retention-days: 7
+
   # ---------------------------------------------------------------------------
   # PLAN.md C8 -- the worldgen gate. Same shape as the replay gate: every
   # platform's release leg uploads its chunk-root files (the `test` job's
@@ -345,6 +366,59 @@ jobs:
           set -euo pipefail
           cargo run --locked --release --quiet -p polytope-worldtool -- \
             save-verify --dir save-artifacts --expect-platforms 3 --golden
+
+  # ---------------------------------------------------------------------------
+  # PLAN.md F6 -- the edit-replay gate. Each platform's release leg replayed the
+  # committed scripted session of walking, flying and editing (the `test` job's
+  # "Edit-replay gate trace" steps). This job requires every tick's world root
+  # and rejections to be identical on all three platforms and equal to the
+  # committed golden, and names the first divergent tick and section if not.
+  # Blocking, like the other gates: also a required status check.
+  # ---------------------------------------------------------------------------
+  edit-replay-gate:
+    name: edit-replay gate
+    runs-on: ubuntu-24.04
+    needs: test
+    steps:
+      - uses: actions/checkout@v5
+      - run: cargo --version
+
+      - name: Download every platform's trace
+        uses: actions/download-artifact@v5
+        with:
+          pattern: edit-replay-*
+          path: edit-replay-artifacts
+
+      - name: Show what arrived
+        run: find edit-replay-artifacts -type f -printf '%10s  %p\n' | sort -k2
+
+      - name: Guard -- every platform uploaded its trace
+        run: |
+          set -euo pipefail
+          # By name, not by count, as in the save gate.
+          failed=0
+          for triple in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc aarch64-apple-darwin; do
+            if [ ! -s "edit-replay-artifacts/edit-replay-$triple/edit-replay.trace" ]; then
+              echo "missing or empty: edit-replay-$triple. A missing artifact is a failed upload, not a pass." >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
+
+      # The findings go on the run's summary page too: the log needs a login.
+      - name: Compare (PLAN.md F6)
+        run: |
+          set -euo pipefail
+          status=0
+          cargo run --locked --release --quiet -p polytope-worldtool -- \
+            replay --verify --dir edit-replay-artifacts --expect-platforms 3 --golden \
+            > verdict.txt 2>&1 || status=$?
+          cat verdict.txt
+          if [ "$status" -ne 0 ]; then
+            text=$(head -c 3000 verdict.txt | sed 's/%/%25/g' | awk '{ printf "%s%%0A", $0 }')
+            echo "::error title=edit-replay gate::$text"
+          fi
+          exit "$status"
 
   # ---------------------------------------------------------------------------
   # PLAN.md F2 and F3 -- the cross-platform replay gate.

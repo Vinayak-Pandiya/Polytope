@@ -70,6 +70,7 @@ cargo xtask crossplat-verify --dir <artifacts>  # compare the platforms' M0 repl
 
 cargo run -p polytope-client --release                      # the world, seed 42
 cargo run -p polytope-client --release -- --seed 7 --radius 12
+cargo run -p polytope-client --release -- --save saves/dev   # load that world, or start it
 cargo run -p polytope-ui --example gallery                  # the widgets
 cargo run -p polytope-worldtool --release                   # lists its commands; see its README
 
@@ -80,7 +81,9 @@ cargo run -p polytope-testsim -- hashes --log run.log > hashes.txt
 
 In the client: click to capture the mouse (Esc frees it), WASD to walk, Space to jump, F
 to toggle flying (Space up, left Shift down), Tab to switch between the player and a free
-camera, F3 to show or hide the debug overlay.
+camera, F3 to show or hide the debug overlay. M (gamepad: north button) opens the material
+picker and F2 (start) the save menu; both work by keyboard, gamepad or mouse, and Esc (east
+button) closes them.
 
 ## Crate classes
 

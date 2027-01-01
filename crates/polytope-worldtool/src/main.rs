@@ -1,5 +1,4 @@
-//! `gen` / `gate` / `verify` / `sections` -- the world's command-line tooling.
-//! `replay` arrives with PLAN.md F6.
+//! `gen` / `gate` / `verify` / `replay` / `sections` -- the world's command-line tooling.
 //!
 //! ```text
 //! worldtool gen    --seed N --chunk K --out FILE     one chunk's gate file
@@ -7,8 +6,11 @@
 //! worldtool verify --dir DIR [--expect-platforms N] [--golden]
 //! worldtool save-gate   --out-dir DIR [--golden-out FILE]   the D5 session: report + export
 //! worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
+//! worldtool replay --log FILE [--out FILE] [--golden-out FILE] [--verify]
+//! worldtool replay --verify --dir DIR [--expect-platforms N] [--golden]   (PLAN.md F6)
 //! worldtool sections --save FILE.ptsave --chunk K [--dump]  what a save holds
 //! worldtool fuzz --from SEED --count N [--ticks T]          edits against a model (PLAN.md H3)
+//! worldtool soak --seed S --out-dir DIR [--first N] [--worlds N] [--edits N]   (PLAN.md H2)
 //! ```
 //!
 //! `gate` is what each CI platform runs; `verify` is what the comparison job
@@ -33,7 +35,7 @@ use std::process::ExitCode;
 
 use polytope_store::InMemoryStore;
 use polytope_worldtool::gate::{GATE_SEED, GATE_SET, GOLDEN, GateFile, golden_line, verify};
-use polytope_worldtool::{fuzz, save_gate, sections};
+use polytope_worldtool::{fuzz, replay, save_gate, sections, soak};
 
 const USAGE: &str = "usage:
   worldtool gen    --seed N --chunk K --out FILE
@@ -41,8 +43,11 @@ const USAGE: &str = "usage:
   worldtool verify --dir DIR [--expect-platforms N] [--golden]
   worldtool save-gate   --out-dir DIR [--golden-out FILE]
   worldtool save-verify --dir DIR [--expect-platforms N] [--golden]
+  worldtool replay --log FILE [--out FILE] [--golden-out FILE] [--verify]
+  worldtool replay --verify --dir DIR [--expect-platforms N] [--golden]
   worldtool sections --save FILE.ptsave --chunk K [--dump]
-  worldtool fuzz --from SEED --count N [--ticks T]";
+  worldtool fuzz --from SEED --count N [--ticks T]
+  worldtool soak --seed S --out-dir DIR [--first N] [--worlds N] [--edits N]";
 
 /// `--flag value` pairs and bare `--flag`s; anything else is an error.
 fn flags(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<(String, String)>, String> {
@@ -52,10 +57,10 @@ fn flags(args: &[String], valued: &[&str], bare: &[&str]) -> Result<Vec<(String,
         if bare.contains(&a.as_str()) {
             out.push((a.clone(), String::new()));
         } else if valued.contains(&a.as_str()) {
-            let v = it.next().ok_or(format!("{a} needs a value"))?;
+            let v = it.next().ok_or(format!("{a} needs a value\n{USAGE}"))?;
             out.push((a.clone(), v.clone()));
         } else {
-            return Err(format!("unknown argument {a}"));
+            return Err(format!("unknown argument {a}\n{USAGE}"));
         }
     }
     Ok(out)
@@ -66,7 +71,7 @@ fn get<'a>(f: &'a [(String, String)], k: &str) -> Option<&'a str> {
 }
 
 fn need<'a>(f: &'a [(String, String)], k: &str) -> Result<&'a str, String> {
-    get(f, k).ok_or(format!("missing {k}"))
+    get(f, k).ok_or(format!("missing {k}\n{USAGE}"))
 }
 
 fn num<T: std::str::FromStr>(s: &str, what: &str) -> Result<T, String> {
@@ -78,7 +83,7 @@ fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let (cmd, rest) = args.split_first().ok_or("no command")?;
+    let (cmd, rest) = args.split_first().ok_or(format!("no command\n{USAGE}"))?;
     match cmd.as_str() {
         "gen" => {
             let f = flags(rest, &["--seed", "--chunk", "--out"], &[])?;
@@ -147,6 +152,54 @@ fn run(args: &[String]) -> Result<(), String> {
                 save_gate::verify(Path::new(need(&f, "--dir")?), n, golden, &work)?
             );
         }
+        "replay" => {
+            let f = flags(
+                rest,
+                &[
+                    "--log",
+                    "--out",
+                    "--golden-out",
+                    "--dir",
+                    "--expect-platforms",
+                ],
+                &["--verify", "--golden"],
+            )?;
+            let verify = get(&f, "--verify").is_some();
+            if let Some(dir) = get(&f, "--dir") {
+                if !verify || get(&f, "--log").is_some() {
+                    return Err("--dir goes with --verify, and not with --log".into());
+                }
+                let n = get(&f, "--expect-platforms")
+                    .map(|s| num(s, "platform count"))
+                    .transpose()?;
+                let golden = get(&f, "--golden").map(|_| replay::EDIT_REPLAY_GOLDEN);
+                println!("{}", replay::verify(Path::new(dir), n, golden)?);
+                return Ok(());
+            }
+            if get(&f, "--golden")
+                .or(get(&f, "--expect-platforms"))
+                .is_some()
+            {
+                return Err("--golden and --expect-platforms go with --dir".into());
+            }
+            let log = replay::Log::read(Path::new(need(&f, "--log")?))?;
+            let trace = replay::Trace::replay(&log, log.world()?)?;
+            // On one machine, `--verify` means: a second replay is the same.
+            if verify && replay::Trace::replay(&log, log.world()?)? != trace {
+                return Err("two replays of this log differ".into());
+            }
+            if let Some(out) = get(&f, "--out") {
+                write(Path::new(out), trace.encode().as_bytes())?;
+            }
+            if let Some(out) = get(&f, "--golden-out") {
+                write(Path::new(out), trace.golden().as_bytes())?;
+            }
+            println!(
+                "replayed {} ticks, last world root {}",
+                log.ticks,
+                trace.roots().last().unwrap_or_default()
+            );
+        }
         "sections" => {
             let f = flags(rest, &["--save", "--chunk"], &["--dump"])?;
             let path = need(&f, "--save")?;
@@ -190,7 +243,47 @@ fn run(args: &[String]) -> Result<(), String> {
                 return Err(format!("{failed} of {count} seeds failed"));
             }
         }
-        other => return Err(format!("unknown command {other}")),
+        "soak" => {
+            let f = flags(
+                rest,
+                &["--seed", "--out-dir", "--first", "--worlds", "--edits"],
+                &[],
+            )?;
+            let seed: u64 = num(need(&f, "--seed")?, "seed")?;
+            let first: u32 = num(get(&f, "--first").unwrap_or("0"), "first world")?;
+            let worlds: u32 = num(get(&f, "--worlds").unwrap_or("25"), "world count")?;
+            let edits: u64 = num(get(&f, "--edits").unwrap_or("4000"), "edits per world")?;
+            if worlds == 0 || edits < 2 {
+                return Err("a soak needs --worlds >= 1 and --edits >= 2".into());
+            }
+            let dir = PathBuf::from(need(&f, "--out-dir")?);
+            fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let (mut failed, mut accepted) = (0, 0);
+            for n in first..first.saturating_add(worlds) {
+                let (s, chunk) = soak::world_of(seed, n);
+                let log = dir.join(format!("soak-{s}-{chunk}.log"));
+                let session = AssertUnwindSafe(|| soak::run(s, chunk, edits, &dir, &log));
+                match catch_unwind(session).unwrap_or_else(|_| Err("panicked (above)".into())) {
+                    Ok(done) => {
+                        accepted += done.accepted;
+                        println!("world {n}, seed {s} chunk {chunk}: {done}");
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        println!(
+                            "FAILED world {n}, seed {s} chunk {chunk}: {e}\n  reproduce: cargo run --release --locked -p polytope-worldtool -- soak --seed {seed} --first {n} --worlds 1 --edits {edits} --out-dir soak"
+                        );
+                    }
+                }
+            }
+            println!(
+                "{worlds} worlds from seed {seed}, {accepted} edits accepted, {failed} failed"
+            );
+            if failed > 0 {
+                return Err(format!("{failed} of {worlds} worlds failed"));
+            }
+        }
+        other => return Err(format!("unknown command {other}\n{USAGE}")),
     }
     Ok(())
 }
@@ -200,7 +293,7 @@ fn main() -> ExitCode {
     match run(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}\n{USAGE}");
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }
