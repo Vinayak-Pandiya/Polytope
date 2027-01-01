@@ -19,7 +19,6 @@ pub mod present;
 mod save;
 mod sim;
 mod source;
-mod view;
 mod world;
 
 pub use polytope_sim_core::{
@@ -31,8 +30,7 @@ pub use polytope_voxel::SectionIndex;
 pub use polytope_worldtool::replay::{Header, Recorder};
 pub use save::{DEFAULT_WORLD, SaveMode, SaveRequest, SaveStatus};
 pub use source::SourceFactory;
-pub use view::VoxelView;
-pub use world::worldgen_source;
+pub use world::{empty_source, worldgen_source};
 
 pub use sim::{
     Bridge, BridgeConfig, Clock, EntitySnapshot, MAX_CATCH_UP, MAX_REJECTIONS, OUTPUT_CAPACITY,

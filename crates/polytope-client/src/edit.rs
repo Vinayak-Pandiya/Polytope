@@ -120,7 +120,7 @@ pub fn aim(
     let Ok(cam) = cam.single() else { return };
     let origin = eye(*mode, cam, player.single().ok());
     target.0 = raycast(origin, cam.forward().as_vec3(), RAY_MAX, |c| {
-        st.voxels.is_solid(c)
+        st.world.is_solid(c)
     });
     let Some(hit) = target.0 else { return };
     let v = Vec3::new(hit.voxel.x as f32, hit.voxel.y as f32, hit.voxel.z as f32);
@@ -294,6 +294,10 @@ pub fn demo_edit(
         // The last edit is on its way back: let it remesh, then say so.
         if rel >= demo.steps as f64 * STEP_TICKS + STEP_TICKS / 2.0 {
             demo.done = true;
+            info!(
+                "edit remesh: {:?} (worst is frames after the tick)",
+                st.edit_latency
+            );
         }
         return;
     }

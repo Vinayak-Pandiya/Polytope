@@ -127,8 +127,9 @@ stays dumb; the bridge already hands over `remesh`). Don't merge the light path 
 mesh path "for now".
 
 **Tests**: unit test of the split queue ordering; an integration test using a stalled
-render and a burst of edits; a test that `light_dirty` is emitted for an edit even when
-`remesh` is empty (e.g. a density change that doesn't move the surface).
+render and a burst of edits; a test that light dirt is taken with no mesh dirt
+(`light_dirt_needs_no_mesh_dirt`). There is no test for `light_dirty` emitted with an
+empty `remesh`: by construction every accepted edit dirties its own section's mesh.
 
 **Acceptance**: PLAN.md E4 verbatim; VERIFICATION.md §1.7 "Remesh latency", "Schedule
 split".
@@ -472,6 +473,9 @@ is the verifier's. All are W1 unless marked.
   still matches the pre- or post-save state (PLAN.md D4).
 
 ### H-F2 — Client streaming gaps (medium, W2)
+- **State**: done on `feat/e4-remesh-on-edit`. Sections more than two past the view are dropped (the
+  bridge keeps no copies to drop); a headless 4 km walk stays bounded. Per-vertex
+  normals from the density gradient were already in the mesher and in use.
 - **Where**: `crates/polytope-client/src/world.rs`.
 - **Problem**: sections are never unloaded (memory grows without limit as you walk);
   shading is flat.
@@ -483,6 +487,14 @@ is the verifier's. All are W1 unless marked.
   (logged); the SPEC.md §15 memory budget is measured in H1.
 
 ### H-F4-VIS — Placed blocks and mined pits hard to see (low, W2)
+- **State**: half done on `feat/e4-remesh-on-edit`. A face now takes the material of
+  its own voxel (triangles at a block's foot took the ground's), and materials 6 to 9
+  have colours. **Open**: Surface Nets shrinks a lone placed or mined voxel to about a
+  third of a metre, by averaging the edge crossings. Sharpening by density step was
+  tried and removed: empty generated voxels have density 0, so 18% of the steps
+  across natural ground are as steep as a placed block's. The fix needs the edited
+  voxels named (the sim knows them; the bridge could send a mask). No screenshot: no
+  GPU where this was written.
 - **Where**: `crates/polytope-mesh/src/nets.rs` (material per vertex),
   `crates/polytope-client/src/world.rs` (`COLOURS`).
 - **Problem**: probably the dominant-material rule from SPEC.md §9.2 averaging a single
@@ -493,6 +505,10 @@ is the verifier's. All are W1 unless marked.
   shows both clearly. Reviewed by the presentation lead.
 
 ### H-LOD — LOD read cost (medium, W2)
+- **State**: option (a) done on `feat/e4-remesh-on-edit`: each section keeps its downsamples for levels
+  2 to 5, bit-equal to the voxel-by-voxel field. The client draws LOD regions out to
+  1 km (`--radius 32`, the default) and changes them all at once. 60 fps on the
+  medium tier and the time and memory to load the view are **not measured** (H1).
 - **Where**: `crates/polytope-bridge/src/present/lod.rs`, `crates/polytope-mesh/src/lod.rs`.
 - **Problem**: building coarse LOD fields reads and downsamples many sections; E5
   recovered only 10–25% of the cost.
@@ -505,6 +521,16 @@ is the verifier's. All are W1 unless marked.
   §15), measured in H1.
 
 ### H-E3-HOLE — Remaining LOD hole on the course (low, W2)
+- **State**: E5's snapped flaps had opened more holes than the one reported. Fixed on
+  `feat/e4-remesh-on-edit`: `lod_camera_sweep` (60 cameras a world, 300 rays each) covers it; see
+  `add_skirts` for what a flap does now. **Open**: a feature thinner than a coarse
+  voxel that the coarse side lost altogether leaves its cut end open. On the course,
+  camera [233.25973832581204, 303.0, 464.8583364026232] to [384.0, 328.0, 470.0]
+  looks into the 6 m shelf that way. Fix: cap such ends, or Transvoxel stitching.
+  `SWEEP=240` finds 6 more: 5 on terrain seed 7 (one: camera
+  [147.93736251303994, 528.0, 957.3680479617201] to [0.0, 565.0, 1073.0]) and 1 on
+  seed 42 (camera [359.40982672637097, 520.0, 878.4711618247328] to
+  [320.0, 526.0, 864.0]).
 - Filed by E5's verifier if not fixed there. Accept: the camera sweep from VERIFICATION.md
   §1.7 shows no holes.
 

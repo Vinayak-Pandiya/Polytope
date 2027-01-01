@@ -329,6 +329,55 @@ fn remesh_adds_border_neighbours_only() {
     want.sort();
     assert_eq!(out.remesh, want);
     assert_eq!(out.dirty_sections.len(), 1, "neighbours are not resent");
+    // The light path is its own: the edited section, not the mesher's border.
+    assert_eq!(out.light_dirty, vec![section_of(31, 0, 10)]);
+}
+
+/// Requested sections are deliveries, not edits: neither path lists them, so
+/// the client may spread their meshing over frames. A rejected edit dirties
+/// nothing either.
+#[test]
+fn arrivals_and_rejections_dirty_neither_mesh_nor_light() {
+    let mut rig = Rig::new();
+    let index = section_of(40, 0, 40);
+    rig.bridge.request_sections(vec![index]);
+    rig.bridge.send_input(vec![set(&rig, 500)]);
+    let mut got = Vec::new();
+    wait_for("the worker's section", || {
+        got.extend(rig.run(1));
+        got.iter().any(|o| !o.dirty_sections.is_empty())
+    });
+    // An edited section asked for again comes from the sim itself.
+    let at = VoxelCoord::new(11, 5, 10);
+    rig.bridge.send_input(vec![set_at(&rig, at, 1)]);
+    assert_eq!(rig.run(1)[0].remesh, vec![section_of(11, 5, 10)]);
+    rig.bridge.request_sections(vec![section_of(11, 5, 10)]);
+    let again = rig.run(1).pop().unwrap();
+    assert_eq!(again.dirty_sections.len(), 1);
+    got.push(again);
+    assert_eq!(got[0].rejections.len(), 1);
+    for o in &got {
+        assert!(o.remesh.is_empty() && o.light_dirty.is_empty());
+    }
+}
+
+/// Neither path loses an edit when a stalled consumer's outputs are folded.
+#[test]
+fn folding_keeps_mesh_and_light_dirt() {
+    let rig = Rig::new();
+    rig.bridge.send_input(vec![set(&rig, 11)]);
+    rig.clock.set(tick_to_nanos(1));
+    wait_for("tick 0", || rig.bridge.latest_tick() == Some(0));
+    rig.bridge.send_input(vec![set(&rig, 32)]);
+    let last = OUTPUT_CAPACITY as u64 * 2;
+    rig.clock.set(tick_to_nanos(last));
+    wait_for("the last tick", || {
+        rig.bridge.latest_tick() == Some(last - 1)
+    });
+    let out = rig.bridge.drain_outputs();
+    let (a, b) = (section_of(11, 0, 10), section_of(32, 0, 10));
+    assert_eq!(out[0].light_dirty, vec![a, b]);
+    assert!(out[0].remesh.contains(&a) && out[0].remesh.contains(&b));
 }
 
 #[test]

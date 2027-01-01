@@ -7,7 +7,7 @@ use polytope_voxel::{LocalPos, Representation, Section};
 
 /// Samples per axis of a region field: 32 own, one border sample on the low side
 /// and two on the high side (the second serves [`mesh_region`]'s extension).
-const N: usize = 35;
+pub(super) const N: usize = 35;
 
 /// Meshes one LOD region.
 ///
@@ -42,13 +42,23 @@ pub fn mesh_region<'a>(
     depth: [[f32; 3]; 2],
     section: impl Fn([i64; 3]) -> Option<&'a Section>,
 ) -> MeshData {
-    let (density, material) = region_field(r, &section);
+    mesh_field(r, depth, &region_field(r, &section), section)
+}
+
+/// [`mesh_region`] from the region's downsampled field; `section` serves the
+/// skirts.
+pub(super) fn mesh_field<'a>(
+    r: &LodRegion,
+    depth: [[f32; 3]; 2],
+    (density, material): &(Vec<f32>, Vec<u16>),
+    section: impl Fn([i64; 3]) -> Option<&'a Section>,
+) -> MeshData {
     let vs = r.voxel_size();
     let mut mesh = surface_nets_owned(
         &Field {
             dims: [N; 3],
-            density: &density,
-            material: &material,
+            density,
+            material,
             iso: 128.0,
             voxel_size: vs,
             origin: [-vs + (vs - 1.0) / 2.0; 3],

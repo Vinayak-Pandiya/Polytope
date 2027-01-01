@@ -23,6 +23,11 @@ pub fn name(id: u16) -> String {
         3 => "Deep stone".into(),
         4 => "Iron".into(),
         5 => "Copper".into(),
+        // Only a player places these; they are their colours and no more.
+        6 => "Yellow block".into(),
+        7 => "Red block".into(),
+        8 => "Blue block".into(),
+        9 => "White block".into(),
         _ => format!("Material {id}"),
     }
 }

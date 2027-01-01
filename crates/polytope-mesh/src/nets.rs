@@ -22,6 +22,10 @@ pub struct MeshData {
     pub positions: Vec<[f32; 3]>,
     pub normals: Vec<[f32; 3]>,
     pub materials: Vec<u16>,
+    /// One per triangle: the material of the solid sample whose face it is.
+    /// [`Self::materials`] is the vertex's cell's dominant one, which at the
+    /// foot of a lone block is the ground's.
+    pub face_materials: Vec<u16>,
     pub indices: Vec<u32>,
 }
 
@@ -204,6 +208,10 @@ fn nets(f: &Field, own: Option<([usize; 3], [usize; 3])>) -> MeshData {
                     let (d02, d13) = ([[0, 1, 2], [0, 2, 3]], [[0, 1, 3], [1, 2, 3]]);
                     let bad = |d: &[[usize; 3]; 2]| d.iter().filter(|t| flat(t)).count();
                     let d = if bad(&d13) < bad(&d02) { d13 } else { d02 };
+                    let mut end = p;
+                    end[axis] += usize::from(!lo);
+                    let face = f.material[at(end[0], end[1], end[2])];
+                    out.face_materials.extend([face; 2]);
                     for [a, b, c] in d {
                         let (b, c) = if lo { (b, c) } else { (c, b) };
                         out.indices.extend([ids[a], ids[b], ids[c]]);
